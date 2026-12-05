@@ -1,0 +1,5 @@
+<Bindings>
+	<Binding name="TRANSIT_OPEN" header="TRANSIT">
+		if Transit and Transit.UI and Transit.UI.TogglePalette then Transit.UI.TogglePalette() end
+	</Binding>
+</Bindings>

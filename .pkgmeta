@@ -1,0 +1,17 @@
+package-as: iZeroth_Transit
+enable-nolib-creation: no
+
+required-dependencies:
+  - izeroth
+
+move-folders:
+  iZeroth_Transit/iZeroth_Transit_Nav: iZeroth_Transit_Nav
+  iZeroth_Transit/iZeroth_Transit_Nav_EK: iZeroth_Transit_Nav_EK
+  iZeroth_Transit/iZeroth_Transit_Nav_Kalimdor: iZeroth_Transit_Nav_Kalimdor
+
+ignore:
+  - .github
+  - .gitignore
+  - .pkgmeta
+  - tools
+  - package.json

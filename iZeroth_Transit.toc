@@ -1,0 +1,42 @@
+## Interface: 16001, 120100, 120105, 11509
+## Title: iZeroth: Transit
+## Notes: Route planner, live departures, and interactive map on iZeroth — walk, ride, flights, boats, zeppelins, trams, portals, hearth, and teleports. /transit
+## Author: Topping
+## Version: @project-version@
+## IconTexture: Interface\AddOns\iZeroth\Media\i-route
+## Category-enUS: Map & Minimap
+## X-Category: Map & Minimap
+## X-Website: https://github.com/Topping/iZeroth_Transit
+## Dependencies: iZeroth
+## OptionalDeps: AzerothTripview, Questie, Polestar
+## SavedVariables: TransitDB
+
+Data\Graph.lua
+Data\WalkNet.lua
+Data\SelfTest.lua
+Data\Routes.lua
+Core\Heap.lua
+Core\WalkNet.lua
+Core\Ground.lua
+Core\Router.lua
+Core\State.lua
+Core\Clock.lua
+Core\Spirit.lua
+Core\Terrain.lua
+Core\Jobs.lua
+Core\Main.lua
+Core\Corpse.lua
+Core\Friends.lua
+UI\Kit.lua
+UI\Catalog.lua
+UI\Palette.lua
+UI\RouteSheet.lua
+UI\Friends.lua
+UI\Pill.lua
+UI\MapLayer.lua
+UI\MinimapButton.lua
+UI\MinimapRoute.lua
+UI\Gallery.lua
+UI\Departures.lua
+UI\PhoneMap.lua
+UI\PhoneApps.lua

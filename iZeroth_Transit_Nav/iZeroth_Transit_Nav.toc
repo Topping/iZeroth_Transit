@@ -1,0 +1,16 @@
+## Interface: 16001, 120100, 120105, 11509
+## Title: iZeroth: Transit Nav
+## Notes: Walking router and maps for iZeroth: Transit: an unchanged copy of Polestar_Nav's router (Polestar; started from Shortest Path Forever by Cillian Berragan), made to load without the rest of Polestar. Loaded on demand.
+## Author: Polestar authors; Cillian Berragan (Shortest Path Forever); Leffe (navigation maps). Repackaged for iZeroth: Transit.
+## Version: 0.4.3.1
+## LoadOnDemand: 1
+## X-License: GPL-3.0-or-later
+## X-Source: https://github.com/fitzforge/polestar (addon/Polestar_Nav 0.4.3.1)
+
+Nav\Nav.xml
+Trails\Trails.lua
+Routing\Costs.lua
+Routing\PathGrid.lua
+Routing\Path.lua
+Routing\PathJobs.lua
+API.lua

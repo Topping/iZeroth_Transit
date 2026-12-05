@@ -1,0 +1,8 @@
+.release/
+tools/node_modules/
+tools/out/
+*.bak
+*.orig
+*.swp
+.DS_Store
+Thumbs.db

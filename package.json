@@ -1,0 +1,10 @@
+{
+  "name": "izeroth-transit-dev",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Dev-only tests and data tools for the iZeroth: Transit addon. Needs sibling checkout ../iZeroth and tools/node_modules. Not part of the packaged addon.",
+  "scripts": {
+    "test": "node --test tools/test",
+    "build:data": "node tools/build-data.js"
+  }
+}

@@ -1,0 +1,518 @@
+-------------------------------------------------------------------------------
+--  Transit Core/Router.lua - time-dependent earliest-arrival planner.
+--  Faithful port of tools/lib/router.js (ground.js: Core/Ground.lua; same params,
+--  states, relax order and tie-breaks). Differences, all deliberate:
+--    * ground legs out of the origin / a hearth or teleport landing use one
+--      forward walk-net field from that point (anchor "from"); legs into the
+--      destination use one backward field from it (anchor "to", as the JS);
+--    * ground legs carry `parts` (from, to, anchor) so the spirit can draw the
+--      leg's polyline (R.LegPolyline);
+--    * ctx.noAlternatives skips the alternative searches (periodic re-plans).
+--  ctx = { faction = "Alliance"|"Horde"|1|2, now, origin = {map,x,y,name?},
+--          dest = {...}, speeds = {run, mounted, form}, knownTaxi = "all" | {ids} | {[id]=true},
+--          hearth = {map,x,y,readyAt,name?} | nil, teleports = {{spell, readyAt}},
+--          epochs = {[routeKey] = {e, acc}}, class = "MAGE"|..., params = {...} }
+-------------------------------------------------------------------------------
+local WS = Transit or {}
+Transit = WS
+local R = {}
+WS.Router = R
+local WN, HP = WS.WalkNet, WS.Heap
+local makeGround = WS.Ground.Make
+
+local floor, sqrt, fmod, huge = math.floor, math.sqrt, math.fmod, math.huge
+
+R.DEFAULT_PARAMS = {
+    fmInteract = 8, flightStop = 0, mountUp = 3, mountUpMinYards = 60, loading = 8,
+    hearthCast = 10, teleportCast = 10, detour = 1.3, attachHubs = 15,
+}
+local NON_GROUND = { "fly", "boat", "zeppelin", "tram", "portal", "hearth", "teleport" }
+local IS_NON_GROUND = {}
+for i = 1, #NON_GROUND do IS_NON_GROUND[NON_GROUND[i]] = true end
+
+-- floored modulo with an exact remainder (JS: r = a % p; r < 0 ? r + p : r)
+local function mod(a, p) local r = fmod(a, p); if r < 0 then r = r + p end; return r end
+R.Mod = mod
+-- faction masks are 1 Alliance, 2 Horde, 3 both (graph.meta.factions); side is 1 or 2
+local function fac(f, side) return f == 3 or (f ~= nil and f == side) end
+local function hyp(ax, ay, bx, by) local dx, dy = ax - bx, ay - by; return sqrt(dx * dx + dy * dy) end
+local function truthy(v) if v and v ~= 0 then return v end return nil end
+local function round(v, m) return floor(v * m + 0.5) / m end
+
+function R.SideOf(f)
+    if f == 1 or f == 2 then return f end
+    local s = string.lower(tostring(f or ""))
+    if string.sub(s, 1, 1) == "a" then return 1 end
+    if string.sub(s, 1, 1) == "h" then return 2 end
+    return nil
+end
+
+-------------------------------------------------------------------------------
+--  Graph indexes
+-------------------------------------------------------------------------------
+local prepCache = setmetatable({}, { __mode = "k" })
+local function prepare(graph)
+    local P = prepCache[graph]
+    if P then return P end
+    P = { hubById = {}, hubsByMap = {}, walkAdj = { [1] = {}, [2] = {} }, flightsFrom = {}, routeByKey = {},
+          portalsFrom = {}, teleportBySpell = {}, netMaps = {} }
+    for _, h in ipairs(graph.hubs) do
+        P.hubById[h.id] = h
+        local l = P.hubsByMap[h.map]
+        if not l then l = {}; P.hubsByMap[h.map] = l end
+        l[#l + 1] = h
+    end
+    for map, rows in pairs(graph.walk or {}) do
+        P.netMaps[tonumber(map) or map] = true
+        for _, row in ipairs(rows) do
+            for s = 1, 2 do
+                local y = row[2 + s]
+                if y >= 0 then
+                    local l = P.walkAdj[s][row[1]]
+                    if not l then l = {}; P.walkAdj[s][row[1]] = l end
+                    l[#l + 1] = { to = row[2], yards = y }
+                end
+            end
+        end
+    end
+    for _, f in ipairs(graph.flights) do
+        local l = P.flightsFrom[f.from]
+        if not l then l = {}; P.flightsFrom[f.from] = l end
+        l[#l + 1] = f
+    end
+    for _, t in ipairs(graph.transports) do P.routeByKey[t.key] = t end
+    for _, p in ipairs(graph.portals) do
+        local l = P.portalsFrom[p.from]
+        if not l then l = {}; P.portalsFrom[p.from] = l end
+        l[#l + 1] = p
+    end
+    for _, t in ipairs(graph.teleports) do P.teleportBySpell[t.spell] = t end
+    prepCache[graph] = P
+    return P
+end
+
+-------------------------------------------------------------------------------
+--  Transports
+-------------------------------------------------------------------------------
+-- Next departure of `route` from its dock i (1-based) at time t.
+function R.NextDeparture(route, i, t, epochs)
+    local P, d = route.period, route.docks[i]
+    local ep = epochs and (epochs[route.key] or (route.twin and epochs[route.twin]))
+    local e = ep and ep.e
+    if type(e) ~= "number" or e ~= e or e == huge or e == -huge then return { dep = t + P / 2, estimatedWait = true } end
+    local acc = ep.acc or 0
+    local c = mod(t - e, P)
+    local dep0 = t + mod(d.depart - c, P)
+    local docked
+    if d.depart >= d.arrive then docked = (c >= d.arrive and c <= d.depart) else docked = (c >= d.arrive or c <= d.depart) end
+    local margin = dep0 - t
+    if margin < acc then return { dep = dep0 + P, tight = true, margin = margin } end
+    return { dep = dep0, docked = docked or nil }
+end
+function R.RideSeconds(route, i, j)
+    local r = mod(route.docks[j].arrive - route.docks[i].depart, route.period)
+    if r > 0 then return r end
+    return route.period
+end
+
+-------------------------------------------------------------------------------
+--  One search
+-------------------------------------------------------------------------------
+local function copy(t, extra)
+    local o = {}
+    for k, v in pairs(t) do o[k] = v end
+    if extra then for k, v in pairs(extra) do o[k] = v end end
+    return o
+end
+
+local function search(graph, ctx, params, bans)
+    local P = prepare(graph)
+    local side = R.SideOf(ctx.faction)
+    if not side then error("faction must be Alliance or Horde, got " .. tostring(ctx.faction)) end
+    local cls = ctx.class and string.upper(tostring(ctx.class)) or nil
+    local ground = makeGround(graph, params)
+    local sp = ctx.speeds or {}
+    local run = truthy(sp.form) or truthy(sp.run) or 7.0
+    local mountSpeed = truthy(sp.mounted)
+    local now = ctx.now or 0
+    local known = nil
+    if ctx.knownTaxi ~= "all" then
+        known = {}
+        for k, v in pairs(ctx.knownTaxi or {}) do
+            if v == true then known[k] = true elseif type(v) == "number" then known[v] = true end
+        end
+    end
+    local banMode = (bans and bans.modes) or {}
+    local banKey = (bans and bans.keys) or {}
+    local epochs = ctx.epochs or {}
+    local hubById = P.hubById
+
+    local function usable(h) return h ~= nil and fac(h.faction, side) and (not h.class or h.class == cls) end
+    local function fpOk(h) return h ~= nil and h.kind == "fp" and usable(h) and (not known or known[h.taxiNode] == true) end
+    local function routeOk(r) return r ~= nil and fac(r.faction, side) and not banMode[r.kind] and not banKey["route@" .. r.key] end
+    local function active(h)
+        if not usable(h) then return false end
+        if h.kind == "fp" then return fpOk(h) end
+        if h.kind == "dock" then return routeOk(P.routeByKey[h.route]) end
+        for _, p in ipairs(P.portalsFrom[h.id] or {}) do if fac(p.faction, side) then return true end end
+        return false
+    end
+
+    local origin = copy({ name = "Start" }, ctx.origin)
+    local dest = copy({ name = "Destination" }, ctx.dest)
+    local pos = { O = origin, D = dest }
+    local function posOf(st) return pos[st] or hubById[string.sub(st, 3)] end
+
+    local function nearestHubs(p, filter)
+        local reg = ground.region(side, p)
+        local list = {}
+        for _, h in ipairs(P.hubsByMap[p.map] or {}) do
+            if filter(h) and ground.region(side, h) == reg then list[#list + 1] = { h = h, d = hyp(h.x, h.y, p.x, p.y) } end
+        end
+        table.sort(list, function(a, b) if a.d ~= b.d then return a.d < b.d end; return a.h.id < b.h.id end)
+        local out = {}
+        for i = 1, math.min(#list, params.attachHubs) do out[i] = list[i].h end
+        return out
+    end
+    -- destination attachments: hub id -> yards (one backward field at the destination)
+    local toDest = {}
+    for _, h in ipairs(nearestHubs(dest, active)) do
+        local g = ground.yards(side, h, dest, "to")
+        if g and ground.hubLinkOk(side, h, dest, g, true, false) then toDest[h.id] = g.yards end
+    end
+    -- start, hearth and teleport landings (one forward field at the point)
+    local attachCache = {}
+    local function attach(st)
+        local a = attachCache[st]
+        if a then return a end
+        local p = pos[st]
+        a = {}
+        for _, h in ipairs(nearestHubs(p, active)) do
+            local g = ground.yards(side, p, h, "from")
+            if g and ground.hubLinkOk(side, p, h, g, false, true) then a[#a + 1] = { to = h.id, yards = g.yards } end
+        end
+        local gd = ground.yards(side, p, dest, "to")
+        if gd then a[#a + 1] = { to = "D", yards = gd.yards } end
+        attachCache[st] = a
+        return a
+    end
+    local noNetCache = {}
+    local function hubWalks(h)
+        if P.netMaps[h.map] then return P.walkAdj[side][h.id] or {} end
+        local l = noNetCache[h.id]
+        if not l then
+            l = {}
+            for _, o in ipairs(P.hubsByMap[h.map] or {}) do
+                if o ~= h and usable(o) then
+                    local g = ground.yards(side, h, o, "to")
+                    if g then l[#l + 1] = { to = o.id, yards = g.yards } end
+                end
+            end
+            noNetCache[h.id] = l
+        end
+        return l
+    end
+
+    local dist, prev, closed = {}, {}, {}
+    local heap = HP.New()
+    local seq = 0
+    local function relax(from, to, arrive, leg)
+        if closed[to] then return end
+        local cur = dist[to]
+        if cur ~= nil and cur <= arrive + 1e-9 then return end
+        dist[to] = arrive
+        prev[to] = { from = from, leg = leg }
+        HP.Push(heap, arrive + seq * 1e-12, to)   -- tiny tie-break keeps pops deterministic
+        seq = seq + 1
+    end
+    dist.O = now
+    HP.Push(heap, now, "O")
+
+    local hearth = nil
+    if ctx.hearth and not banMode.hearth and not banKey.hearth then hearth = ctx.hearth end
+    if hearth then pos["X:H"] = copy({ name = "Hearthstone: " .. (hearth.name or "inn") }, hearth) end
+    local tps = {}
+    for _, t in ipairs(ctx.teleports or {}) do
+        local tp = P.teleportBySpell[tonumber(t.spell)]
+        if tp and fac(tp.faction, side) and not banMode.teleport and not banKey["teleport@" .. tp.spell]
+            and not (cls and tp.class ~= cls) then
+            local to = tp.hearth and ctx.hearth or tp.to
+            if to then
+                local st = "X:T" .. tp.spell
+                pos[st] = copy(to, { name = tp.name .. (tp.hearth and " (to the hearth point)" or (": " .. tostring(to.name))) })
+                tps[#tps + 1] = { tp = tp, st = st, readyAt = t.readyAt or 0 }
+            end
+        end
+    end
+
+    local function groundLeg(from, fromPos, mountedNow, to, toPos, yards, t)
+        local useMount = mountSpeed ~= nil and (mountedNow or yards > params.mountUpMinYards)
+        local extra = (useMount and not mountedNow) and params.mountUp or 0
+        local arr = t + extra + yards / (useMount and mountSpeed or run)
+        local target = (to == "D") and "D" or ((useMount and "w:" or "g:") .. to)
+        local k = string.sub(from, 1, 1)
+        local anchor = ((k == "O" or k == "X") and to ~= "D") and "from" or "to"
+        relax(from, target, arr, { mode = useMount and "ride" or "walk", from = fromPos, to = toPos, depart = t, arrive = arr, yards = yards, anchor = anchor })
+    end
+
+    while heap.size > 0 do
+        local _, st = HP.Pop(heap)
+        if not closed[st] then
+            closed[st] = true
+            local t = dist[st]
+            if st == "D" then break end
+            local p = posOf(st)
+            local kind = string.sub(st, 1, 1)
+            if kind == "a" then -- airborne over a flight master
+                local hid = string.sub(st, 3)
+                local h = hubById[hid]
+                relax(st, "g:" .. hid, t, { mode = "land", from = h, to = h, depart = t, arrive = t })
+                for _, f in ipairs(P.flightsFrom[hid] or {}) do
+                    if fac(f.faction, side) and not (f.class and f.class ~= cls) then
+                        local to = hubById[f.to]
+                        if fpOk(to) then
+                            local arr = t + params.flightStop + f.seconds
+                            relax(st, "a:" .. f.to, arr, { mode = "fly", from = h, to = to, depart = t, arrive = arr, hop = f, board = false })
+                        end
+                    end
+                end
+            else
+                -- every other state is on the ground
+                local mountedNow = kind == "w"
+                if kind == "O" or kind == "X" then
+                    for _, a in ipairs(attach(st)) do
+                        groundLeg(st, p, mountedNow, a.to, a.to == "D" and dest or hubById[a.to], a.yards, t)
+                    end
+                else
+                    local hid = string.sub(st, 3)
+                    local h = hubById[hid]
+                    for _, w in ipairs(hubWalks(h)) do
+                        local o = hubById[w.to]
+                        if usable(o) then groundLeg(st, h, mountedNow, w.to, o, w.yards, t) end
+                    end
+                    if toDest[hid] then groundLeg(st, h, mountedNow, "D", dest, toDest[hid], t) end
+                    -- flights
+                    if fpOk(h) and not banMode.fly and not banKey["fly@" .. hid] then
+                        for _, f in ipairs(P.flightsFrom[hid] or {}) do
+                            if fac(f.faction, side) and not (f.class and f.class ~= cls) then
+                                local to = hubById[f.to]
+                                if fpOk(to) then
+                                    local arr = t + params.fmInteract + f.seconds
+                                    relax(st, "a:" .. f.to, arr, { mode = "fly", from = h, to = to, depart = t, arrive = arr, hop = f, board = true, key = "fly@" .. hid })
+                                end
+                            end
+                        end
+                    end
+                    -- boats, zeppelins, trams
+                    if h.kind == "dock" then
+                        local r = P.routeByKey[h.route]
+                        if routeOk(r) then
+                            local i = h.dock
+                            local nd = R.NextDeparture(r, i, t, epochs)
+                            for j = 1, #r.docks do
+                                if j ~= i then
+                                    local to = hubById[r.docks[j].hub]
+                                    local arr = nd.dep + R.RideSeconds(r, i, j)
+                                    local leg = { mode = r.kind, from = h, to = to, depart = t, arrive = arr, wait = nd.dep - t, route = r.key, vessel = r.vessel, key = "route@" .. r.key }
+                                    if nd.tight then leg.tight = true; leg.margin = nd.margin end
+                                    if nd.estimatedWait then leg.estimatedWait = true end
+                                    if nd.docked then leg.docked = true end
+                                    relax(st, "g:" .. to.id, arr, leg)
+                                end
+                            end
+                        end
+                    end
+                    -- portals
+                    if not banMode.portal then
+                        for _, pt in ipairs(P.portalsFrom[hid] or {}) do
+                            if fac(pt.faction, side) and not banKey["portal@" .. pt.from] then
+                                local to = hubById[pt.to]
+                                if usable(to) then
+                                    local arr = t + pt.seconds + ((to.map ~= h.map) and params.loading or 0)
+                                    relax(st, "g:" .. to.id, arr, { mode = "portal", from = h, to = to, depart = t, arrive = arr, key = "portal@" .. pt.from })
+                                end
+                            end
+                        end
+                    end
+                end
+                -- hearthstone and teleports from any ground state
+                if hearth then
+                    local hp = pos["X:H"]
+                    local leave = math.max(t, hearth.readyAt or 0)
+                    local arr = leave + params.hearthCast + ((hp.map ~= p.map) and params.loading or 0)
+                    relax(st, "X:H", arr, { mode = "hearth", from = p, to = hp, depart = t, arrive = arr, wait = leave - t, key = "hearth" })
+                end
+                for _, e in ipairs(tps) do
+                    local tpos = pos[e.st]
+                    local leave = math.max(t, e.readyAt)
+                    local cast = params.teleportCast
+                    if cast == nil then cast = e.tp.cast end
+                    local arr = leave + cast + ((tpos.map ~= p.map) and params.loading or 0)
+                    relax(st, e.st, arr, { mode = "teleport", from = p, to = tpos, depart = t, arrive = arr, wait = leave - t, spell = e.tp.spell, key = "teleport@" .. e.tp.spell })
+                end
+            end
+        end
+    end
+
+    if dist.D == nil then return nil end
+    local raw = {}
+    local s = "D"
+    while s ~= "O" do
+        local pr = prev[s]
+        raw[#raw + 1] = pr.leg
+        s = pr.from
+    end
+    local n = #raw
+    for i = 1, floor(n / 2) do raw[i], raw[n + 1 - i] = raw[n + 1 - i], raw[i] end
+    return { arrive = dist.D, seconds = dist.D - now, legs = R.FinishLegs(raw), side = side }
+end
+
+-------------------------------------------------------------------------------
+--  Legs
+-------------------------------------------------------------------------------
+local function placeOf(p)
+    local o = { name = p.name, map = p.map, x = round(p.x, 10), y = round(p.y, 10), px = p.x, py = p.y }
+    if p.id and p.kind then o.hub = p.id end
+    return o
+end
+
+-- Merge flight hops into one 'fly' leg (with via), drop landings and empty ground legs, merge ground legs.
+function R.FinishLegs(raw)
+    local out = {}
+    for _, l in ipairs(raw) do
+        local last = out[#out]
+        local isGround = l.mode == "walk" or l.mode == "ride"
+        if l.mode == "land" then
+            if last and last.mode == "fly" then last._landed = true end
+        elseif isGround and l.yards < 0.5 and l.arrive - l.depart < 1e-9 then
+            -- nothing: an empty ground leg
+        elseif l.mode == "fly" and not l.board and last and last.mode == "fly" and not last._landed then
+            last.via[#last.via + 1] = last.to.name
+            last.to = placeOf(l.to); last.arrive = l.arrive
+            if l.hop.src == "estimated" then last.estimatedTime = true end
+        elseif isGround and last and last.mode == l.mode then
+            last.via = last.via or {}
+            last.via[#last.via + 1] = last.to.name
+            last.to = placeOf(l.to); last.arrive = l.arrive; last.yards = last.yards + l.yards
+            last.parts[#last.parts + 1] = { from = l.from, to = l.to, anchor = l.anchor }
+        else
+            local o = { mode = l.mode, from = placeOf(l.from), to = placeOf(l.to), depart = l.depart, arrive = l.arrive }
+            if l.yards ~= nil then o.yards = l.yards end
+            if l.wait ~= nil then o.wait = l.wait end
+            if l.tight then o.tight = true; o.margin = l.margin end
+            if l.estimatedWait then o.estimatedWait = true end
+            if l.docked then o.docked = true end
+            if l.route then o.route = l.route; o.vessel = l.vessel end
+            if l.spell then o.spell = l.spell end
+            if l.mode == "fly" then o.via = {}; if l.hop.src == "estimated" then o.estimatedTime = true end end
+            if isGround then o.parts = { { from = l.from, to = l.to, anchor = l.anchor } } end
+            o._key = l.key
+            out[#out + 1] = o
+        end
+    end
+    for _, o in ipairs(out) do
+        o._landed = nil
+        if o.yards ~= nil then o.yards = floor(o.yards + 0.5) end
+    end
+    return out
+end
+
+function R.ModeSeq(legs)
+    local s = {}
+    for _, l in ipairs(legs) do
+        local m = (l.mode == "ride") and "walk" or l.mode
+        if s[#s] ~= m then s[#s + 1] = m end
+    end
+    return table.concat(s, ">")
+end
+
+-------------------------------------------------------------------------------
+--  Plan: best itinerary and up to 2 alternatives with other mode sequences
+-------------------------------------------------------------------------------
+-- bans { modes = {[mode]=true}, keys = {[key]=true} }: base (may be nil) plus lists of modes and keys
+local function mergeBans(base, modes, keys)
+    local out = { modes = {}, keys = {} }
+    if base then
+        for k, v in pairs(base.modes or {}) do out.modes[k] = v end
+        for k, v in pairs(base.keys or {}) do out.keys[k] = v end
+    end
+    for _, m in ipairs(modes or {}) do out.modes[m] = true end
+    for _, k in ipairs(keys or {}) do out.keys[k] = true end
+    return out
+end
+R.MergeBans = mergeBans
+-- an alternative's `banned` list (modes and keys mixed) as bans, on top of base
+function R.BansOf(banned, base)
+    local modes, keys = {}, {}
+    for _, b in ipairs(banned or {}) do
+        if IS_NON_GROUND[b] then modes[#modes + 1] = b else keys[#keys + 1] = b end
+    end
+    return mergeBans(base, modes, keys)
+end
+
+-- ctx.bans (optional) applies to the best and to every alternative (user settings, a followed alternative)
+function R.Plan(graph, ctx)
+    local params = {}
+    for k, v in pairs(R.DEFAULT_PARAMS) do params[k] = v end
+    for k, v in pairs(ctx.params or {}) do params[k] = v end
+    local o, d = ctx.origin, ctx.dest
+    local now = ctx.now or 0
+    if o.map == d.map and hyp(o.x, o.y, d.x, d.y) < 1 then
+        return { best = { arrive = now, seconds = 0, legs = {} }, alternatives = {} }
+    end
+    local best = search(graph, ctx, params, ctx.bans)
+    if not best then return { best = nil, alternatives = {} } end
+    local alternatives = {}
+    if ctx.noAlternatives then return { best = best, alternatives = alternatives } end
+    local seen = { [R.ModeSeq(best.legs)] = true }
+    local nonGround = {}
+    for _, l in ipairs(best.legs) do if IS_NON_GROUND[l.mode] then nonGround[#nonGround + 1] = l end end
+    local cands = {}
+    if #nonGround > 0 then
+        local first = nonGround[1]
+        cands[#cands + 1] = { modes = { first.mode }, keys = {} }
+        if first._key then cands[#cands + 1] = { modes = {}, keys = { first._key } } end
+        for i = 2, #nonGround do
+            if nonGround[i].mode ~= first.mode then cands[#cands + 1] = { modes = { nonGround[i].mode }, keys = {} } end
+        end
+        local allModes, has = {}, {}
+        for _, l in ipairs(nonGround) do if not has[l.mode] then has[l.mode] = true; allModes[#allModes + 1] = l.mode end end
+        if #allModes > 1 then cands[#cands + 1] = { modes = allModes, keys = {} } end
+        cands[#cands + 1] = { modes = NON_GROUND, keys = {} }
+    end
+    for _, b in ipairs(cands) do
+        if #alternatives >= 2 then break end
+        local alt = search(graph, ctx, params, mergeBans(ctx.bans, b.modes, b.keys))
+        if alt then
+            local k = R.ModeSeq(alt.legs)
+            if not seen[k] then
+                seen[k] = true
+                local banned = {}
+                for _, m in ipairs(b.modes) do banned[#banned + 1] = m end
+                for _, m in ipairs(b.keys) do banned[#banned + 1] = m end
+                alt.banned = banned
+                alternatives[#alternatives + 1] = alt
+            end
+        end
+    end
+    if #alternatives == 2 and alternatives[2].arrive < alternatives[1].arrive then
+        alternatives[1], alternatives[2] = alternatives[2], alternatives[1]
+    end
+    return { best = best, alternatives = alternatives }
+end
+
+-- Polyline {{x,y},...} of a ground leg (all its merged parts), on the leg's map.
+function R.LegPolyline(graph, side, leg)
+    local params = {}
+    for k, v in pairs(R.DEFAULT_PARAMS) do params[k] = v end
+    local ground = makeGround(graph, params)
+    local out = {}
+    for _, part in ipairs(leg.parts or {}) do
+        local pts = ground.path(side, part.from, part.to, part.anchor)
+        for i, p in ipairs(pts) do
+            local l = out[#out]
+            if not (i == 1 and l and hyp(l.x, l.y, p.x, p.y) < 0.05) then out[#out + 1] = p end
+        end
+    end
+    return out
+end

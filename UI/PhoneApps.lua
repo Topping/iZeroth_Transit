@@ -1,0 +1,257 @@
+-------------------------------------------------------------------------------
+--  Transit UI/PhoneApps.lua - Transit's apps on the iZeroth phone.
+--  iZeroth (a separate addon) is the phone; when it is loaded Transit adds
+--  three apps to it: Transit (the search and the route, hosted from
+--  UI/Palette.lua and UI/RouteSheet.lua), Departures (UI/Departures.lua) and
+--  Map (UI/PhoneMap.lua). Without iZeroth nothing here does anything and
+--  Transit keeps its floating panels.
+--  WS.Phone is what the rest of Transit talks to: it forwards to iZeroth.
+-------------------------------------------------------------------------------
+local WS = Transit or {}
+Transit = WS
+WS.PhoneApps = WS.PhoneApps or {}
+local Z = (type(iZeroth) == "table" and type(iZeroth.RegisterApp) == "function") and iZeroth or nil
+local Ph = {}
+WS.Phone = Ph
+local K, Nav, State = WS.Kit, WS.Nav, WS.State
+local C = K.C
+
+if not Z then
+    -- no phone: sizes for code that reads them, everything else off
+    Ph.SW, Ph.SH, Ph.TOP, Ph.BOTTOM = 280, 600, 46, 24
+    function Ph.ModeOn() return false end
+    function Ph.IsShown() return false end
+    function Ph.SetMode() WS.Print("the phone needs the iZeroth addon.") end
+    function Ph.Toggle() Ph.SetMode() end
+    return
+end
+
+setmetatable(Ph, { __index = Z })     -- Ph.Show, Ph.Open, Ph.Title, Ph.SW ... are iZeroth's
+
+-------------------------------------------------------------------------------
+--  Transit: hosts the palette and the route sheet
+-------------------------------------------------------------------------------
+local transit = {}
+local function transitHeight()
+    if WS.FriendsUI and WS.FriendsUI.IsShown() then return WS.FriendsUI.ContentHeight() end
+    if WS.RouteSheet.IsShown() then return WS.RouteSheet.ContentHeight() end
+    return WS.Palette.ContentHeight()
+end
+local function navSwitch(label, key, changed)
+    return { label, function() return Nav.Settings()[key] end, function(v) Nav.Settings()[key] = v; if changed then Nav.SettingsChanged() end end }
+end
+
+Z.RegisterApp({
+    id = "transit", name = "Transit", glyph = "route", color = C.teal, ink = C.onTeal, order = 10,
+    Build = function(page, body)
+        local _, content = Z.Scroller(body, 0, 0)
+        content.measure = transitHeight
+        content.SetContentHeight(Z.SH)
+        transit.content = content
+        WS.Palette.Host({ parent = content, width = Z.SW, active = Z.ModeOn,
+            onShow = function() Z.Show("transit") end,
+            onEscape = function() Z.Home() end,
+            onToggle = function()
+                if Z.IsShown() and Z.App() == "transit" then Z.Hide() else Z.Open("transit") end
+            end })
+        WS.RouteSheet.Host({ parent = content, width = Z.SW, active = Z.ModeOn,
+            onShow = function() Z.Show("transit") end,
+            onBack = function()
+                WS.RouteSheet.Close()
+                WS.Palette.Open()
+                content.Reset()
+            end })
+        if WS.FriendsUI then
+            WS.FriendsUI.Host({ parent = content, width = Z.SW, active = Z.ModeOn,
+                onShow = function() Z.Show("transit") end,
+                onBack = function()
+                    WS.FriendsUI.Close()
+                    WS.Palette.Open()
+                    content.Reset()
+                end })
+        end
+    end,
+    OnShow = function() if transit.content then transit.content.Reset() end end,
+    OnOpen = function(payload)
+        if type(payload) == "table" and payload.friendReq and WS.FriendsUI then
+            WS.FriendsUI.Open()
+            return
+        end
+        if WS.Friends and WS.Friends.PendingCount() > 0 and WS.FriendsUI and not WS.RouteSheet.IsShown() then
+            WS.FriendsUI.Open()
+            return
+        end
+        if not (WS.Palette.IsShown() or WS.RouteSheet.IsShown() or (WS.FriendsUI and WS.FriendsUI.IsShown())) then
+            if Nav.Trip() then WS.RouteSheet.ShowTrip() else WS.Palette.Open() end
+        elseif WS.Palette.IsShown() then
+            local ok, eb = pcall(WS.Palette.Edit)
+            if ok and eb then eb:SetFocus() end
+        end
+    end,
+    CanBack = function()
+        return (WS.FriendsUI and WS.FriendsUI.IsShown()) or WS.RouteSheet.IsShown()
+    end,
+    OnBack = function()
+        if WS.FriendsUI and WS.FriendsUI.IsShown() then
+            WS.FriendsUI.Close(); WS.Palette.Open()
+            if transit.content then transit.content.Reset() end
+            return true
+        end
+        if WS.RouteSheet.IsShown() then
+            WS.RouteSheet.Close(); WS.Palette.Open()
+            if transit.content then transit.content.Reset() end
+            return true
+        end
+        return false
+    end,
+    OnHide = function()
+        local ok, eb = pcall(WS.Palette.Edit)
+        if ok and eb then eb:ClearFocus() end
+    end,
+    Widget = function()
+        local trip = Nav.Trip()
+        if not (trip and trip.res and trip.res.best) then return nil end
+        local it, t = trip.res.best, State.Now()
+        local l = Nav.CurrentLeg(it, t)
+        local badge = l and WS.RouteSheet.Badge(l, t)
+        return { label = "Navigating", title = tostring(trip.dest and trip.dest.name or "?"),
+            text = "Arrive in " .. K.Dur((it.arrive or t) - t) .. (l and (" · " .. WS.RouteSheet.LegText(l)) or "") .. (badge and (" · " .. badge) or "") }
+    end,
+    settings = {
+        navSwitch("Use hearthstone", "useHearth", true), navSwitch("Use class teleports", "useTeleports", true),
+        navSwitch("Route on the minimap", "minimapRoute"), navSwitch("Route to corpse when dead", "corpseRoute"),
+        navSwitch("Allow friend location requests", "allowFriendLoc"),
+    },
+})
+
+-------------------------------------------------------------------------------
+--  Departures and Map: built in their own files, registered here
+-------------------------------------------------------------------------------
+local dep = WS.PhoneApps.departures or {}
+Z.RegisterApp({
+    id = "departures", name = "Departures", glyph = "board", color = C.amber, ink = Z.Rgb("3A2404"), order = 11,
+    Build = dep.Build, OnShow = dep.OnShow, OnHide = dep.OnHide,
+    Widget = function()
+        local n = WS.Departures and WS.Departures.Next and WS.Departures.Next()
+        if not n then return nil end
+        return { label = "Next departure", icon = WS.RouteSheet.ICON[n.kind] or "boat",
+            title = tostring(n.from or "?") .. "  →  " .. tostring(n.to or "?"),
+            text = n.docked and "Boarding now" or ("Departs in " .. K.Dur(n.left or 0)) }
+    end,
+})
+local map = WS.PhoneApps.map or {}
+Z.RegisterApp({
+    id = "map", name = "Map", glyph = "map", color = Z.BLUE, order = 12,
+    Build = map.Build, OnShow = map.OnShow, OnHide = map.OnHide,
+})
+
+-------------------------------------------------------------------------------
+--  Notifications: trip started, arrival time changed, arrived, departures
+-------------------------------------------------------------------------------
+local tripMemo = {}              -- notifications already sent for the current trip
+local function notify(title, text, glyph, payload) Z.Notify("transit", title, text, glyph, payload) end
+local function arriveIn(trip)
+    local it = trip and trip.res and trip.res.best
+    if not it then return nil end
+    return (it.arrive or State.Now()) - State.Now(), it.arrive
+end
+Nav.On(function(ev, trip)
+    if not Z.ModeOn() then return end
+    local name = trip and trip.dest and trip.dest.name or "your destination"
+    if ev == "start" then
+        tripMemo = { trip = trip }
+        local left, at = arriveIn(trip)
+        tripMemo.arrive = at
+        notify("Navigating to " .. name, left and ("Arrive in " .. K.Dur(left)) or "", "route")
+    elseif ev == "replan" then
+        local left, at = arriveIn(trip)
+        if at and tripMemo.trip == trip and tripMemo.arrive and math.abs(at - tripMemo.arrive) > 60 then
+            notify("Route updated", "New arrival " .. K.Dur(left) .. " · to " .. name, "clock")
+        end
+        if tripMemo.trip == trip then tripMemo.arrive = at end
+    elseif ev == "arrived" then
+        notify("You have arrived", name, "check")
+    end
+end)
+-- transport legs about to leave and tight catches (looked at once a second)
+local function watchLegs()
+    local trip = Nav.Trip()
+    if not (trip and trip.res and trip.res.best) then return end
+    if tripMemo.trip ~= trip then tripMemo = { trip = trip, arrive = select(2, arriveIn(trip)) } end
+    local t = State.Now()
+    for _, l in ipairs(trip.res.best.legs) do
+        if WS.RouteSheet.TRANSPORT[l.mode] then
+            local key = l.mode .. ":" .. tostring(l.from and l.from.name)
+            local left = l.depart + (l.wait or 0) - t
+            local what = (WS.RouteSheet.MODE[l.mode] or l.mode) .. " to " .. WS.RouteSheet.TownOf(l.to)
+            if l.tight and left > 0 and not tripMemo["tight" .. key] then
+                tripMemo["tight" .. key] = true
+                notify("Tight connection", what .. " leaves in " .. K.Dur(left), WS.RouteSheet.ICON[l.mode])
+            elseif left > 0 and left <= 60 and not tripMemo["soon" .. key] then
+                tripMemo["soon" .. key] = true
+                notify(what, "Departs in " .. K.Dur(left), WS.RouteSheet.ICON[l.mode])
+            end
+        end
+    end
+end
+
+-------------------------------------------------------------------------------
+--  Phone on or off: the search and the route move in or out of the phone
+-------------------------------------------------------------------------------
+Z.OnMode(function(on)
+    if on then Z.EnsureApp("transit") end
+    WS.Palette.Sync(); WS.RouteSheet.Sync()
+    if WS.FriendsUI then WS.FriendsUI.Sync() end
+end)
+
+-- Friend location request notifications, Dynamic Island pill, and badge
+if WS.Friends then
+    local function syncFriendBadge()
+        local n = WS.Friends.PendingCount()
+        if Z.SetBadge then Z.SetBadge("transit", n > 0 and n or nil) end
+        if n == 0 and Z.ClearIsland then Z.ClearIsland("transit_friend") end
+    end
+    WS.Friends.On(function(ev, a)
+        if not Z.ModeOn() then return end
+        if ev == "request" and a then
+            syncFriendBadge()
+            local payload = { friendReq = a.id }
+            notify(a.short .. " wants to find you", "Tap to share your location", "locate", payload)
+            if Z.SetIsland then
+                Z.SetIsland("transit_friend", {
+                    text = a.short .. " wants to find you",
+                    icon = "locate",
+                    color = C.teal,
+                    duration = 0,
+                    app = "transit",
+                    payload = payload,
+                })
+            end
+        elseif ev == "handled" or ev == "expired" then
+            syncFriendBadge()
+        elseif ev == "located" and a then
+            if not (Z.IsShown() and Z.App() == "transit") then
+                notify("Found " .. a.name, "Route calculated", "locate")
+            end
+        elseif (ev == "denied" or ev == "instance" or ev == "timeout") and a then
+            if not (Z.IsShown() and Z.App() == "transit") then
+                notify("Find a friend", a.message or "", "locate")
+            end
+        end
+    end)
+end
+
+local driver = CreateFrame("Frame")
+local acc = 0
+driver:SetScript("OnUpdate", function(_, dt)
+    acc = acc + (dt or 0)
+    if acc < 1 then return end
+    acc = 0
+    if Z.ModeOn() then watchLegs() end
+end)
+driver:RegisterEvent("PLAYER_LOGIN")
+driver:SetScript("OnEvent", function()
+    -- the palette and the route sheet need their home in the phone before they are first opened
+    local ok, err = pcall(Z.EnsureApp, "transit")
+    if not ok then WS.failures["phone transit"] = tostring(err) end
+end)
