@@ -7,6 +7,7 @@
 ## Category-enUS: Map & Minimap
 ## X-Category: Map & Minimap
 ## X-Website: https://github.com/Topping/iZeroth_Transit
+## X-Curse-Project-ID: 1853784
 ## Dependencies: iZeroth
 ## OptionalDeps: AzerothTripview, Questie, Polestar
 ## SavedVariables: TransitDB
