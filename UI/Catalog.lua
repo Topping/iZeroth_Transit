@@ -177,20 +177,23 @@ function Cat.MapPin()
         icon = "pin", map = d.map, x = d.x, y = d.y }
 end
 
--- nearest usable, known flight masters by straight line (n of them)
+-- nearest usable flight masters by straight line (known ones on this continent when any are recorded)
 function Cat.NearestFlightMasters(n)
     local map, x, y = State.PlayerPos()
     if not map then return {} end
     local known = State.KnownTaxi()
     local hubById = {}
     for _, h in ipairs(TransitGraph.hubs) do hubById[h.id] = h end
-    local l = {}
+    local l, any = {}, {}
     for _, e in ipairs(Cat.Entries()) do
         local h = hubById[e.key]
-        if h and h.kind == "fp" and e.map == map and (known == "all" or known[h.taxiNode]) then
-            l[#l + 1] = { e = e, d = hyp(x, y, e.x, e.y) }
+        if h and h.kind == "fp" and e.map == map then
+            local item = { e = e, d = hyp(x, y, e.x, e.y) }
+            any[#any + 1] = item
+            if known == "all" or known[h.taxiNode] then l[#l + 1] = item end
         end
     end
+    if #l == 0 then l = any end
     table.sort(l, function(a, b) return a.d < b.d end)
     local out = {}
     for i = 1, math.min(n or 3, #l) do out[i] = l[i].e end

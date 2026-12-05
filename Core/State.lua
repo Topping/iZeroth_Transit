@@ -52,6 +52,8 @@ function S.DB()
     if type(TransitDB) ~= "table" then TransitDB = {} end
     return TransitDB
 end
+local TAXI_VERSION = 2
+
 function S.CharDB()
     local db = S.DB()
     db.chars = db.chars or {}
@@ -63,6 +65,12 @@ function S.CharDB()
     local c = db.chars[key]
     if not c then c = {}; db.chars[key] = c end
     c.speeds = c.speeds or { run = {}, mounted = {}, form = {} }
+    if c.taxiVersion ~= TAXI_VERSION then
+        c.taxi = {}
+        c.taxiFromMapApi = nil
+        c.taxiFromFlightMaster = nil
+        c.taxiVersion = TAXI_VERSION
+    end
     c.taxi = c.taxi or {}
     return c, key
 end
@@ -165,6 +173,7 @@ end
 --  Flight masters
 -------------------------------------------------------------------------------
 local CONTINENT_UIMAPS = { 1414, 1415 }  -- Kalimdor, Eastern Kingdoms
+local CONT_TO_UIMAP = { [0] = 1415, [1] = 1414 }
 
 function S.RefreshTaxi()
     if not C_TaxiMap then return 0 end
@@ -174,6 +183,8 @@ function S.RefreshTaxi()
         if ok and type(nodes) == "table" then
             for _, node in ipairs(nodes) do
                 local id = WS.Num(node.nodeID)
+                -- Only trust explicit isUndiscovered == false (standard MapTaxiNodeInfo omits it
+                -- and may list undiscovered flight masters too).
                 if id and node.isUndiscovered == false then
                     if not c.taxi[id] then n = n + 1 end
                     c.taxi[id] = true
@@ -185,22 +196,106 @@ function S.RefreshTaxi()
     return n
 end
 
--- TAXIMAP_OPENED: the taxi map lists the flight masters this character knows
+local function taxiNodeKnown(node)
+    local slot = WS.Num(node.slotIndex)
+    if slot and type(TaxiNodeGetType) == "function" then
+        local okT, typ = WS.Quiet("TaxiNodeGetType", TaxiNodeGetType, slot)
+        if okT and type(typ) == "string" and not WS.IsSecret(typ) then
+            if typ == "CURRENT" or typ == "REACHABLE" or typ == "DISTANT" then return true end
+            if typ == "NONE" then return false end
+        end
+    end
+    local st = WS.Num(node.state)
+    if st ~= nil then
+        local fpState = Enum and Enum.FlightPathState
+        local cur = (fpState and WS.Num(fpState.Current)) or 0
+        local reach = (fpState and WS.Num(fpState.Reachable)) or 1
+        if st == cur or st == reach then return true end
+    end
+    return nil
+end
+
+local function normTaxiName(s)
+    s = string.lower(tostring(s or ""))
+    s = string.gsub(s, "^%s*(.-)%s*$", "%1")
+    return s
+end
+
+local function matchHubByTaxiName(name, map, side, cls)
+    if not (TransitGraph and TransitGraph.hubs and type(name) == "string" and name ~= "") then return nil end
+    local q = normTaxiName(name)
+    local qTown = normTaxiName(string.match(name, "^[^,]+") or name)
+    local fallback
+    for _, h in ipairs(TransitGraph.hubs) do
+        if h.kind == "fp" and h.taxiNode
+            and (not map or h.map == map)
+            and (not side or h.faction == 3 or h.faction == side)
+            and (not h.class or h.class == cls) then
+            local hn = normTaxiName(h.name)
+            if hn == q then return h end
+            local hTown = normTaxiName(string.match(h.name, "^[^,]+") or h.name)
+            if hTown == qTown then fallback = fallback or h end
+        end
+    end
+    return fallback
+end
+
+-- TAXIMAP_OPENED: record only flight masters this character actually has
 function S.CaptureTaxiMap()
-    if not C_TaxiMap then return 0 end
     local c, n = S.CharDB(), 0
-    local maps = {}
-    if GetTaxiMapID then local ok, id = WS.Quiet("GetTaxiMapID", GetTaxiMapID); if ok and WS.Num(id) then maps[#maps + 1] = id end end
-    for _, m in ipairs(CONTINENT_UIMAPS) do maps[#maps + 1] = m end
-    for _, m in ipairs(maps) do
-        local ok, nodes = WS.Try("C_TaxiMap.GetAllTaxiNodes", C_TaxiMap.GetAllTaxiNodes, m)
-        if ok and type(nodes) == "table" then
-            for _, node in ipairs(nodes) do
-                local id = WS.Num(node.nodeID)
-                if id then
-                    if not c.taxi[id] then n = n + 1 end
-                    c.taxi[id] = true
-                    c.taxiFromFlightMaster = true
+    local gotAny = false
+    if C_TaxiMap and C_TaxiMap.GetAllTaxiNodes then
+        local taxiMap
+        if GetTaxiMapID then
+            local ok, id = WS.Quiet("GetTaxiMapID", GetTaxiMapID)
+            if ok and WS.Num(id) then taxiMap = id end
+        end
+        if not taxiMap then
+            local map = S.PlayerPos()
+            taxiMap = map and CONT_TO_UIMAP[map] or nil
+        end
+        if taxiMap then
+            local ok, nodes = WS.Try("C_TaxiMap.GetAllTaxiNodes", C_TaxiMap.GetAllTaxiNodes, taxiMap)
+            if ok and type(nodes) == "table" and #nodes > 0 then
+                gotAny = true
+                for _, node in ipairs(nodes) do
+                    local id = WS.Num(node.nodeID)
+                    if id then
+                        local known = taxiNodeKnown(node)
+                        if known == true then
+                            if not c.taxi[id] then n = n + 1 end
+                            c.taxi[id] = true
+                            c.taxiFromFlightMaster = true
+                        elseif known == false then
+                            c.taxi[id] = nil
+                        end
+                    end
+                end
+            end
+        end
+    end
+    -- Fallback for clients where C_TaxiMap.GetAllTaxiNodes is unavailable or empty
+    if not gotAny and type(NumTaxiNodes) == "function" and type(TaxiNodeGetType) == "function" and type(TaxiNodeName) == "function" then
+        local okN, total = WS.Quiet("NumTaxiNodes", NumTaxiNodes)
+        total = okN and WS.Num(total) or 0
+        if total > 0 then
+            local map = S.PlayerPos()
+            local side = WS.Router and WS.Router.SideOf and WS.Router.SideOf(S.Faction()) or nil
+            local cls = S.Class()
+            for i = 1, total do
+                local okT, typ = WS.Quiet("TaxiNodeGetType", TaxiNodeGetType, i)
+                local okNm, nm = WS.Quiet("TaxiNodeName", TaxiNodeName, i)
+                if okT and okNm and type(typ) == "string" and type(nm) == "string" and not WS.IsSecret(typ) and not WS.IsSecret(nm) then
+                    local h = matchHubByTaxiName(nm, map, side, cls)
+                    if h then
+                        if typ == "CURRENT" or typ == "REACHABLE" or typ == "DISTANT" then
+                            if not c.taxi[h.taxiNode] then n = n + 1 end
+                            c.taxi[h.taxiNode] = true
+                            c.taxiFromFlightMaster = true
+                        elseif typ == "NONE" then
+                            c.taxi[h.taxiNode] = nil
+                        end
+                    end
                 end
             end
         end
@@ -208,12 +303,39 @@ function S.CaptureTaxiMap()
     return n
 end
 
--- -> "all" or {[id]=true}, count, note
+-- UI_INFO_MESSAGE: discovering a new flight path while standing at the flight master
+function S.OnNewTaxiPath(msg)
+    if type(msg) ~= "string" or WS.IsSecret(msg) then return nil end
+    local match = (type(ERR_NEWTAXIPATH) == "string" and msg == ERR_NEWTAXIPATH) or msg == "New flight path discovered!"
+    if not match then return nil end
+    local map, x, y = S.PlayerPos()
+    if not (map and TransitGraph and TransitGraph.hubs) then return nil end
+    local side = WS.Router and WS.Router.SideOf and WS.Router.SideOf(S.Faction()) or nil
+    local cls = S.Class()
+    local best, bestD2 = nil, 40 * 40
+    for _, h in ipairs(TransitGraph.hubs) do
+        if h.kind == "fp" and h.taxiNode and h.map == map
+            and (not side or h.faction == 3 or h.faction == side)
+            and (not h.class or h.class == cls) then
+            local dx, dy = h.x - x, h.y - y
+            local d2 = dx * dx + dy * dy
+            if d2 <= bestD2 then best, bestD2 = h, d2 end
+        end
+    end
+    if not best then return nil end
+    local c = S.CharDB()
+    if c.taxi[best.taxiNode] then return nil end
+    c.taxi[best.taxiNode] = true
+    c.taxiFromFlightMaster = true
+    return best.name
+end
+
+-- -> {[id]=true}, count, note
 function S.KnownTaxi()
     local c = S.CharDB()
     local n = 0
     for _ in pairs(c.taxi) do n = n + 1 end
-    if n == 0 then return "all", 0, "no flight masters known yet: assuming all" end
+    if n == 0 then return c.taxi, 0, "none recorded yet (open a flight master map to record yours)" end
     local src = {}
     if c.taxiFromMapApi then src[#src + 1] = "map API" end
     if c.taxiFromFlightMaster then src[#src + 1] = "flight master map" end

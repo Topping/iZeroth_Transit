@@ -330,7 +330,7 @@ local function go(dest)
         Print(string.format("to %s (%s):", dest.name or "?", ctx.faction))
         describe(res.best, ctx.now, "Best")
         for i, a in ipairs(res.alternatives) do describe(a, ctx.now, "Alternative " .. i .. " (without " .. table.concat(a.banned or {}, ", ") .. ")") end
-        if ctx.knownTaxi == "all" then Print("note: " .. info.taxi .. " (open a flight master's map once to record yours)") end
+        if info.taxiCount == 0 then Print("note: " .. info.taxi) end
         if info.epochCount == 0 then Print("note: no transport timings (" .. info.epochs .. "); waits are estimated") end
         Nav.Follow(dest, res, 1, ctx, { fromCommand = true })
     end)
@@ -512,9 +512,9 @@ local function register(e)
     if not ok then WS.failures["event " .. e] = tostring(err) end
 end
 for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "PLAYER_CONTROL_GAINED", "HEARTHSTONE_BOUND",
-    "TAXIMAP_OPENED" }) do register(e) end
+    "TAXIMAP_OPENED", "UI_INFO_MESSAGE" }) do register(e) end
 
-events:SetScript("OnEvent", function(_, event, arg1)
+events:SetScript("OnEvent", function(_, event, arg1, arg2)
     if event == "ADDON_LOADED" then
         if arg1 == "iZeroth_Transit" then
             State.DB()
@@ -533,7 +533,16 @@ events:SetScript("OnEvent", function(_, event, arg1)
         Print("hearthstone bind point recorded.")
     elseif event == "TAXIMAP_OPENED" then
         local n = State.CaptureTaxiMap()
-        if n > 0 then Print(n .. " flight master(s) recorded.") end
+        if n > 0 then
+            Print(n .. " flight master(s) recorded.")
+            if cur then cur.lastPlan = -1e9 end
+        end
+    elseif event == "UI_INFO_MESSAGE" then
+        local learned = State.OnNewTaxiPath(arg2)
+        if learned then
+            Print("flight master recorded: " .. learned .. ".")
+            if cur then cur.lastPlan = -1e9 end
+        end
     end
 end)
 events:SetScript("OnUpdate", onUpdate)

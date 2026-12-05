@@ -187,8 +187,8 @@ test('nearest rest area and mailbox respect Alliance/Horde/Neutral and plan safe
     assert.ok(!/Tarren Mill/i.test(e.name), 'Alliance should never get Tarren Mill: ' + e.name);
   }
   assert.ok(ally.restSheet.shown && !ally.restSheet.err, ally.restSheet.err);
-  assert.match(ally.restSheet.subtitle, /Southshore|Dalaran/i);
+  assert.match(ally.restSheet.subtitle, /Southshore|Dalaran|Amisi/i);
   assert.ok(ally.mailSheet.shown && !ally.mailSheet.err, ally.mailSheet.err);
-  assert.match(ally.mailSheet.subtitle, /Southshore|Dalaran/i);
+  assert.match(ally.mailSheet.subtitle, /Southshore|Dalaran|Amisi/i);
   assert.equal(ally.bb.name, 'Booty Bay');
 });
