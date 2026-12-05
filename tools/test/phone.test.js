@@ -34,6 +34,11 @@ test('phone mode: transit, departures, map, home, put away, without Lua errors',
     __script(P.AppButton("transit"), "OnClick"); ticks(6)
     __out.palette = Transit.Palette.State()
     __out.hosted = Transit.Palette.Hosted()
+    __out.phoneStrata = iZerothPhone and iZerothPhone:GetFrameStrata()
+    __out.pillStrata = iZerothPill and iZerothPill:GetFrameStrata()
+    __script(Transit.Palette.FriendButton(), "OnClick"); ticks(4)
+    __out.friendsFromBtn = Transit.FriendsUI.State()
+    P.Escape(); ticks(4)
     local eb = Transit.Palette.Edit()
     eb:SetText("gadg"); __script(eb, "OnTextChanged", true)
     __out.typed = Transit.Palette.State()
@@ -90,7 +95,13 @@ test('phone mode: transit, departures, map, home, put away, without Lua errors',
   assert.equal(o.on.time, '14:05');
   assert.equal(o.on.battery, 40, 'battery = average durability');
   assert.ok(!o.away.shown && o.back.shown, '/phone puts it away and pulls it out');
-  assert.ok(o.hosted && o.palette.shown && o.palette.focus, 'the Transit app hosts the palette');
+  assert.ok(o.hosted && o.palette.shown && !o.palette.focus, 'the Transit app hosts the palette without stealing keyboard focus');
+  assert.equal(o.phoneStrata, 'MEDIUM', 'phone uses MEDIUM strata so it sits behind the World Map and system dialogs');
+  assert.equal(o.pillStrata, 'MEDIUM', 'collapsed pill uses MEDIUM strata so it sits behind the World Map and system dialogs');
+  assert.deepEqual(o.palette.nearby, ['Flight', 'Rest', 'Mail'], 'Nearby shows icon tiles without capitals or Find a friend');
+  assert.ok(o.palette.shortcuts.some(s => /^Home/.test(s)), 'Home shortcut stays visible');
+  assert.ok(!o.palette.chips.some(c => /Thunder Bluff|Undercity|Find a friend/.test(c)), 'no capitals or Find a friend in quick chips');
+  assert.equal(o.friendsFromBtn.shown, true, 'tapping header Find a friend icon opens FriendsUI');
   assert.equal(o.typed.items[0].name, 'Gadgetzan');
   assert.ok(o.sheetHosted && o.sheet.shown && !o.sheet.err, 'the route shows in the phone: ' + o.sheet.err);
   assert.equal(o.sheet.stops[o.sheet.stops.length - 1].place, 'Gadgetzan');

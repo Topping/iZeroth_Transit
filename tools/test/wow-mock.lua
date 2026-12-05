@@ -41,6 +41,8 @@ local methods = {
     GetAlpha = function(self) return self.__alpha or 1 end,
     IsMouseOver = function() return false end,
     GetFrameLevel = function() return 1 end,
+    SetFrameStrata = function(self, s) self.__strata = s end,
+    GetFrameStrata = function(self) return self.__strata or "MEDIUM" end,
 }
 -- unknown methods (capitalised) are no-ops; other fields are nil, as on real frames
 frameMeta = { __index = function(_, k) return methods[k] or (type(k) == "string" and string.find(k, "^%u") and noop) or nil end }

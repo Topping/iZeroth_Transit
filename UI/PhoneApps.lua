@@ -83,9 +83,6 @@ Z.RegisterApp({
         end
         if not (WS.Palette.IsShown() or WS.RouteSheet.IsShown() or (WS.FriendsUI and WS.FriendsUI.IsShown())) then
             if Nav.Trip() then WS.RouteSheet.ShowTrip() else WS.Palette.Open() end
-        elseif WS.Palette.IsShown() then
-            local ok, eb = pcall(WS.Palette.Edit)
-            if ok and eb then eb:SetFocus() end
         end
     end,
     CanBack = function()

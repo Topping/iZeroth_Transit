@@ -256,10 +256,10 @@ end
 --  Questie townsfolk (bank, auction house, class trainer, repair)
 -------------------------------------------------------------------------------
 Cat.SERVICES = {
-    { key = "bank", label = "Bank", icon = "coins", list = "Banker" },
-    { key = "auction", label = "Auction house", icon = "gavel", list = "Auctioneer" },
-    { key = "trainer", label = "Class trainer", icon = "book", class = true },
-    { key = "repair", label = "Repair", icon = "anvil", list = "Repair" },
+    { key = "bank", label = "Bank", short = "Bank", icon = "coins", list = "Banker" },
+    { key = "auction", label = "Auction house", short = "Auction", icon = "gavel", list = "Auctioneer" },
+    { key = "trainer", label = "Class trainer", short = "Trainer", icon = "book", class = true },
+    { key = "repair", label = "Repair", short = "Repair", icon = "anvil", list = "Repair" },
 }
 local function questie()
     local L = QuestieLoader

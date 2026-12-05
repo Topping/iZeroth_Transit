@@ -18,8 +18,8 @@ BINDING_NAME_TRANSIT_OPEN = "Open Transit"
 
 local W, ROW_H, MAX_ROWS = 420, 44, 6
 local EST_TTL, EST_MOVE, DEBOUNCE = 30, 30, 0.15
-local frame, edit, placeholder, hlAnchor, hl, empty
-local rows, chips, labels = {}, {}, {}
+local frame, edit, placeholder, hlAnchor, hl, empty, friendBtn, friendBadge
+local rows, chips, tiles, labels = {}, {}, {}, {}
 local st = { query = "", items = {}, sel = 1, demo = false, guard = 0, estimateAt = nil }
 local est = {}       -- [key] = { s = seconds | false, at, map, x, y }
 
@@ -27,15 +27,17 @@ local function now() return GetTime and GetTime() or 0 end
 
 -- Two contexts: the floating palette (default) and one hosted in a parent (phone mode, UI/Phone.lua).
 -- Only one is live at a time; swap() moves the widget locals in and out of the context tables.
-local floating = { W = 420, rows = rows, chips = chips, labels = labels }
+local floating = { W = 420, rows = rows, chips = chips, tiles = tiles, labels = labels }
 local hosted = nil                     -- { W, host = { parent, width, onShow, onEscape, onToggle, active } }
 local ctx = floating
 local function swap(to)
     if to == ctx then return end
-    ctx.frame, ctx.edit, ctx.placeholder, ctx.hlAnchor, ctx.hl, ctx.empty = frame, edit, placeholder, hlAnchor, hl, empty
+    ctx.frame, ctx.edit, ctx.placeholder, ctx.hlAnchor, ctx.hl, ctx.empty, ctx.friendBtn, ctx.friendBadge =
+        frame, edit, placeholder, hlAnchor, hl, empty, friendBtn, friendBadge
     ctx = to
-    frame, edit, placeholder, hlAnchor, hl, empty = to.frame, to.edit, to.placeholder, to.hlAnchor, to.hl, to.empty
-    rows, chips, labels, W = to.rows, to.chips, to.labels, to.W
+    frame, edit, placeholder, hlAnchor, hl, empty, friendBtn, friendBadge =
+        to.frame, to.edit, to.placeholder, to.hlAnchor, to.hl, to.empty, to.friendBtn, to.friendBadge
+    rows, chips, tiles, labels, W = to.rows, to.chips, to.tiles, to.labels, to.W
 end
 local function sync()
     local want = (hosted and hosted.host.active()) and hosted or floating
@@ -48,7 +50,7 @@ end
 function P.Host(host)
     if not host then if ctx == hosted then swap(floating) end; hosted = nil; return end
     if hosted then hosted.host = host; return end
-    hosted = { W = host.width, rows = {}, chips = {}, labels = {}, host = host }
+    hosted = { W = host.width, rows = {}, chips = {}, tiles = {}, labels = {}, host = host }
 end
 function P.Hosted() return ctx.host ~= nil end
 P.Sync = sync
@@ -127,42 +129,90 @@ P.Select = selectRow
 
 local activate   -- forward
 
-local function quickChips()
+local function updateFriendBadge()
+    if not friendBtn then return end
+    local n = (WS.Friends and WS.Friends.PendingCount) and WS.Friends.PendingCount() or 0
+    if friendBadge then friendBadge:SetShown(n > 0) end
+    if friendBtn.icon then K.Tint(friendBtn.icon, n > 0 and C.teal or C.text2) end
+end
+
+local function shortcutChips()
     local out = {}
     local home = Cat.Home()
     if home then out[#out + 1] = { label = home.label, icon = "home", entry = home } end
-    out[#out + 1] = { label = "Nearest flight master", icon = "feather", fastest = function() return Cat.NearestFlightMasters(3) end }
-    out[#out + 1] = { label = "Nearest rest area", icon = "inn", fastest = function() return Cat.NearestRestAreas(5) end }
-    out[#out + 1] = { label = "Nearest mailbox", icon = "mail", fastest = function() return Cat.NearestMailboxes(5) end }
-    out[#out + 1] = { label = "Find a friend", icon = "locate", action = function() WS.FriendsUI.Open() end }
     local pin = Cat.MapPin()
     if pin then out[#out + 1] = { label = "Map pin", icon = "pin", entry = pin } end
-    for _, e in ipairs(Cat.Capitals()) do out[#out + 1] = { label = e.name, icon = "castle", entry = e } end
+    return out
+end
+
+local function nearbyActions()
+    local out = {
+        { label = "Flight", full = "Nearest flight master", icon = "feather", fastest = function() return Cat.NearestFlightMasters(3) end },
+        { label = "Rest", full = "Nearest rest area", icon = "inn", fastest = function() return Cat.NearestRestAreas(5) end },
+        { label = "Mail", full = "Nearest mailbox", icon = "mail", fastest = function() return Cat.NearestMailboxes(5) end },
+    }
     for _, s in ipairs(Cat.Services()) do
         local svc = s
-        out[#out + 1] = { label = s.label, icon = s.icon, fastest = function() return Cat.ServiceCandidates(svc, 3) end }
+        out[#out + 1] = { label = s.short or s.label, full = s.label, icon = s.icon, fastest = function() return Cat.ServiceCandidates(svc, 3) end }
     end
     return out
 end
 
-local function chooseChip(q)
-    if st.demo then return end
+local function chooseAction(q)
+    if st.demo or not q then return end
     if q.action then q.action()
     elseif q.entry then activate(q.entry)
     else
         local at = P.Anchor()
         P.Close()
-        WS.RouteSheet.PlanFastest(q.label, q.fastest, at)
+        WS.RouteSheet.PlanFastest(q.full or q.label, q.fastest, at)
     end
 end
 
+local function makeTile(parent, tw)
+    local b = CreateFrame("Button", nil, parent)
+    b:SetSize(tw, 58)
+    b.box = CreateFrame("Frame", nil, b)
+    b.box:SetSize(40, 40)
+    b.box:SetPoint("TOP", b, "TOP", 0, 0)
+    b.fill = K.Slice(b.box, "rr8", "BACKGROUND", 1)
+    b.fill:SetVertexColor(1, 1, 1, A.soft)
+    b.hl = K.Slice(b.box, "rr8", "BACKGROUND", 2)
+    b.hl:SetVertexColor(1, 1, 1, 1)
+    b.hl:SetAlpha(0)
+    b.icon = K.Icon(b.box, "pin", 18, C.text2)
+    b.icon:SetPoint("CENTER", b.box, "CENTER", 0, 0)
+    b.text = K.Text(b, SIZE.label, C.text2, "regular", { justify = "CENTER", width = tw })
+    b.text:SetPoint("TOP", b.box, "BOTTOM", 0, -4)
+    b:SetScript("OnEnter", function(self)
+        K.Tween(self.hl, "hover", nil, 0.08, K.MOTION.hover, function(v) self.hl:SetAlpha(v) end)
+        K.Tint(self.icon, C.text)
+        K.Color(self.text, C.text)
+        if GameTooltip and GameTooltip.SetOwner and self.action then
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:AddLine(self.action.full or self.action.label)
+            GameTooltip:Show()
+        end
+    end)
+    b:SetScript("OnLeave", function(self)
+        K.Tween(self.hl, "hover", nil, 0, K.MOTION.hover, function(v) self.hl:SetAlpha(v) end)
+        K.Tint(self.icon, C.text2)
+        K.Color(self.text, C.text2)
+        if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
+    end)
+    b:SetScript("OnClick", function(self) chooseAction(self.action) end)
+    return b
+end
+
 local function layout()
-    local y = -60
+    local y = -58
     local nl = 0
     for _, l in ipairs(labels) do l:Hide() end
     for _, r in ipairs(rows) do r:Hide() end
     for _, c in ipairs(chips) do c:Hide() end
+    for _, t in ipairs(tiles) do t:Hide() end
     empty:Hide()
+    updateFriendBadge()
     local function placeRows(list, timeFn)
         for i, e in ipairs(list) do
             local r = rows[i]
@@ -195,26 +245,52 @@ local function layout()
         end
         y = y - 8
     end
-    nl = nl + 1; y = label(nl, "Quick", y)
-    local x, rowTop = 14, y
-    for i, q in ipairs(quickChips()) do
-        local c = chips[i]
-        if not c then
-            c = K.Chip(frame, "", {})
-            chips[i] = c
+    local shorts = shortcutChips()
+    if #shorts > 0 then
+        local x, rowTop = 12, y
+        for i, q in ipairs(shorts) do
+            local c = chips[i]
+            if not c then
+                c = K.Chip(frame, "", { icon = q.icon })
+                chips[i] = c
+            end
+            c.quick = q
+            c:SetScript("OnClick", function(self) chooseAction(self.quick) end)
+            c:SetLabel(q.label)
+            if c.icon then K.SetIcon(c.icon, q.icon) end
+            local w = c:GetWidth() or 80
+            if x + w > W - 12 and x > 12 then x = 12; rowTop = rowTop - 32 end
+            c:ClearAllPoints()
+            c:SetPoint("TOPLEFT", frame, "TOPLEFT", x, rowTop)
+            c:Show()
+            x = x + w + 6
         end
-        c.quick = q
-        c:SetScript("OnClick", function(self) chooseChip(self.quick) end)
-        c:SetLabel(q.label)
-        if c.icon then K.SetIcon(c.icon, q.icon) end
-        local w = c:GetWidth() or 80
-        if x + w > W - 14 and x > 14 then x = 14; rowTop = rowTop - 32 end
-        c:ClearAllPoints()
-        c:SetPoint("TOPLEFT", frame, "TOPLEFT", x, rowTop)
-        c:Show()
-        x = x + w + 6
+        y = rowTop - 26 - 14
     end
-    y = rowTop - 26 - 12
+    nl = nl + 1; y = label(nl, "Nearby", y)
+    local near = nearbyActions()
+    local cols = ctx.host and 4 or 7
+    local pad = ctx.host and 12 or 14
+    local gap = ctx.host and 8 or 7
+    local tw = math.floor((W - pad * 2 - gap * (cols - 1)) / cols)
+    for i, a in ipairs(near) do
+        local t = tiles[i]
+        if not t then
+            t = makeTile(frame, tw)
+            tiles[i] = t
+        end
+        t.action = a
+        t:SetSize(tw, 58)
+        t.text:SetWidth(tw)
+        K.SetIcon(t.icon, a.icon)
+        t.text:SetText(a.label)
+        local col, row = (i - 1) % cols, math.floor((i - 1) / cols)
+        t:ClearAllPoints()
+        t:SetPoint("TOPLEFT", frame, "TOPLEFT", pad + col * (tw + gap), y - row * 68)
+        t:Show()
+    end
+    local numRows = math.max(1, math.ceil(#near / cols))
+    y = y - numRows * 68 - 4
     if st.query == "" then
         local rec = Cat.Recent()
         if #rec > 0 then
@@ -253,12 +329,21 @@ local function build()
         frame:SetSize(W, 120)
         frame:EnableMouse(true)
         frame:Hide()
-        -- the search field sits in a soft rounded well instead of on a panel
+        -- the search field sits in a soft rounded well beside the Find-a-friend icon button
         local well = CreateFrame("Frame", nil, frame)
         well:SetPoint("TOPLEFT", frame, "TOPLEFT", 8, -8)
-        well:SetPoint("BOTTOMRIGHT", frame, "TOPRIGHT", -8, -46)
+        well:SetPoint("BOTTOMRIGHT", frame, "TOPRIGHT", -52, -46)
+        well:EnableMouse(true)
+        well:SetScript("OnMouseDown", function() if edit then edit:SetFocus() end end)
         local wb = K.Slice(well, "rr8", "BACKGROUND", 0)
         wb:SetVertexColor(1, 1, 1, A.soft + 0.02)
+
+        friendBtn = K.Button(frame, nil, "ghost", { icon = "locate", height = 38, onClick = function()
+            if not st.demo and WS.FriendsUI then WS.FriendsUI.Open() end
+        end })
+        friendBtn:SetWidth(38)
+        friendBtn.fill:SetVertexColor(1, 1, 1, A.soft + 0.02)
+        friendBtn:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -8, -8)
     else
         frame = CreateFrame("Frame", "TransitPaletteFrame", UIParent)
         frame:SetFrameStrata("DIALOG")
@@ -267,13 +352,36 @@ local function build()
         frame:Hide()
         K.Panel(frame)
         if type(UISpecialFrames) == "table" then table.insert(UISpecialFrames, "TransitPaletteFrame") end
+
+        friendBtn = K.Button(frame, nil, "ghost", { icon = "locate", height = 26, onClick = function()
+            if not st.demo and WS.FriendsUI then WS.FriendsUI.Open() end
+        end })
+        friendBtn:SetWidth(26)
+        friendBtn:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -54, -13)
     end
+
+    friendBadge = K.Tex(friendBtn, "circle", "OVERLAY", 2)
+    friendBadge:SetSize(7, 7)
+    friendBadge:SetPoint("TOPRIGHT", friendBtn, "TOPRIGHT", -4, -4)
+    K.Tint(friendBadge, C.teal, 1)
+    friendBadge:Hide()
+    friendBtn:HookScript("OnEnter", function(self)
+        if GameTooltip and GameTooltip.SetOwner then
+            local n = (WS.Friends and WS.Friends.PendingCount) and WS.Friends.PendingCount() or 0
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:AddLine("Find a friend")
+            if n > 0 then GameTooltip:AddLine(n .. (n == 1 and " pending request" or " pending requests"), C.teal[1], C.teal[2], C.teal[3])
+            else GameTooltip:AddLine("Share locations and route to a friend", 0.55, 0.58, 0.62) end
+            GameTooltip:Show()
+        end
+    end)
+    friendBtn:HookScript("OnLeave", function() if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end end)
 
     local icon = K.Icon(frame, "search", 18, C.text2)
     icon:SetPoint("TOPLEFT", frame, "TOPLEFT", 18, -17)
     edit = CreateFrame("EditBox", nil, frame)
     edit:SetAutoFocus(false)
-    edit:SetSize(W - 46 - (host and 20 or 64), 26)
+    edit:SetSize(W - 46 - (host and 58 or 92), 26)
     edit:SetPoint("TOPLEFT", frame, "TOPLEFT", 46, -13)
     K.SetFont(edit, SIZE.input, "regular")
     edit:SetTextColor(C.text[1], C.text[2], C.text[3], 1)
@@ -337,6 +445,12 @@ local function build()
     local ev = CreateFrame("Frame")
     ev:RegisterEvent("PLAYER_REGEN_DISABLED")
     ev:SetScript("OnEvent", function() if not my.host and ctx == my and frame:IsShown() and not st.demo then P.Close() end end)
+    if not P.listeningFriends and WS.Friends and WS.Friends.On then
+        P.listeningFriends = true
+        WS.Friends.On(function(fev)
+            if fev == "request" or fev == "handled" or fev == "expired" then updateFriendBadge() end
+        end)
+    end
 end
 
 -------------------------------------------------------------------------------
@@ -361,9 +475,14 @@ function P.Open(text)
     else K.Place(frame, nil, { "TOP", UIParent, "TOP", 0, -math.floor((UIParent:GetHeight() or 768) * 0.2) }) end
     edit:SetText(text or "")
     P.Refresh()
-    st.guard = 2
     K.FadeIn(frame)
-    edit:SetFocus()
+    if not ctx.host or (text and text ~= "") then
+        st.guard = 2
+        edit:SetFocus()
+    else
+        st.guard = 0
+        edit:ClearFocus()
+    end
 end
 function P.Close()
     if not frame then return end
@@ -416,8 +535,28 @@ end
 function P.State()
     local items = {}
     for i, e in ipairs(st.items) do items[i] = { name = e.name, key = e.key, zone = e.zone, kind = e.kind, time = rows[i] and rows[i].right:GetText() } end
-    local q = {}
-    for _, c in ipairs(chips) do if c:IsShown() then q[#q + 1] = c.text:GetText() end end
-    return { shown = P.IsShown(), query = st.query, sel = st.sel, items = items, chips = q, focus = edit and edit.__focus }
+    local shortcuts, nearby, q = {}, {}, {}
+    for _, c in ipairs(chips) do
+        if c:IsShown() then
+            local t = c.text:GetText()
+            shortcuts[#shortcuts + 1] = t
+            q[#q + 1] = t
+        end
+    end
+    for _, tl in ipairs(tiles) do
+        if tl:IsShown() then
+            local t = tl.text:GetText()
+            nearby[#nearby + 1] = t
+            q[#q + 1] = t
+        end
+    end
+    return {
+        shown = P.IsShown(), query = st.query, sel = st.sel, items = items,
+        chips = q, shortcuts = shortcuts, nearby = nearby,
+        friendBadge = friendBadge and friendBadge:IsShown() or false,
+        focus = edit and edit.__focus,
+    }
 end
 P.Edit = function() sync(); build(); return edit end
+P.FriendButton = function() sync(); build(); return friendBtn end
+P.NearbyTile = function(i) sync(); build(); return tiles[i] end
