@@ -31,7 +31,11 @@ const MMAP_VERSION = 16;
 const DT_MAGIC = ('D'.charCodeAt(0) << 24) | ('N'.charCodeAt(0) << 16) | ('A'.charCodeAt(0) << 8) | 'V'.charCodeAt(0);
 const EXT_LINK = 0x8000;
 
-const AREA = { MAGMA_SLIME: 8, WATER: 9, GROUND_STEEP: 10, GROUND: 11 };
+// TrinityCore NavArea: 11 = NAV_AREA_GROUND, 12 = NAV_AREA_GROUND_INDOORS (WMO indoor floors, WP-5.2), 9 = water
+const AREA = { MAGMA_SLIME: 8, WATER: 9, GROUND_STEEP: 10, GROUND: 11, GROUND_INDOORS: 12 };
+const NAV_AREA_GROUND = AREA.GROUND, NAV_AREA_GROUND_INDOORS = AREA.GROUND_INDOORS, NAV_AREA_WATER = AREA.WATER;
+// polygons the packer rasterizes: walkable ground (outdoor, steep, indoor) and water
+const isNavArea = (a) => a === AREA.GROUND || a === AREA.GROUND_INDOORS || a === AREA.GROUND_STEEP || a === AREA.WATER;
 
 function parseTile(buf, name) {
   const fail = (m) => { throw new Error(`${name || 'mmtile'}: ${m}`); };
@@ -134,8 +138,11 @@ function loadMap(dir, mapId) {
 }
 
 // Global polygon ids + adjacency (internal neis and matched external tile-border edges).
-// -> { count, tileOf, polyOf, base[], adj: Array<Int32Array> }
-function buildAdjacency(tiles) {
+// -> { count, tileOf, polyOf, base[], adj: Array<Int32Array>, crossLinks }
+// opts.csr: instead of adj, return the closed neighbourhoods as CSR (memory friendly for whole continents):
+//   nbStart: Int32Array(count + 1), nbList: Int32Array - polygon g's sorted { g } + neighbours at
+//   nbList[nbStart[g] .. nbStart[g + 1] - 1]
+function buildAdjacency(tiles, opts = {}) {
   const base = [];
   let count = 0;
   for (const t of tiles) { base.push(count); count += t.polys.length; }
@@ -181,9 +188,22 @@ function buildAdjacency(tiles) {
       }
     }
   }
+  if (opts.csr) {
+    const nbStart = new Int32Array(count + 1);
+    const sets = new Array(count);
+    for (let g = 0; g < count; g++) {
+      const st = new Set(adj[g]); st.add(g);
+      const a = Int32Array.from(st).sort();
+      sets[g] = a; nbStart[g + 1] = nbStart[g] + a.length;
+      adj[g] = null;
+    }
+    const nbList = new Int32Array(nbStart[count]);
+    for (let g = 0; g < count; g++) nbList.set(sets[g], nbStart[g]);
+    return { count, base, tileOf, polyOf, nbStart, nbList, crossLinks };
+  }
   const out = new Array(count);
   for (let g = 0; g < count; g++) out[g] = Int32Array.from(new Set(adj[g]));
   return { count, base, tileOf, polyOf, adj: out, crossLinks };
 }
 
-module.exports = { parseTile, loadMap, listTiles, forEachTri, buildAdjacency, AREA, MMAP_VERSION, EXT_LINK };
+module.exports = { parseTile, loadMap, listTiles, forEachTri, buildAdjacency, AREA, NAV_AREA_GROUND, NAV_AREA_GROUND_INDOORS, NAV_AREA_WATER, isNavArea, MMAP_VERSION, EXT_LINK };
