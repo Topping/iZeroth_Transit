@@ -128,6 +128,8 @@ function Nav.Settings()
     if s.minimapRoute == nil then s.minimapRoute = true end
     if s.corpseRoute == nil then s.corpseRoute = true end
     if s.allowFriendLoc == nil then s.allowFriendLoc = true end
+    if s.allowSplitFlights == nil then s.allowSplitFlights = true end   -- highlight faster land-and-rebook flights
+    if s.adHocFlightPill == nil then s.adHocFlightPill = true end       -- pill on flights that are not part of a trip
     return s
 end
 -- the settings as router bans (nil when nothing is switched off); a ghost only walks
@@ -207,7 +209,8 @@ local function computePolys(trip)
         local polys = {}
         local activeLegs = (trip.res and trip.res.best and trip.res.best.legs) or {}
         for i, l in ipairs(activeLegs) do
-            if (l.mode == "walk" or l.mode == "ride") and l.parts then polys[i] = Router.LegPolyline(TransitGraph, trip.side, l) end
+            if (l.mode == "walk" or l.mode == "ride") and l.parts then polys[i] = Router.LegPolyline(TransitGraph, trip.side, l)
+            elseif l.mode == "fly" and l.hops and WS.Flight then polys[i] = WS.Flight.Polyline(l.hops) end
         end
         if cur ~= trip then return end
         trip.polys = polys
@@ -243,6 +246,8 @@ local function computePolys(trip)
                         for j, ml in ipairs(mlegs) do
                             if (ml.mode == "walk" or ml.mode == "ride") and ml.parts then
                                 sp[j] = Router.LegPolyline(TransitGraph, trip.side, ml)
+                            elseif ml.mode == "fly" and ml.hops and WS.Flight then
+                                sp[j] = WS.Flight.Polyline(ml.hops)
                             end
                         end
                         if T then
@@ -1176,6 +1181,15 @@ events:SetScript("OnEvent", function(_, event, arg1, arg2)
         end
     elseif event == "PLAYER_LOGIN" then
         State.DB()
+        if WS.Flight then
+            -- live flight: tell the UI, and plan again from where the player lands
+            WS.Flight.On(function(ev, fl)
+                if ev == "land" and cur and not fl.aborted then
+                    if cur.pausedAtStop then cur.lastRefresh = -1e9 else cur.lastPlan = -1e9 end
+                end
+                notify("flight", ev, fl)
+            end)
+        end
         after(3, function() State.RefreshTaxi() end)
         Print("loaded. Open the search with /transit, the minimap button or a key binding.")
     elseif event == "PLAYER_ENTERING_WORLD" or event == "PLAYER_CONTROL_GAINED" then

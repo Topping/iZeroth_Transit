@@ -7,11 +7,16 @@
 --      destination use one backward field from it (anchor "to", as the JS);
 --    * ground legs carry `parts` (from, to, anchor) so the spirit can draw the
 --      leg's polyline (R.LegPolyline);
---    * ctx.noAlternatives skips the alternative searches (periodic re-plans).
+--    * ctx.noAlternatives skips the alternative searches (periodic re-plans);
+--    * flights follow Blizzard's TaxiPathGraph: one click = the Dijkstra route (weight straightYards, tie-break
+--      cost, hop count) over the known direct hops, landing at the destination; a second flight from there is a
+--      re-book (never merged, 'split ticket'). ctx.allowSplitFlights == false or the "nosplit" ban suppresses it.
+--      ctx.flightTimes = { ["fpA>fpB"] = s, ["fpA>fpM>fpB"] = s } overrides hop / chain durations.
 --  ctx = { faction = "Alliance"|"Horde"|1|2, now, origin = {map,x,y,name?},
 --          dest = {...}, speeds = {run, mounted, form}, knownTaxi = "all" | {ids} | {[id]=true},
 --          hearth = {map,x,y,readyAt,name?} | nil, teleports = {{spell, readyAt}},
---          epochs = {[routeKey] = {e, acc}}, class = "MAGE"|..., params = {...} }
+--          epochs = {[routeKey] = {e, acc}}, class = "MAGE"|..., params = {...},
+--          flightTimes = {...}, allowSplitFlights = true|false }
 -------------------------------------------------------------------------------
 local WS = Transit or {}
 Transit = WS
@@ -24,7 +29,7 @@ local floor, sqrt, fmod, huge = math.floor, math.sqrt, math.fmod, math.huge
 
 R.DEFAULT_PARAMS = {
     fmInteract = 8, flightStop = 0, mountUp = 3, mountUpMinYards = 60, loading = 8,
-    hearthCast = 10, teleportCast = 10, detour = 1.3, attachHubs = 15,
+    hearthCast = 10, teleportCast = 10, detour = 1.3, attachHubs = 15, flightSplitMinSave = 20, rebookWalkYards = 1200,
 }
 local NON_GROUND = { "fly", "boat", "zeppelin", "tram", "portal", "hearth", "teleport" }
 local IS_NON_GROUND = {}
@@ -116,6 +121,86 @@ function R.RideSeconds(route, i, j)
 end
 
 -------------------------------------------------------------------------------
+--  Blizzard TaxiPathGraph: single-click flight routes
+-------------------------------------------------------------------------------
+local function hopWeight(f, P)
+    if type(f.straightYards) == "number" then return f.straightYards end
+    if type(f.yards) == "number" then return f.yards end
+    local a, b = P.hubById[f.from], P.hubById[f.to]
+    if a and b then return hyp(a.x, a.y, b.x, b.y) end
+    return 0
+end
+local function chainSeconds(hops, params, flightTimes)
+    local parts = { hops[1].from }
+    for i = 1, #hops do parts[#parts + 1] = hops[i].to end
+    local learned = flightTimes[table.concat(parts, ">")]
+    if type(learned) == "number" then return learned end
+    local s = 0
+    for i = 1, #hops do
+        local v = flightTimes[hops[i].from .. ">" .. hops[i].to]
+        s = s + (type(v) == "number" and v or hops[i].seconds)
+        if i > 1 then s = s + params.flightStop end
+    end
+    return s
+end
+local function betterKey(w, c, n, b)
+    if w < b.w - 1e-9 then return true end
+    if math.abs(w - b.w) >= 1e-9 then return false end
+    if c ~= b.c then return c < b.c end
+    return n < b.n
+end
+-- clicksFrom(src) -> { { to, hops = {flight...}, seconds }, ... } sorted by destination id (cached per search)
+local function makeClicks(P, side, cls, fpOk, params, flightTimes)
+    local cache = {}
+    local function edges(h)
+        local out = {}
+        for _, f in ipairs(P.flightsFrom[h] or {}) do
+            if fac(f.faction, side) and not (f.class and f.class ~= cls) and fpOk(P.hubById[f.to]) then out[#out + 1] = f end
+        end
+        return out
+    end
+    return function(src)
+        local out = cache[src]
+        if out then return out end
+        local best = { [src] = { w = 0, c = 0, n = 0 } }
+        local done = {}
+        while true do
+            local u, ub
+            for id, b in pairs(best) do
+                if not done[id] then
+                    if not ub or b.w < ub.w - 1e-9
+                        or (math.abs(b.w - ub.w) < 1e-9 and (b.c < ub.c or (b.c == ub.c and (b.n < ub.n or (b.n == ub.n and id < u))))) then
+                        u, ub = id, b
+                    end
+                end
+            end
+            if not u then break end
+            done[u] = true
+            for _, f in ipairs(edges(u)) do
+                if not done[f.to] then
+                    local w, c, n = ub.w + hopWeight(f, P), ub.c + (f.cost or 0), ub.n + 1
+                    local cur = best[f.to]
+                    if not cur or betterKey(w, c, n, cur) then best[f.to] = { w = w, c = c, n = n, prev = u, hop = f } end
+                end
+            end
+        end
+        out = {}
+        for id, b in pairs(best) do
+            if id ~= src then
+                local hops, x = {}, b
+                while x.prev do hops[#hops + 1] = x.hop; x = best[x.prev] end
+                local n = #hops
+                for i = 1, floor(n / 2) do hops[i], hops[n + 1 - i] = hops[n + 1 - i], hops[i] end
+                out[#out + 1] = { to = id, hops = hops, seconds = chainSeconds(hops, params, flightTimes) }
+            end
+        end
+        table.sort(out, function(a, b) return a.to < b.to end)
+        cache[src] = out
+        return out
+    end
+end
+
+-------------------------------------------------------------------------------
 --  One search
 -------------------------------------------------------------------------------
 local function copy(t, extra)
@@ -124,6 +209,8 @@ local function copy(t, extra)
     if extra then for k, v in pairs(extra) do o[k] = v end end
     return o
 end
+
+local clicksOf = setmetatable({}, { __mode = "k" })  -- search result -> its single-click route table
 
 local function search(graph, ctx, params, bans)
     local P = prepare(graph)
@@ -157,6 +244,10 @@ local function search(graph, ctx, params, bans)
         for _, p in ipairs(P.portalsFrom[h.id] or {}) do if fac(p.faction, side) then return true end end
         return false
     end
+
+    local noSplit = ctx.allowSplitFlights == false or banKey.nosplit == true
+    local flightTimes = ctx.flightTimes or {}
+    local clicks = makeClicks(P, side, cls, fpOk, params, flightTimes)
 
     local origin = copy({ name = "Start" }, ctx.origin)
     local dest = copy({ name = "Destination" }, ctx.dest)
@@ -249,8 +340,9 @@ local function search(graph, ctx, params, bans)
         local useMount = mountSpeed ~= nil and (mountedNow or yards > params.mountUpMinYards)
         local extra = (useMount and not mountedNow) and params.mountUp or 0
         local arr = t + extra + yards / (useMount and mountSpeed or run)
-        local target = (to == "D") and "D" or ((useMount and "w:" or "g:") .. to)
         local k = string.sub(from, 1, 1)
+        local nofly = noSplit and (k == "f" or k == "v") and yards <= params.rebookWalkYards
+        local target = (to == "D") and "D" or ((nofly and (useMount and "v:" or "f:") or (useMount and "w:" or "g:")) .. to)
         local anchor = ((k == "O" or k == "X") and to ~= "D") and "from" or "to"
         relax(from, target, arr, { mode = useMount and "ride" or "walk", from = fromPos, to = toPos, depart = t, arrive = arr, yards = yards, anchor = anchor })
     end
@@ -263,22 +355,9 @@ local function search(graph, ctx, params, bans)
             if st == "D" then break end
             local p = posOf(st)
             local kind = string.sub(st, 1, 1)
-            if kind == "a" then -- airborne over a flight master
-                local hid = string.sub(st, 3)
-                local h = hubById[hid]
-                relax(st, "g:" .. hid, t, { mode = "land", from = h, to = h, depart = t, arrive = t })
-                for _, f in ipairs(P.flightsFrom[hid] or {}) do
-                    if fac(f.faction, side) and not (f.class and f.class ~= cls) then
-                        local to = hubById[f.to]
-                        if fpOk(to) then
-                            local arr = t + params.flightStop + f.seconds
-                            relax(st, "a:" .. f.to, arr, { mode = "fly", from = h, to = to, depart = t, arrive = arr, hop = f, board = false })
-                        end
-                    end
-                end
-            else
+            do
                 -- every other state is on the ground
-                local mountedNow = kind == "w"
+                local mountedNow = kind == "w" or kind == "v"
                 if kind == "O" or kind == "X" then
                     for _, a in ipairs(attach(st)) do
                         groundLeg(st, p, mountedNow, a.to, a.to == "D" and dest or hubById[a.to], a.yards, t)
@@ -291,16 +370,12 @@ local function search(graph, ctx, params, bans)
                         if usable(o) then groundLeg(st, h, mountedNow, w.to, o, w.yards, t) end
                     end
                     if toDest[hid] then groundLeg(st, h, mountedNow, "D", dest, toDest[hid], t) end
-                    -- flights
-                    if fpOk(h) and not banMode.fly and not banKey["fly@" .. hid] then
-                        for _, f in ipairs(P.flightsFrom[hid] or {}) do
-                            if fac(f.faction, side) and not (f.class and f.class ~= cls) then
-                                local to = hubById[f.to]
-                                if fpOk(to) then
-                                    local arr = t + params.fmInteract + f.seconds
-                                    relax(st, "a:" .. f.to, arr, { mode = "fly", from = h, to = to, depart = t, arrive = arr, hop = f, board = true, key = "fly@" .. hid })
-                                end
-                            end
+                    -- flights: one click = Blizzard's route to any known destination; landing ends the flight
+                    if kind ~= "f" and kind ~= "v" and fpOk(h) and not banMode.fly and not banKey["fly@" .. hid] then
+                        for _, c in ipairs(clicks(hid)) do
+                            local to = hubById[c.to]
+                            local arr = t + params.fmInteract + c.seconds
+                            relax(st, (noSplit and "f:" or "g:") .. c.to, arr, { mode = "fly", from = h, to = to, depart = t, arrive = arr, click = c, key = "fly@" .. hid })
                         end
                     end
                     -- boats, zeppelins, trams
@@ -364,7 +439,9 @@ local function search(graph, ctx, params, bans)
     end
     local n = #raw
     for i = 1, floor(n / 2) do raw[i], raw[n + 1 - i] = raw[n + 1 - i], raw[i] end
-    return { arrive = dist.D, seconds = dist.D - now, legs = R.FinishLegs(raw), side = side }
+    local res = { arrive = dist.D, seconds = dist.D - now, legs = R.FinishLegs(raw, function(id) local h = hubById[id]; return h and h.name end), side = side }
+    clicksOf[res] = clicks
+    return res
 end
 
 -------------------------------------------------------------------------------
@@ -377,19 +454,13 @@ local function placeOf(p)
 end
 
 -- Merge flight hops into one 'fly' leg (with via), drop landings and empty ground legs, merge ground legs.
-function R.FinishLegs(raw)
+function R.FinishLegs(raw, hubName)
     local out = {}
     for _, l in ipairs(raw) do
         local last = out[#out]
         local isGround = l.mode == "walk" or l.mode == "ride"
-        if l.mode == "land" then
-            if last and last.mode == "fly" then last._landed = true end
-        elseif isGround and l.yards < 0.5 and l.arrive - l.depart < 1e-9 then
+        if isGround and l.yards < 0.5 and l.arrive - l.depart < 1e-9 then
             -- nothing: an empty ground leg
-        elseif l.mode == "fly" and not l.board and last and last.mode == "fly" and not last._landed then
-            last.via[#last.via + 1] = last.to.name
-            last.to = placeOf(l.to); last.arrive = l.arrive
-            if l.hop.src == "estimated" then last.estimatedTime = true end
         elseif isGround and last and last.mode == l.mode then
             last.via = last.via or {}
             last.via[#last.via + 1] = last.to.name
@@ -404,14 +475,24 @@ function R.FinishLegs(raw)
             if l.docked then o.docked = true end
             if l.route then o.route = l.route; o.vessel = l.vessel end
             if l.spell then o.spell = l.spell end
-            if l.mode == "fly" then o.via = {}; if l.hop.src == "estimated" then o.estimatedTime = true end end
+            if l.mode == "fly" then
+                local hops = l.click.hops
+                o.via = {}
+                local ok, est = true, false
+                for k, f in ipairs(hops) do
+                    if k < #hops then o.via[#o.via + 1] = hubName and hubName(f.to) or f.to end
+                    if type(f.pathId) ~= "number" then ok = false end
+                    if f.src == "estimated" then est = true end
+                end
+                if ok then o.hops = {}; for k, f in ipairs(hops) do o.hops[k] = f.pathId end end
+                if est then o.estimatedTime = true end
+            end
             if isGround then o.parts = { { from = l.from, to = l.to, anchor = l.anchor } } end
             o._key = l.key
             out[#out + 1] = o
         end
     end
     for _, o in ipairs(out) do
-        o._landed = nil
         if o.yards ~= nil then o.yards = floor(o.yards + 0.5) end
     end
     return out
@@ -450,6 +531,59 @@ function R.BansOf(banned, base)
     return mergeBans(base, modes, keys)
 end
 
+-- Runs of consecutive fly legs (land & re-book) and the time they save against the one-click flight:
+-- { { i, j, directSeconds, splitSeconds, saved }, ... } (only where the one-click route exists)
+local function splitRuns(res, params)
+    local runs, legs = {}, res.legs
+    local i = 1
+    while i <= #legs do
+        if legs[i].mode == "fly" then
+            local j = i
+            while j + 1 <= #legs and legs[j + 1].mode == "fly" do j = j + 1 end
+            if j > i then
+                local a, b = legs[i].from.hub, legs[j].to.hub
+                local c
+                if a and b then
+                    for _, x in ipairs(clicksOf[res](a)) do if x.to == b then c = x break end end
+                end
+                if c then
+                    local splitSeconds = legs[j].arrive - legs[i].depart - params.fmInteract
+                    runs[#runs + 1] = { i = i, j = j, directSeconds = c.seconds, splitSeconds = splitSeconds, saved = c.seconds - splitSeconds }
+                end
+            end
+            i = j
+        end
+        i = i + 1
+    end
+    return runs
+end
+local function r1(v) return floor(v * 10 + 0.5) / 10 end
+local function tagSplits(res, params, runs)
+    for _, r in ipairs(runs) do
+        if r.saved >= params.flightSplitMinSave - 1e-9 then
+            for k = r.i, r.j do
+                local l = res.legs[k]
+                l.splitFlight = true; l.splitRebookAt = res.legs[r.i].to.name
+                l.directSeconds = r1(r.directSeconds); l.savedSeconds = r1(r.saved)
+            end
+        end
+    end
+end
+-- bans for "the same trip without the land-and-rebook": no consecutive flights, and no boarding at the rebook hubs
+-- (otherwise a short walk away and back would count as a one-click flight)
+local function directBans(res, runs, base)
+    local keys = { "nosplit" }
+    for _, r in ipairs(runs) do
+        for k = r.i, r.j - 1 do
+            local h = res.legs[k].to.hub
+            if h then keys[#keys + 1] = "fly@" .. h end
+        end
+    end
+    return R.MergeBans(base, nil, keys), keys
+end
+local function hasFly(res) for _, l in ipairs(res.legs) do if l.mode == "fly" then return true end end return false end
+local function anySplit(res) for _, l in ipairs(res.legs) do if l.splitFlight then return true end end return false end
+
 -- ctx.bans (optional) applies to the best and to every alternative (user settings, a followed alternative)
 function R.Plan(graph, ctx)
     local params = {}
@@ -462,8 +596,28 @@ function R.Plan(graph, ctx)
     end
     local best = search(graph, ctx, params, ctx.bans)
     if not best then return { best = nil, alternatives = {} } end
+    -- split tickets: keep a land-and-rebook only where it beats the one-click flight by flightSplitMinSave
+    local directAlt
+    if ctx.allowSplitFlights ~= false then
+        local runs = splitRuns(best, params)
+        local small, big = {}, {}
+        for _, r in ipairs(runs) do
+            if r.saved < params.flightSplitMinSave - 1e-9 then small[#small + 1] = r else big[#big + 1] = r end
+        end
+        if #small > 0 then
+            local ns = search(graph, ctx, params, (directBans(best, small, ctx.bans)))
+            if ns and ns.arrive - best.arrive < params.flightSplitMinSave then best = ns; runs, big = {}, {} end
+        end
+        tagSplits(best, params, runs)
+        if not ctx.noAlternatives and anySplit(best) then
+            local bans, keys = directBans(best, big, ctx.bans)
+            local d = search(graph, ctx, params, bans)
+            if d and hasFly(d) then d.banned = keys; d.splitAlternative = "direct"; directAlt = d; best.splitAlternative = "split" end
+        end
+    end
     local alternatives = {}
     if ctx.noAlternatives then return { best = best, alternatives = alternatives } end
+    if directAlt then alternatives[1] = directAlt end
     local seen = { [R.ModeSeq(best.legs)] = true }
     local nonGround = {}
     for _, l in ipairs(best.legs) do if IS_NON_GROUND[l.mode] then nonGround[#nonGround + 1] = l end end
@@ -484,6 +638,7 @@ function R.Plan(graph, ctx)
         if #alternatives >= 2 then break end
         local alt = search(graph, ctx, params, mergeBans(ctx.bans, b.modes, b.keys))
         if alt then
+            if ctx.allowSplitFlights ~= false then tagSplits(alt, params, splitRuns(alt, params)) end
             local k = R.ModeSeq(alt.legs)
             if not seen[k] then
                 seen[k] = true
@@ -495,7 +650,7 @@ function R.Plan(graph, ctx)
             end
         end
     end
-    if #alternatives == 2 and alternatives[2].arrive < alternatives[1].arrive then
+    if #alternatives == 2 and not directAlt and alternatives[2].arrive < alternatives[1].arrive then
         alternatives[1], alternatives[2] = alternatives[2], alternatives[1]
     end
     return { best = best, alternatives = alternatives }

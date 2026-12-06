@@ -28,6 +28,15 @@ local function spare(s)
 end
 
 local function destName(trip) return trip and trip.dest and trip.dest.name or "" end
+local function townOfName(n) return string.match(tostring(n or ""), "^[^,]+") or tostring(n or "") end
+local function mmss(s)
+    s = math.max(0, floor((s or 0) + 0.5))
+    return string.format("%d:%02d", floor(s / 60), s % 60)
+end
+local function liveFlight(t)
+    local F = WS.Flight
+    return F and F.Active and F.Active(t) or nil
+end
 
 -- what to say for leg l at time t -> line1, line2, ring remaining, ring total, ring colour
 function PL.Describe(it, t, trip)
@@ -53,8 +62,19 @@ function PL.Describe(it, t, trip)
         end
         return M .. " to " .. town, "On board · " .. K.Dur(l.arrive - t) .. " to go", l.arrive - t, math.max(1, l.arrive - dep), C.teal
     elseif m == "fly" then
-        local onTaxi = select(2, WS.Quiet("UnitOnTaxi", UnitOnTaxi, "player"))
-        return "Fly to " .. town, (onTaxi == true) and "In flight" or "Talk to the flight master", l.arrive - t, dur, C.teal
+        local fl = liveFlight(t)
+        if fl and fl.remaining then
+            -- re-anchored on the live flight: the countdown follows the real position, not the stale plan
+            local dest = fl.destName and townOfName(fl.destName) or town
+            local second = "In flight · " .. mmss(fl.remaining) .. " left"
+            if l.splitFlight and l.splitRebookAt then second = second .. " · land & re-book" end
+            return "Fly to " .. dest, second, fl.remaining, math.max(1, fl.totalSeconds or dur), C.teal, fl.remaining + math.max(0, it.arrive - l.arrive)
+        end
+        local second = "Talk to the flight master"
+        if l.splitFlight and l.splitRebookAt and (nxt and nxt.mode == "fly") then
+            second = "Click " .. townOfName(l.splitRebookAt) .. " · land & re-book"
+        end
+        return "Fly to " .. town, second, l.arrive - t, dur, C.teal
     elseif m == "hearth" or m == "teleport" then
         local ready = l.depart + (l.wait or 0)
         local first = m == "hearth" and "Use your hearthstone" or ("Cast " .. RS.LegText(l))
@@ -175,6 +195,19 @@ local function paint()
     if nextBtn then nextBtn:Hide() end
     arriveTime:Show(); arriveLabel:Show()
     if not src then return end
+    if src.adHocFlight then
+        local fl = liveFlight(t)
+        if not fl then return end
+        local l1 = fl.destName and ("Fly to " .. townOfName(fl.destName)) or "In flight"
+        local l2 = fl.remaining and ("In flight · " .. mmss(fl.remaining) .. " left") or "In flight"
+        ring:SetColor(C.teal)
+        ring:SetCountdown(fl.remaining or 0, math.max(1, fl.totalSeconds or 1))
+        line1:SetText(l1); line2:SetText(l2)
+        arriveTime:SetText(K.Dur(fl.remaining or 0)); arriveLabel:SetText("arrive")
+        view = { line1 = l1, line2 = l2, ringLeft = fl.remaining or 0, ringTotal = fl.totalSeconds or 1, ringText = ring.text:GetText(),
+            frac = ring.frac, arrive = arriveTime:GetText(), adHocFlight = true }
+        return
+    end
     if not (src.res and src.res.best) then
         local idx = isMulti and (src.stopIdx or 1) or nil
         local l1 = isMulti and string.format("%d/%d · %s", idx, nStops, destName(src)) or destName(src)
@@ -192,7 +225,7 @@ local function paint()
         return
     end
     local it = src.res.best
-    local a, b, left, total, col = PL.Describe(it, t, src)
+    local a, b, left, total, col, arriveIn = PL.Describe(it, t, src)
     local idx
     if isMulti then
         idx = src.stopIdx or 1
@@ -201,7 +234,7 @@ local function paint()
     line1:SetText(a); line2:SetText(b)
     ring:SetColor(col)
     ring:SetCountdown(left, total)
-    arriveTime:SetText(K.Dur(it.arrive - t)); arriveLabel:SetText("arrive")
+    arriveTime:SetText(K.Dur(arriveIn or (it.arrive - t))); arriveLabel:SetText("arrive")
     view = { line1 = a, line2 = b, ringLeft = left, ringTotal = total, ringText = ring.text:GetText(), frac = ring.frac, arrive = arriveTime:GetText() }
     if isMulti then
         view.stopIdx = idx
@@ -251,7 +284,7 @@ local function build()
     local cb = K.Tex(closeBtn, "circle", "ARTWORK", 0); cb:SetAllPoints(); K.Tint(cb, K.Mix(C.panel, C.white, 0.14), 1)
     local ci = K.Icon(closeBtn, "close", 12, C.text); ci:SetPoint("CENTER")
     closeBtn:SetAlpha(0)
-    closeBtn:SetScript("OnClick", function() if src and src.demo then PL.Hide() else Nav.Stop() end end)
+    closeBtn:SetScript("OnClick", function() if src and (src.demo or src.adHocFlight) then PL.Hide() else Nav.Stop() end end)
     local acc, hovered = 0, false
     frame:SetScript("OnUpdate", function(_, dt)
         local over = (frame.IsMouseOver and frame:IsMouseOver(8, -8, -8, 8)) and true or false
@@ -309,8 +342,20 @@ function PL.Demo(v, point, rel, relPoint, x, y)
     K.FadeIn(frame)
 end
 
-Nav.On(function(ev, trip)
-    if ev == "start" then PL.Show(trip)
+-- an unplanned flight (no trip): an ad-hoc pill with the live countdown; gone on landing
+local function onFlight(fev, fl)
+    if fev == "takeoff" then
+        if Nav.Trip() or Nav.Settings().adHocFlightPill == false then return end
+        PL.Show({ adHocFlight = true, dest = { name = fl and fl.destName or "" } })
+    elseif fev == "land" then
+        if src and src.adHocFlight then PL.Hide() end
+    end
+end
+PL.OnFlight = onFlight
+
+Nav.On(function(ev, trip, extra)
+    if ev == "flight" then onFlight(trip, extra)
+    elseif ev == "start" then PL.Show(trip)
     elseif ev == "replan" or ev == "replan_failed" or ev == "polys" or ev == "pause" or ev == "step" or ev == "refresh" then
         if src == trip then paint() elseif not src and trip == Nav.Trip() then PL.Show(trip) end
     elseif ev == "stop" then if src == trip then PL.Hide() end
