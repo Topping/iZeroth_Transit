@@ -1,40 +1,82 @@
 # Transit data sources and provenance
 
-Everything in `Data/Graph.lua`, `Data/WalkNet.lua` (the walk net below in compact strings),
-`tools/out/graph.json` and `tools/out/walknet.json` is compiled by
-`tools/build-data.js` from the local files below (paths relative to `Interface/AddOns`). Nothing is
-downloaded. Input paths are set in `CONFIG` at the top of `build-data.js`.
+iZeroth: Transit is built from one authoritative game-data source, the Blizzard **World of Warcraft Forever**
+client (`wowf`), pinned to build **`1.60.1.71309`**, plus our own clean-room offline pipeline. No third-party
+addon code or addon data is used as an input.
 
-**Before publishing:** the graph mixes GPL-3.0 data (AzerothTripview), CC BY-NC-SA 4.0 data (RestedXP
-flight times and one waypoint) and data with no stated licence (ForeverDungeonJournal). A published
-addon carrying `Graph.lua` as built today would need permission from the ForeverDungeonJournal author and
-would be bound by GPL-3.0 and BY-NC-SA terms, which conflict with each other (NC and SA versus GPL). The
-`src` field on flights and the per-section notes below say which records come from where, so the
-affected parts can be dropped or rebuilt from the game's own tables.
+## 1. Blizzard DB2 tables (`wowf` 1.60.1.71309)
 
-| Input | Taken | Used for | Licence |
-|---|---|---|---|
-| `Reroute/tools/data/db2/TaxiNodes.csv`, `TaxiPath.csv`, `TaxiPathNode.csv` | flight-master id, name, position, faction bits (Flags & 3); flight-path rows; path points (3D length of each hop) | `hubs` (kind fp), `flights` (from/to, `yards`, estimated seconds) | Blizzard game data (DB2 build 1.60.1.71139, exported by wago.tools; fetched earlier for Reroute) |
-| `Reroute/tools/data/db2/UiMap.csv`, `UiMapAssignment.csv` | zone/city rectangles in world yards | uiMap -> world conversion (FDJ portals, inns, regions), zone rectangles in `walknet.json` | Blizzard game data, as above |
-| `Reroute/tools/lib/travel-data.js`, `luasv.js` | code: `parseCsv`, `readTable`, `buildTaxi`, `buildUiMap`, `makeZoneLocator`, `buildWalknet`, `Heap`, `createWalkNet` (copied with small changes, see file headers); `luasv.js` copied unchanged | `tools/lib/db2.js`, `tools/lib/walknet.js`, `tools/lib/luasv.js` | the project owner's own code |
-| `AzerothTripview/AzerothTripviewData.lua` | `ns.routes`: key, kind, faction, vessel, period, twin, docks {place, map, x, y, arrive, depart} (14 routes, client build 1.60.1.70790) | `transports`, dock `hubs` | GPL-3.0 (AzerothTripview by Cloverdev; its TOC credits Blizzard TaxiPathNode/TransportAnimation data, NauticusClassicResurrected (MIT) round-trip measurements, CMaNGOS (GPL-3.0) tram spawns) |
-| `AzerothTripview/AzerothTripviewData.lua` (again) | per route: `x[]`/`y[]` (ship position every `step` = 1 s), `maps` runs, `jumps`, `clockq`, dock `place` names and raw dock spots | `Data/Routes.lua` (`TransitRoutes`, written by `build-data.js`; full 1-s rate kept, tenths of a yard, delta-encoded strings; per-map bounding boxes precomputed) | GPL-3.0 |
-| `AzerothTripview/AzerothTripview.lua` (1.16.1, code, not data) | the timing model, ported to `Core/Clock.lua`: `Calibrate` (source preference), `SEED.Twins`, `CLOCK` (server millisecond counter: wrap 4294967.296 s, lag 1 s, tol 2.5 s; also emitted as `TransitRoutes.clock`), `SEED.Solve`/`SEED.Run`, `RIDE` (sampling, `FillWindow`, `Misfit`, `FitStretch`, `Evaluate` and their thresholds), `COMM` (prefix `AzTripview`, `S|`/`Q|` messages, channels, rate limits, staleness), `StateAt`, `PosAt`, the heading derivation | `Core/Clock.lua` | GPL-3.0 |
-| `AzerothTripview/AzerothTripviewPiers.lua` | pier point per dock | dock hub position (where the player stands) | GPL-3.0 |
-| `AzerothTripview/AzerothTripviewFlightTimes.lua` | measured whole-trip flight seconds per faction, `from>to` | `flights` with `src: "measured"` (direct hops only); multi-hop check in `build-report.json` | the file states it is InFlight's Classic Era times with WoW Forever corrections, MIT (InFlight, (c) 2009-2024 TotalPackage, 2022 Deranjata, 2025-2026 LudiusMaximus); shipped inside a GPL-3.0 addon |
-| `AzerothTripview/AzerothTripviewFlights.lua` | yards per flight path | cross-check only (DB2 hop yards agree within 0.08 %); nothing copied | GPL-3.0 |
-| `RXPGuides/DB/forever/flightData.lua` | `addon.FPDB[faction][from][to]` seconds | `flights` with `src: "rxp"` (8 direct hops with no measured time) | CC BY-NC-SA 4.0 (RestedXP) |
-| `RXPGuides/Guides/forever/Alliance-1-13_Human.lua` | one waypoint: "Enter the Deeprun Tram", `.goto 1453/0,522.000,-8352.101` | position of hub `pt:tram-sw` | CC BY-NC-SA 4.0 (RestedXP) |
-| `ForeverDungeonJournal/Data/WalkNet.lua` | `FDJ.WALKNET` (nodes, edges "a b yards cost flags"), `FDJ.WALKNET_AVOID` | `tools/out/walknet.json`; all `walk` yards; router ground legs | **no licence stated** (ForeverDungeonJournal by Exehn) |
-| `ForeverDungeonJournal/Systems/MapMarkers.lua` (`local Way`, `local RIDES`, ~lines 2658-2770) | `Way.ISLANDS`, `Way.SHORE`, `Way.BOXES` (ground regions); `Way.INNS` (capital innkeepers); `RIDES` portals (Darnassus <-> Rut'theran) | `regions`, `inns`, portal hubs `pt:darnassus`/`pt:ruttheran`; boat/zeppelin RIDES used only to cross-check dock positions (`build-report.json` `ridesVsDocks`) | **no licence stated** |
-| `WhatsTraining/Classes/Mage.lua`, `Druid.lua`, `Shaman.lua` | spell id, name, level, faction of Teleport: * and Astral Recall | `teleports` (spell, class, faction, level) | MIT (What's Training? 9.3.1; Forever rewrite by Zerka) |
-| `QuestieDB/QuestieDB_Forever.toc`, `support/Forever/Zones/areaIdToUiMapId.lua`, `support/Forever/FactionTemplates/factionTemplateClassic.lua`, `Reroute/tools/data/db2/AreaTable.csv` | Innkeeper NPCs (`npcFlags & 128`) and Mailbox objects (name matches `Mailbox`) with spawns and faction masks; missing Forever faction IDs inferred via AreaTable, WalkNet avoid zones, and nearest hub/innkeeper (`tools/lib/questiedb.js`) | `restAreas`, `mailboxes` (all faction-tagged `1`/`2`/`3`) | GPL-3.0 (QuestieDB Forever) + Blizzard DB2 (`AreaTable.csv`, build 1.60.1.71139) |
-| general knowledge (no file) | teleport landing points of 3561, 3562, 3563, 3565, 3566, 3567, 18960 (Classic server `spell_target_position` values, from memory); Deeprun Tram Ironforge entrance and both tunnel-side points | `teleports[].to` (all `approx: true`), hubs `pt:tram-if`, `pt:tram-sw-in`, `pt:tram-if-in` (`approx: true`) | facts, unverified; replace with in-game readings |
+Eleven DB2 tables are fetched as CSV with the `wago-tools` MCP (`wago_fetch_db2`, pinned to the exact
+`wowf` build above; never downloaded by hand or with `curl`/`wget`) into the gitignored directory
+`tools/data/db2/`. `tools/build-data.js` reads that directory (override with `WOW_DB2_DIR`).
 
-`Data/SelfTest.lua` holds no input data: it is the JS planner's answers on the fixed cases of
-`tools/lib/selftest-cases.js`, for `/ws selftest`.
+| Table | Used for |
+|---|---|
+| `TaxiNodes` | flight-master id, name, position, faction bits (`Flags & 3`); `hubs` of kind `fp` (`tools/lib/flights.js`, `tools/build-data.js`) |
+| `TaxiPath` | direct flight hops and boat routes (`tools/lib/flights.js`, `tools/lib/transports.js`) |
+| `TaxiPathNode` | path points: 3D yards per flight hop; boat stop nodes (`Delay > 0`) in loop order (`tools/lib/flights.js`, `tools/lib/transports.js`) |
+| `TransportAnimation` | Deeprun Tram keyframes: period, dwell and car offsets (`tools/lib/transports.js`) |
+| `AreaTrigger` | places the tram track ends in the map-369 frame (`tools/lib/transports.js`) |
+| `UiMap` | UI map rectangles in world yards (`tools/lib/zones.js`) |
+| `UiMapAssignment` | UI map to world-instance assignment and zone rectangles (`tools/lib/zones.js`, `tools/build-data.js`) |
+| `Map` | map layout for the TrinityCore navmesh extractor (`tools/nav/extract/`, via the `Map.db2` patch) |
+| `AreaTable` | area reference data fetched with the set; no JS compiler in this tree reads it |
+| `SpellName` | names of the teleport and portal spells (`tools/build-data.js`) |
+| `SpellLevels` | level requirements of the teleport spells (`tools/build-data.js`) |
 
-Derived values (no external source): estimated flight seconds = hop yards / 29.981 yd/s (least-squares fit
-over the 266 direct hops that have a measured time); `walk` yards = the walk net's route (FDJ cost, reported
-in yards) or straight line x 1.3 where there is no net; the Dalaran teleport landing = the Dalaran zeppelin
-dock (no landing point known).
+## 2. Static factual tables (`tools/data/*.json`)
+
+Hand-written facts that are not in the DB2 tables. Each file carries `db2Build: "1.60.1.71309"` where it
+refers to game data.
+
+| File | Contents |
+|---|---|
+| `tools/data/world-facts.json` | ground regions (`regions`), portal and inn hubs, and the world-facts used to place them |
+| `tools/data/teleports.json` | class teleport and portal spells (spell id, class, faction, level, cast time) and their landing points; landing points marked `approx: true` are unverified and should be replaced with in-game readings |
+| `tools/data/transport-ids.json` | ids that select the boat, zeppelin and tram entries from the DB2 tables (`tools/lib/transports.js`) |
+| `tools/data/flight-times.json` | own flight-time measurements, keyed per direct hop; empty by default, so every hop uses the DB2 yards estimate |
+
+## 3. Clean-room compilers
+
+| Path | Role |
+|---|---|
+| `tools/build-data.js` | the build: reads `tools/data/db2/` and `tools/data/*.json`, writes `Data/Graph.lua`, `Data/Routes.lua`, `Data/Zones.lua`, `Data/SelfTest.lua`, and the intermediate `tools/out/graph.json`, `tools/out/walknet.json` |
+| `tools/lib/transports.js` | boats, zeppelins and the Deeprun Tram from `TaxiPath`, `TaxiPathNode`, `TransportAnimation`, `AreaTrigger` (writes `Data/Routes.lua`) |
+| `tools/lib/flights.js` | direct flight hops from `TaxiNodes`, `TaxiPath`, `TaxiPathNode` (writes `Data/FlightPaths.lua`) |
+| `tools/lib/zones.js` | zone rectangles from `UiMap` and `UiMapAssignment` (writes `Data/Zones.lua`) |
+
+Supporting modules in `tools/lib/` (`db2.js`, `heap.js`, `ground.js`, `router.js`, `lua-emit.js`,
+`luasv.js`, `selftest-cases.js`) are our own code and contain no external data.
+
+## 4. Clean-room navmesh pipeline
+
+Walking paths are terrain-true. The navmesh is generated from the `wowf` client by our own tooling and
+packed into our own format; the shipped data is our output, not a third-party dump.
+
+| Path | Role |
+|---|---|
+| `tools/nav/extract/` | extraction from the client with TrinityCore's extractors and `mmaps_generator`, built with `trinitycore-wowf.patch` (the `Map.db2` layout fix and the agent-size settings for this client). `config.json` records the effective values and the command line. Extracted output lives outside the repository and is never committed. |
+| `tools/nav/pack/` | our offline packer (`cellSize = 5.0 yd`): converts the `.mmtile` navmesh into `b64zlib` HPA* packs for Maps `0` (Eastern Kingdoms), `1` (Kalimdor) and `2991` (Zephras Isle). The packs ship as the LoadOnDemand addons `iZeroth_Transit_Nav_EK`, `iZeroth_Transit_Nav_Kalimdor` and `iZeroth_Transit_Nav_Zephras` (MIT). |
+| `tools/nav/hub-matrix.js` | terrain-true hub-to-hub walking yards from the packs, written to `tools/out/hub-walk.json`; used by `tools/build-data.js` for the walk matrix of maps `0`, `1` and `2991` |
+
+## 5. Derived values (no external source)
+
+- Estimated flight seconds: hop yards / 30 yd/s, plus the node delays from `TaxiPathNode`; replaced by the
+  learned or measured values in `tools/data/flight-times.json` where those exist.
+- `walk` yards: the terrain-true hub-matrix value where a nav pack covers the map; otherwise straight-line
+  distance x 1.3 (`walkDetour`). Routes longer than 6000 yd are not walkable (`walkMaxYards`).
+- Dalaran teleport landing: the Dalaran zeppelin dock (no separate landing point is known).
+
+## 6. Generated outputs
+
+`Data/Graph.lua`, `Data/Routes.lua`, `Data/Zones.lua`, `Data/FlightPaths.lua` and `Data/SelfTest.lua` are
+generated; do not edit them by hand. `tools/out/` and `tools/data/db2/` are gitignored build artifacts.
+`Data/SelfTest.lua` holds no input data: it records the JS planner's answers on the fixed cases in
+`tools/lib/selftest-cases.js`, for `/transit selftest`.
+
+## 7. Rebuilding
+
+```bash
+npm run build:data       # rebuild Data/*.lua from tools/data/db2/ and tools/data/*.json
+node tools/nav/hub-matrix.js   # refresh tools/out/hub-walk.json from the nav packs
+```
