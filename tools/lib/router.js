@@ -23,7 +23,7 @@
 //   hearth/tele  any ground state max(t, readyAt) + cast (+ loading screen when the map changes)
 
 const { makeGround } = require('./ground');
-const { Heap } = require('./walknet');
+const { Heap } = require('./heap');
 
 const DEFAULT_PARAMS = {
   fmInteract: 8,        // s: talk to the flight master and take off

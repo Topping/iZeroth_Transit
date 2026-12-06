@@ -17,7 +17,7 @@ local WS = Transit or {}
 Transit = WS
 local R = {}
 WS.Router = R
-local WN, HP = WS.WalkNet, WS.Heap
+local HP = WS.Heap
 local makeGround = WS.Ground.Make
 
 local floor, sqrt, fmod, huge = math.floor, math.sqrt, math.fmod, math.huge

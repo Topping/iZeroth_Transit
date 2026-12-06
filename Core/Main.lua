@@ -6,7 +6,7 @@
 -------------------------------------------------------------------------------
 local WS = Transit or {}
 Transit = WS
-local State, Router, Spirit, WN, Jobs, MR = WS.State, WS.Router, WS.Spirit, WS.WalkNet, WS.Jobs, WS.MultiRoute
+local State, Router, Spirit, Jobs, MR = WS.State, WS.Router, WS.Spirit, WS.Jobs, WS.MultiRoute
 local Print, Try, Num = WS.Print, WS.Try, WS.Num
 local floor, abs = math.floor, math.abs
 
@@ -290,9 +290,9 @@ function Nav.Plan(dest, cb)
         if not ctx then cb(nil, info); return end
         ctx.bans = Nav.SettingBans(dest)
         withTerrain(ctx, 2.0)
-        local t0, f0 = clock(), WN.stats.fieldMs
+        local t0 = clock()
         local res = Router.Plan(TransitGraph, ctx)
-        WS.timing.planWall, WS.timing.planFieldMs = clock() - t0, WN.stats.fieldMs - f0
+        WS.timing.planWall = clock() - t0
         if not res.best then cb(nil, "no way found"); return end
         cb(res, ctx, info)
     end)
@@ -422,9 +422,9 @@ local function replan()
         end
         ctx.bans, ctx.noAlternatives = trip.bans, true
         withTerrain(ctx, 1.0)
-        local t0, f0 = clock(), WN.stats.fieldMs
+        local t0 = clock()
         local res = Router.Plan(TransitGraph, ctx)
-        WS.timing.planWall, WS.timing.planFieldMs = clock() - t0, WN.stats.fieldMs - f0
+        WS.timing.planWall = clock() - t0
         if cur ~= trip or trip.pausedAtStop or trip.stopIdx ~= idx or trip.dest ~= dest or (trip._rev or 0) ~= rev then return end
         trip._needsReplan = nil
         if not res.best then
@@ -573,9 +573,9 @@ function Nav.NextStop()
         if ctx then
             ctx.bans, ctx.noAlternatives = trip.bans, true
             withTerrain(ctx, 1.0)
-            local t0, f0 = clock(), WN.stats.fieldMs
+            local t0 = clock()
             local res = Router.Plan(TransitGraph, ctx)
-            WS.timing.planWall, WS.timing.planFieldMs = clock() - t0, WN.stats.fieldMs - f0
+            WS.timing.planWall = clock() - t0
             if cur ~= trip or trip.pausedAtStop or trip.stopIdx ~= idx or trip.dest ~= dest or (trip._rev or 0) ~= rev then return end
             if res and res.best then
                 planned = true
@@ -927,7 +927,7 @@ local function selftest()
             Print(string.format("%s %s: %.3f s %s (JS %.3f s %s) %.0f ms", ok and "|cff40ff40pass|r" or "|cffff4040FAIL|r", c.id,
                 b and b.seconds or -1, modes, e.seconds, e.modes, ms))
         end
-        Print(string.format("self-test: %d passed, %d failed; last field %.0f ms over %d nodes", pass, fail, WN.last.ms or 0, WN.last.nodes or 0))
+        Print(string.format("self-test: %d passed, %d failed", pass, fail))
     end)
 end
 
@@ -951,8 +951,6 @@ local function status()
     local _, _, epNote = State.Epochs(t)
     Print("transport timings: " .. epNote)
     if WS.Clock and WS.Clock.Status then Print("clocks: " .. tostring(WS.Clock.Status())) end
-    Print(string.format("last field search: %.1f ms (%s, %d nodes settled, map %s); %d fields, %.0f ms in all",
-        WN.last.ms or 0, WN.last.kind or "-", WN.last.nodes or 0, tostring(WN.last.map), WN.stats.fields, WN.stats.fieldMs))
     if WS.timing.planWall then Print(string.format("last plan: %.0f ms wall, %.0f ms in field searches", WS.timing.planWall, WS.timing.planFieldMs or 0)) end
     local s = Nav.Settings()
     Print(string.format("settings: hearthstone %s, class teleports %s; jobs: %s, %d queued", s.useHearth and "on" or "off", s.useTeleports and "on" or "off",

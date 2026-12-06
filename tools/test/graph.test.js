@@ -79,35 +79,7 @@ test('Data/Graph.lua also parses with the general luasv parser to the same data'
   assert.deepStrictEqual(g, graph);
 });
 
-test('restAreas and mailboxes have valid fields and faction-safe assignments', () => {
-  assert.ok(Array.isArray(graph.restAreas) && graph.restAreas.length >= 40, 'restAreas populated');
-  assert.ok(Array.isArray(graph.mailboxes) && graph.mailboxes.length >= 100, 'mailboxes populated');
-  for (const list of [graph.restAreas, graph.mailboxes]) {
-    for (const p of list) {
-      assert.ok(typeof p.name === 'string' && p.name.length > 0);
-      assert.ok([0, 1, 2991].includes(p.map), p.name);
-      assert.ok(Number.isFinite(p.x) && Number.isFinite(p.y), p.name);
-      assert.ok([1, 2, 3].includes(p.faction), `${p.name} bad faction ${p.faction}`);
-    }
-  }
-  const byName = (list, re) => list.filter(p => re.test(p.name));
-  // Alliance-only hubs (including WoW Forever Dalaran & Farholde Keep) must never allow Horde
-  for (const re of [/^Stormwind/, /^Ironforge/, /^Darnassus/, /^Southshore/, /^Farholde Keep/, /^Dalaran/]) {
-    for (const p of [...byName(graph.restAreas, re), ...byName(graph.mailboxes, re)]) {
-      assert.equal(p.faction, 1, `${p.name} should be Alliance-only, got ${p.faction}`);
-    }
-  }
-  // Horde-only hubs (including WoW Forever Rog'mar) must never allow Alliance
-  for (const re of [/^Orgrimmar/, /^Undercity/, /^Thunder Bluff/, /^Tarren Mill/, /^Grom'gol/, /^Rog'mar/]) {
-    for (const p of [...byName(graph.restAreas, re), ...byName(graph.mailboxes, re)]) {
-      assert.equal(p.faction, 2, `${p.name} should be Horde-only, got ${p.faction}`);
-    }
-  }
-  // Neutral hubs (including WoW Forever Powderfuse Port & Summit of Eternity) allow both
-  for (const re of [/^Booty Bay/, /^Gadgetzan/, /^Ratchet/, /^Everlook/, /^Light's Hope Chapel/, /^Powderfuse Port/, /^Summit of Eternity/]) {
-    const rest = byName(graph.restAreas, re);
-    const mail = byName(graph.mailboxes, re);
-    assert.ok(rest.length > 0 && mail.length > 0, `expected neutral rest+mail for ${re}`);
-    for (const p of [...rest, ...mail]) assert.equal(p.faction, 3, `${p.name} should be Neutral, got ${p.faction}`);
-  }
+test('restAreas and mailboxes are no longer baked into the graph (POI provider layer, WP-1B)', () => {
+  assert.equal(graph.restAreas, undefined);
+  assert.equal(graph.mailboxes, undefined);
 });

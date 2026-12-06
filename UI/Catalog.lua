@@ -9,7 +9,7 @@ local WS = Transit or {}
 Transit = WS
 local Cat = {}
 WS.Catalog = Cat
-local State, Router, WN, Jobs, HP = WS.State, WS.Router, WS.WalkNet, WS.Jobs, WS.Heap
+local State, Router, Jobs, HP = WS.State, WS.Router, WS.Jobs, WS.Heap
 local Quiet, Num = WS.Quiet, WS.Num
 
 local floor, sqrt = math.floor, math.sqrt
@@ -26,7 +26,7 @@ function Cat.Town(name) return trim(string.match(name or "", "^[^,(]*") or name)
 
 local zoneCache = {}
 function Cat.ZoneName(map, x, y)
-    local id = WN.ZoneAt and WN.ZoneAt(map, x, y)
+    local id = WS.Ground and WS.Ground.ZoneAt(map, x, y)
     if id then
         local n = zoneCache[id]
         if n == nil then

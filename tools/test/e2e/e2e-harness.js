@@ -381,7 +381,7 @@ do
     end
   end
 
-  -- Map rectangles (seeded with 1414 & 1415; populated with TransitWalkNet.zones after TOC load)
+  -- Map rectangles (seeded with 1414 & 1415; populated with TransitZones after TOC load)
   __e2eRects = {
     [1411] = { 1, -1716.67, 1808.33, -7250, -1962.5 },
     [1413] = { 1, -5143.75, 1612.5, -7510.42, 2622.92 },
@@ -420,8 +420,8 @@ do
     if __mock.uiMapID then return __mock.uiMapID end
     if __mock.inst == nil then return nil end
     local bestId, bestArea
-    if TransitWalkNet and TransitWalkNet.zones then
-      for _, z in ipairs(TransitWalkNet.zones) do
+    if TransitZones then
+      for _, z in ipairs(TransitZones) do
         if z[2] == __mock.inst and __mock.px >= z[3] and __mock.px <= z[4] and __mock.py >= z[5] and __mock.py <= z[6] then
           local area = (z[4] - z[3]) * (z[6] - z[5])
           if not bestArea or area < bestArea then bestId, bestArea = z[1], area end
@@ -592,8 +592,8 @@ end
 
 const POST_TOC_LUA = `
 do
-  if TransitWalkNet and TransitWalkNet.zones then
-    for _, z in ipairs(TransitWalkNet.zones) do
+  if TransitZones then
+    for _, z in ipairs(TransitZones) do
       __e2eRects[z[1]] = { z[2], z[3], z[4], z[5], z[6] }
     end
   end
