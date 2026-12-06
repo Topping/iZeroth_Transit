@@ -364,7 +364,7 @@ end
 --  cands() runs inside the job (it may yield); cb(res, ctx, info, entry) or cb(nil, reason)
 -------------------------------------------------------------------------------
 function Cat.PlanFastest(cands, cb)
-    Jobs.Foreground("fastest", function()
+    return Jobs.Foreground("fastest", function()
         local list = cands()
         if #list == 0 then cb(nil, "nothing found nearby"); return end
         local best, bestS

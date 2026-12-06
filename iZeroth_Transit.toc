@@ -25,6 +25,7 @@ Core\Clock.lua
 Core\Spirit.lua
 Core\Terrain.lua
 Core\Jobs.lua
+Core\MultiRoute.lua
 Core\Main.lua
 Core\Corpse.lua
 Core\Friends.lua

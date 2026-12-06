@@ -49,13 +49,17 @@ Z.RegisterApp({
         content.SetContentHeight(Z.SH)
         transit.content = content
         WS.Palette.Host({ parent = content, width = Z.SW, active = Z.ModeOn,
-            onShow = function() Z.Show("transit") end,
+            onShow = function() Z.Show("transit"); if Z.SyncBack then Z.SyncBack() end end,
             onEscape = function() Z.Home() end,
             onToggle = function()
                 if Z.IsShown() and Z.App() == "transit" then Z.Hide() else Z.Open("transit") end
             end })
         WS.RouteSheet.Host({ parent = content, width = Z.SW, active = Z.ModeOn,
-            onShow = function() Z.Show("transit") end,
+            onShow = function() Z.Show("transit"); if Z.SyncBack then Z.SyncBack() end end,
+            onLayout = function(h)
+                content.SetContentHeight(h)
+                content.Scroll(0)
+            end,
             onBack = function()
                 WS.RouteSheet.Close()
                 WS.Palette.Open()
@@ -86,11 +90,18 @@ Z.RegisterApp({
         end
     end,
     CanBack = function()
-        return (WS.FriendsUI and WS.FriendsUI.IsShown()) or WS.RouteSheet.IsShown()
+        return (WS.FriendsUI and WS.FriendsUI.IsShown())
+            or WS.RouteSheet.IsShown()
+            or (WS.Palette.IsPickMode and WS.Palette.IsPickMode())
     end,
     OnBack = function()
         if WS.FriendsUI and WS.FriendsUI.IsShown() then
             WS.FriendsUI.Close(); WS.Palette.Open()
+            if transit.content then transit.content.Reset() end
+            return true
+        end
+        if WS.Palette.IsPickMode and WS.Palette.IsPickMode() then
+            WS.Palette.CancelPick()
             if transit.content then transit.content.Reset() end
             return true
         end
@@ -104,6 +115,9 @@ Z.RegisterApp({
     OnHide = function()
         local ok, eb = pcall(WS.Palette.Edit)
         if ok and eb then eb:ClearFocus() end
+        if WS.Palette.IsPickMode and WS.Palette.IsPickMode() and Z.App() ~= "transit" then
+            WS.Palette.Close(true)
+        end
     end,
     Widget = function()
         local trip = Nav.Trip()
@@ -111,6 +125,25 @@ Z.RegisterApp({
         local it, t = trip.res.best, State.Now()
         local l = Nav.CurrentLeg(it, t)
         local badge = l and WS.RouteSheet.Badge(l, t)
+        if trip.stops and #trip.stops >= 2 then
+            local idx, n = trip.stopIdx or 1, #trip.stops
+            local frac = string.format("%d/%d", idx, n)
+            if trip.pausedAtStop and idx < n then
+                local nxt = trip.stops[idx + 1]
+                local legPlan = trip.multi and trip.multi.legs and trip.multi.legs[idx + 1]
+                local eta = (legPlan and legPlan.seconds) or (legPlan and legPlan.it and legPlan.it.seconds)
+                return {
+                    label = "Waiting · " .. frac,
+                    title = "Next: " .. tostring(nxt and nxt.name or "?"),
+                    text = "Tap Next in pill" .. (eta and (" · " .. K.Dur(eta)) or ""),
+                }
+            end
+            return {
+                label = "Navigating",
+                title = frac .. " · " .. tostring(trip.dest and trip.dest.name or "?"),
+                text = "Arrive in " .. K.Dur((it.arrive or t) - t) .. (l and (" · " .. WS.RouteSheet.LegText(l)) or "") .. (badge and (" · " .. badge) or ""),
+            }
+        end
         return { label = "Navigating", title = tostring(trip.dest and trip.dest.name or "?"),
             text = "Arrive in " .. K.Dur((it.arrive or t) - t) .. (l and (" · " .. WS.RouteSheet.LegText(l)) or "") .. (badge and (" · " .. badge) or "") }
     end,
@@ -155,11 +188,24 @@ end
 Nav.On(function(ev, trip)
     if not Z.ModeOn() then return end
     local name = trip and trip.dest and trip.dest.name or "your destination"
+    local isMulti = trip and trip.stops and #trip.stops >= 2
+    local frac = isMulti and string.format("%d/%d · ", trip.stopIdx or 1, #trip.stops) or ""
     if ev == "start" then
         tripMemo = { trip = trip }
         local left, at = arriveIn(trip)
         tripMemo.arrive = at
-        notify("Navigating to " .. name, left and ("Arrive in " .. K.Dur(left)) or "", "route")
+        notify("Navigating to " .. frac .. name, left and ("Arrive in " .. K.Dur(left)) or "", "route")
+    elseif ev == "pause" then
+        if isMulti and (trip.stopIdx or 1) < #trip.stops then
+            local idx, n = trip.stopIdx or 1, #trip.stops
+            local nxt = trip.stops[idx + 1]
+            local nxtName = nxt and nxt.name or "next stop"
+            notify("Arrived at " .. name, "Next: " .. nxtName .. " (" .. idx .. "/" .. n .. ")", "check")
+        end
+    elseif ev == "step" then
+        local left, at = arriveIn(trip)
+        tripMemo = { trip = trip, arrive = at }
+        notify("Next stop " .. frac .. name, left and ("Arrive in " .. K.Dur(left)) or "", "route")
     elseif ev == "replan" then
         local left, at = arriveIn(trip)
         if at and tripMemo.trip == trip and tripMemo.arrive and math.abs(at - tripMemo.arrive) > 60 then
@@ -173,7 +219,7 @@ end)
 -- transport legs about to leave and tight catches (looked at once a second)
 local function watchLegs()
     local trip = Nav.Trip()
-    if not (trip and trip.res and trip.res.best) then return end
+    if not (trip and trip.res and trip.res.best) or trip.pausedAtStop then return end
     if tripMemo.trip ~= trip then tripMemo = { trip = trip, arrive = select(2, arriveIn(trip)) } end
     local t = State.Now()
     for _, l in ipairs(trip.res.best.legs) do

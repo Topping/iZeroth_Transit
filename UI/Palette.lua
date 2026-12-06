@@ -20,7 +20,7 @@ local W, ROW_H, MAX_ROWS = 420, 44, 6
 local EST_TTL, EST_MOVE, DEBOUNCE = 30, 30, 0.15
 local frame, edit, placeholder, hlAnchor, hl, empty, friendBtn, friendBadge
 local rows, chips, tiles, labels = {}, {}, {}, {}
-local st = { query = "", items = {}, sel = 1, demo = false, guard = 0, estimateAt = nil }
+local st = { query = "", items = {}, sel = 1, demo = false, guard = 0, estimateAt = nil, pick = nil }
 local est = {}       -- [key] = { s = seconds | false, at, map, x, y }
 
 local function now() return GetTime and GetTime() or 0 end
@@ -164,8 +164,18 @@ local function chooseAction(q)
     elseif q.entry then activate(q.entry)
     else
         local at = P.Anchor()
-        P.Close()
-        WS.RouteSheet.PlanFastest(q.full or q.label, q.fastest, at)
+        local pick = st.pick
+        st.pick = nil
+        if placeholder then placeholder:SetText("Search places") end
+        P.Close(true)
+        if pick and pick.onPick then
+            Cat.PlanFastest(q.fastest, function(_, _, _, entry)
+                if entry then pick.onPick(entry, at)
+                elseif pick.onCancel then pick.onCancel() end
+            end)
+        else
+            WS.RouteSheet.PlanFastest(q.full or q.label, q.fastest, at)
+        end
     end
 end
 
@@ -320,6 +330,15 @@ end
 -------------------------------------------------------------------------------
 --  Build
 -------------------------------------------------------------------------------
+local function cancelPick()
+    local pick = st.pick
+    if not pick then return false end
+    st.pick = nil
+    if placeholder then placeholder:SetText("Search places") end
+    if pick.onCancel then pick.onCancel() end
+    return true
+end
+
 local function build()
     if frame then return end
     local my = ctx
@@ -339,7 +358,11 @@ local function build()
         wb:SetVertexColor(1, 1, 1, A.soft + 0.02)
 
         friendBtn = K.Button(frame, nil, "ghost", { icon = "locate", height = 38, onClick = function()
-            if not st.demo and WS.FriendsUI then WS.FriendsUI.Open() end
+            if not st.demo and WS.FriendsUI then
+                st.pick = nil
+                if placeholder then placeholder:SetText("Search places") end
+                WS.FriendsUI.Open()
+            end
         end })
         friendBtn:SetWidth(38)
         friendBtn.fill:SetVertexColor(1, 1, 1, A.soft + 0.02)
@@ -354,7 +377,11 @@ local function build()
         if type(UISpecialFrames) == "table" then table.insert(UISpecialFrames, "TransitPaletteFrame") end
 
         friendBtn = K.Button(frame, nil, "ghost", { icon = "locate", height = 26, onClick = function()
-            if not st.demo and WS.FriendsUI then WS.FriendsUI.Open() end
+            if not st.demo and WS.FriendsUI then
+                st.pick = nil
+                if placeholder then placeholder:SetText("Search places") end
+                WS.FriendsUI.Open()
+            end
         end })
         friendBtn:SetWidth(26)
         friendBtn:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -54, -13)
@@ -420,7 +447,12 @@ local function build()
         P.Refresh()
     end)
     edit:SetScript("OnEscapePressed", function(self)
-        if my.host then self:ClearFocus(); my.host.onEscape() else P.Close() end
+        if my.host then
+            self:ClearFocus()
+            if P.IsPickMode() then P.CancelPick() else my.host.onEscape() end
+        else
+            P.Close()
+        end
     end)
     edit:SetScript("OnEnterPressed", function() if st.items[st.sel] then activate(st.items[st.sel]) end end)
     local lastKeyAt, lastKey
@@ -437,6 +469,14 @@ local function build()
         edit:ClearFocus()
         Jobs.CancelBackground("estimate")
         st.demo = false
+        if st.pick then
+            if my.host and (not my.host.active() or (WS.Phone and (not WS.Phone.IsShown() or WS.Phone.App() ~= "transit"))) then
+                st.pick = nil
+                if placeholder then placeholder:SetText("Search places") end
+                return
+            end
+            cancelPick()
+        end
     end)
     frame:SetScript("OnUpdate", function()
         if st.guard > 0 then st.guard = st.guard - 1 end
@@ -464,10 +504,15 @@ function P.Anchor()
     return nil
 end
 
-function P.Open(text)
+function P.Open(text, opts)
+    if type(text) == "table" and opts == nil then
+        opts = text
+        text = opts.text
+    end
     sync()
     build()
-    if ctx.host then ctx.host.onShow() end
+    st.pick = (opts and (opts.onPick or opts.onCancel or opts.placeholder)) and opts or nil
+    if placeholder then placeholder:SetText((st.pick and st.pick.placeholder) or "Search places") end
     if WS.RouteSheet and WS.RouteSheet.IsShown() then WS.RouteSheet.Close() end
     if WS.FriendsUI and WS.FriendsUI.IsShown() then WS.FriendsUI.Close() end
     st.demo = false
@@ -476,6 +521,7 @@ function P.Open(text)
     edit:SetText(text or "")
     P.Refresh()
     K.FadeIn(frame)
+    if ctx.host then ctx.host.onShow() end
     if not ctx.host or (text and text ~= "") then
         st.guard = 2
         edit:SetFocus()
@@ -484,11 +530,30 @@ function P.Open(text)
         edit:ClearFocus()
     end
 end
-function P.Close()
-    if not frame then return end
+function P.OpenPick(opts)
+    P.Open(opts and opts.text, opts)
+end
+function P.IsPickMode()
+    return st.pick ~= nil and P.IsShown()
+end
+function P.CancelPick()
+    if not st.pick then return false end
+    P.Close(false)
+    return true
+end
+function P.Close(silent)
+    if not frame then
+        if silent then st.pick = nil else cancelPick() end
+        return
+    end
     edit:ClearFocus()
     Jobs.CancelBackground("estimate")
+    if silent then
+        st.pick = nil
+        if placeholder then placeholder:SetText("Search places") end
+    end
     K.FadeOut(frame)
+    if not silent then cancelPick() end
 end
 function P.IsShown() return frame and frame:IsShown() and not frame.__closing or false end
 function P.Toggle()
@@ -512,9 +577,16 @@ end
 activate = function(e)
     if not e or st.demo then return end
     local at = P.Anchor()
+    local pick = st.pick
+    st.pick = nil
+    if placeholder then placeholder:SetText("Search places") end
     Cat.PushRecent(e)
-    P.Close()
-    WS.RouteSheet.PlanTo(e, at)
+    P.Close(true)
+    if pick and pick.onPick then
+        pick.onPick(e, at)
+    else
+        WS.RouteSheet.PlanTo(e, at)
+    end
 end
 
 -- gallery: canned times, no planning
@@ -555,6 +627,9 @@ function P.State()
         chips = q, shortcuts = shortcuts, nearby = nearby,
         friendBadge = friendBadge and friendBadge:IsShown() or false,
         focus = edit and edit.__focus,
+        picking = st.pick ~= nil,
+        pickMode = st.pick ~= nil,
+        placeholder = placeholder and placeholder:GetText() or nil,
     }
 end
 P.Edit = function() sync(); build(); return edit end

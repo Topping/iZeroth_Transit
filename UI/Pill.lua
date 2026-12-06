@@ -15,7 +15,7 @@ local C, A, SIZE = K.C, K.A, K.SIZE
 local floor = math.floor
 
 local W, H, ARRIVED_FOR = 380, 50, 4
-local frame, ring, line1, line2, arriveTime, arriveLabel, divider, chevron, closeBtn, check
+local frame, ring, line1, line2, arriveTime, arriveLabel, divider, chevron, closeBtn, check, nextBtn
 local src            -- what the pill shows: a trip (Nav.Trip()) or the gallery's canned one
 local arrivedAt, arrivedName
 local view = {}      -- the last painted state (tests)
@@ -67,10 +67,75 @@ function PL.Describe(it, t, trip)
 end
 
 
+local function nextLegPreview(trip, t)
+    local idx = trip.stopIdx or 1
+    local n = trip.stops and #trip.stops or 0
+    local nxtStop = trip.stops and trip.stops[idx + 1]
+    local legPlan = trip.multi and trip.multi.legs and trip.multi.legs[idx + 1]
+    local it = legPlan and legPlan.it
+    local eta = (legPlan and legPlan.seconds) or (it and it.seconds)
+    local primary
+    if it and it.legs then
+        for _, l in ipairs(it.legs) do
+            if l.mode ~= "walk" and l.mode ~= "ride" then primary = l; break end
+        end
+        primary = primary or it.legs[1]
+    end
+    local badge, col
+    if primary then badge, col = RS.Badge(primary, t) end
+    local modeStr
+    if primary then
+        if RS.TRANSPORT[primary.mode] or primary.mode == "fly" or primary.mode == "portal" or primary.mode == "hearth" or primary.mode == "teleport" then
+            modeStr = RS.MODE[primary.mode] or primary.mode
+        else
+            modeStr = RS.LegText(primary)
+        end
+    else
+        modeStr = "Right here"
+    end
+    local parts = {}
+    if eta then parts[#parts + 1] = K.Dur(eta) end
+    if modeStr then parts[#parts + 1] = modeStr end
+    if badge then parts[#parts + 1] = badge end
+    local nxtName = (nxtStop and nxtStop.name) or "?"
+    local title = string.format("%d/%d · Next: %s", idx, n, nxtName)
+    local sub = table.concat(parts, " · ")
+    local nextText = "Next: " .. nxtName .. (eta and (" · " .. K.Dur(eta)) or "")
+    return title, sub, nextText, (col == C.amber) and C.amber or C.teal, idx, n
+end
+
+local function sheetVisible()
+    if not (RS and RS.IsShown and RS.IsShown()) then return false end
+    if RS.Hosted and RS.Hosted() then
+        return (WS.Phone and WS.Phone.IsShown and WS.Phone.IsShown() and WS.Phone.App and WS.Phone.App() == "transit") and true or false
+    end
+    return true
+end
+
+local function toggleSheet()
+    if sheetVisible() then
+        if RS.Hosted and RS.Hosted() and WS.Phone and WS.Phone.Hide then
+            WS.Phone.Hide()
+        else
+            RS.Close()
+        end
+    else
+        RS.ShowTrip()
+    end
+end
+
+local function updateChevron()
+    if not (chevron and chevron.icon) then return end
+    K.SetIcon(chevron.icon, sheetVisible() and "chevron-up" or "chevron-down")
+end
+
 local function paint()
     if not frame then return end
+    updateChevron()
     local t = State.Now()
     if arrivedAt then
+        if nextBtn then nextBtn:Hide() end
+        arriveTime:Show(); arriveLabel:Show()
         ring:SetCountdown(0, 1, "")
         check:Show()
         line1:SetText("You have arrived")
@@ -79,15 +144,70 @@ local function paint()
         view = { line1 = "You have arrived", line2 = arrivedName, arrived = true }
         return
     end
+    local nStops = src and src.stops and #src.stops or 0
+    local isMulti = nStops >= 2
+    if isMulti and src.pausedAtStop and (src.stopIdx or 1) < nStops then
+        local l1, l2, nText, col, idx, n = nextLegPreview(src, t)
+        ring:SetColor(col)
+        ring:SetCountdown(0, 1, "")
+        check:Show()
+        line1:SetText(l1)
+        line2:SetText(l2)
+        arriveTime:SetText(""); arriveLabel:SetText("")
+        arriveTime:Hide(); arriveLabel:Hide()
+        if nextBtn then nextBtn:Show() end
+        view = {
+            line1 = l1,
+            line2 = l2,
+            ringLeft = 0,
+            ringTotal = 1,
+            ringText = "",
+            frac = 0,
+            arrive = "",
+            stopIdx = idx,
+            stopCount = n,
+            pausedAtStop = true,
+            nextText = nText,
+        }
+        return
+    end
     check:Hide()
-    if not (src and src.res and src.res.best) then return end
+    if nextBtn then nextBtn:Hide() end
+    arriveTime:Show(); arriveLabel:Show()
+    if not src then return end
+    if not (src.res and src.res.best) then
+        local idx = isMulti and (src.stopIdx or 1) or nil
+        local l1 = isMulti and string.format("%d/%d · %s", idx, nStops, destName(src)) or destName(src)
+        local l2 = src._needsReplan and "Planning route…" or "No route"
+        line1:SetText(l1); line2:SetText(l2)
+        ring:SetColor(C.teal)
+        ring:SetCountdown(0, 1, "")
+        arriveTime:SetText(""); arriveLabel:SetText("")
+        view = { line1 = l1, line2 = l2, ringLeft = 0, ringTotal = 1, ringText = "", frac = 0, arrive = "" }
+        if isMulti then
+            view.stopIdx = idx
+            view.stopCount = nStops
+            view.pausedAtStop = false
+        end
+        return
+    end
     local it = src.res.best
     local a, b, left, total, col = PL.Describe(it, t, src)
+    local idx
+    if isMulti then
+        idx = src.stopIdx or 1
+        a = string.format("%d/%d · %s", idx, nStops, a)
+    end
     line1:SetText(a); line2:SetText(b)
     ring:SetColor(col)
     ring:SetCountdown(left, total)
     arriveTime:SetText(K.Dur(it.arrive - t)); arriveLabel:SetText("arrive")
     view = { line1 = a, line2 = b, ringLeft = left, ringTotal = total, ringText = ring.text:GetText(), frac = ring.frac, arrive = arriveTime:GetText() }
+    if isMulti then
+        view.stopIdx = idx
+        view.stopCount = nStops
+        view.pausedAtStop = false
+    end
 end
 
 local function build()
@@ -108,7 +228,7 @@ local function build()
     line1:SetPoint("TOPLEFT", frame, "TOPLEFT", 52, -9)
     line2 = K.Text(frame, SIZE.small, C.text2, "regular", { width = W - 52 - 120 })
     line2:SetPoint("TOPLEFT", line1, "BOTTOMLEFT", 0, -3)
-    chevron = K.Button(frame, nil, "ghost", { icon = "chevron-down", height = 28, onClick = function() RS.ShowTrip() end })
+    chevron = K.Button(frame, nil, "ghost", { icon = "chevron-down", height = 28, onClick = function() toggleSheet(); updateChevron() end })
     chevron:SetWidth(28)
     chevron.fill:SetAlpha(0)
     chevron:SetPoint("RIGHT", frame, "RIGHT", -12, 0)
@@ -119,6 +239,12 @@ local function build()
     arriveTime:SetPoint("CENTER", frame, "RIGHT", -72, 7)
     arriveLabel = K.Text(frame, SIZE.label, C.text2, "regular", { justify = "CENTER", width = 56 })
     arriveLabel:SetPoint("CENTER", frame, "RIGHT", -72, -8)
+    nextBtn = K.Button(frame, "Next ->", "primary", { height = 28, onClick = function(_, btn)
+        if not btn or btn == "LeftButton" or btn == "LeftButtonUp" then Nav.NextStop() end
+    end })
+    nextBtn:SetWidth(56)
+    nextBtn:SetPoint("CENTER", frame, "RIGHT", -72, 0)
+    nextBtn:Hide()
     closeBtn = CreateFrame("Button", nil, frame)
     closeBtn:SetSize(20, 20)
     closeBtn:SetPoint("CENTER", frame, "TOPLEFT", 10, -4)
@@ -157,7 +283,7 @@ function PL.Show(trip)
         paint()
     end
 end
-function PL.Hide() if frame then src = nil; arrivedAt = nil; K.FadeOut(frame) end end
+function PL.Hide() if frame then src = nil; arrivedAt = nil; view = {}; if nextBtn then nextBtn:Hide() end; K.FadeOut(frame) end end
 function PL.Arrived(name)
     build()
     arrivedAt, arrivedName = now(), name
@@ -165,6 +291,7 @@ function PL.Arrived(name)
     paint()
 end
 function PL.IsShown() return frame ~= nil and frame:IsShown() and not frame.__closing end
+function PL.NextButton() build(); return nextBtn end
 function PL.State()
     local o = {}
     for k, v in pairs(view) do o[k] = v end
@@ -184,7 +311,8 @@ end
 
 Nav.On(function(ev, trip)
     if ev == "start" then PL.Show(trip)
-    elseif ev == "replan" then if src == trip then paint() end
+    elseif ev == "replan" or ev == "replan_failed" or ev == "polys" or ev == "pause" or ev == "step" or ev == "refresh" then
+        if src == trip then paint() elseif not src and trip == Nav.Trip() then PL.Show(trip) end
     elseif ev == "stop" then if src == trip then PL.Hide() end
     elseif ev == "arrived" then PL.Arrived(trip.dest and trip.dest.name) end
 end)

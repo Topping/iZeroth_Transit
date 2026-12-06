@@ -33,6 +33,7 @@ end
 function J.CancelForeground() fg = nil end
 function J.ForegroundBusy() return fg ~= nil end
 function J.ForegroundName() return fg and fg.name or nil end
+function J.IsForeground(j) return j ~= nil and fg == j end
 
 -- Queues a background job; a job with the same key already queued is kept (not queued twice).
 function J.Background(name, fn, tag, key)

@@ -19,12 +19,19 @@ local Quiet, Num = WS.Quiet, WS.Num
 local floor, max, min, sqrt, ceil = math.floor, math.max, math.min, math.sqrt, math.ceil
 
 local HOLD, MAX_LINES, MAX_FP, MAX_ZOOM = 0.4, 320, 120, 5
+local ACTIVE_RESERVE = 96
 local CONTINENT_OF_INSTANCE = { [0] = 1415, [1] = 1414 }
 local st = { kind = "zone", id = nil, art = nil, z = nil, cx = 0.5, cy = 0.5, follow = true, dirty = true }
-local ui = { tiles = {}, lines = {}, fps = {} }
-M.stats = { tiles = 0, lines = 0, fps = 0, player = false, dest = false }
+local ui = { tiles = {}, lines = {}, fps = {}, pins = {} }
+M.stats = { tiles = 0, lines = 0, fps = 0, player = false, dest = false, pins = 0 }
 
 local function now() return GetTime and GetTime() or 0 end
+local function sameDest(a, b)
+    if a == b then return true end
+    if not a or not b then return false end
+    if a.key and b.key then return a.key == b.key end
+    return a.map == b.map and a.x == b.x and a.y == b.y and a.name == b.name
+end
 
 -------------------------------------------------------------------------------
 --  Maps and art
@@ -156,54 +163,171 @@ local function lineAt(i)
     return l or nil
 end
 
+local function pinAt(i)
+    local f = ui.pins[i]
+    if not f then
+        f = CreateFrame("Frame", nil, ui.marks)
+        f:SetSize(18, 18)
+        local okL, lvl = Quiet("marks GetFrameLevel", ui.marks.GetFrameLevel, ui.marks)
+        if okL and Num(lvl) then Quiet("pin SetFrameLevel", f.SetFrameLevel, f, lvl + 4) end
+        f.ring = K.Tex(f, "circle", "ARTWORK", 4)
+        f.ring:SetAllPoints()
+        f.bg = K.Tex(f, "circle", "ARTWORK", 5)
+        f.bg:SetSize(14, 14)
+        f.bg:SetPoint("CENTER")
+        f.num = K.Text(f, SIZE.label, C.onTeal, "medium", { justify = "CENTER" })
+        f.num:SetPoint("CENTER", f, "CENTER", 0, 0)
+        ui.pins[i] = f
+    end
+    return f
+end
+
 local function drawRoute()
     local nl = 0
     local trip = Nav.Trip()
     local vw, vh = viewSize()
     local c = st.id and Cat.MapCorners(st.id)
-    local function seg(x1, y1, x2, y2, ground)
-        if nl >= MAX_LINES then return end
+    local function seg(x1, y1, x2, y2, ground, alpha, thick, cap)
+        if nl >= (cap or MAX_LINES) then return end
         if (x1 < -40 and x2 < -40) or (x1 > vw + 40 and x2 > vw + 40) or (y1 < -40 and y2 < -40) or (y1 > vh + 40 and y2 > vh + 40) then return end
         nl = nl + 1
         local l = lineAt(nl)
         if not l then return end
         l:SetStartPoint("TOPLEFT", ui.clip, x1, -y1)
         l:SetEndPoint("TOPLEFT", ui.clip, x2, -y2)
-        Quiet("SetThickness", l.SetThickness, l, ground and 3 or 4)
-        l:SetAlpha(ground and 0.85 or 1)
+        Quiet("SetThickness", l.SetThickness, l, thick or (ground and 3 or 4))
+        l:SetAlpha(alpha or (ground and 0.85 or 1))
         l:Show()
     end
-    local dest
-    if trip and c and trip.res and trip.res.best then
-        for i, leg in ipairs(trip.res.best.legs) do
+    for _, p in pairs(ui.pins) do p:Hide() end
+    local isMulti = trip and trip.stops and type(trip.stops) == "table" and #trip.stops >= 2 and trip.multi and trip.multi.legs
+    if not isMulti then
+        local dest
+        if trip and c and trip.res and trip.res.best then
+            for i, leg in ipairs(trip.res.best.legs) do
+                if leg.from.map == c.cont and leg.to.map == c.cont and leg.mode ~= "hearth" and leg.mode ~= "teleport" then
+                    local pts = {}
+                    local poly = trip.polys and trip.polys[i]
+                    if poly and #poly >= 2 then for _, p in ipairs(poly) do pts[#pts + 1] = { p.x, p.y } end
+                    else pts = { { leg.from.px or leg.from.x, leg.from.py or leg.from.y }, { leg.to.px or leg.to.x, leg.to.py or leg.to.y } } end
+                    local px, py
+                    for _, p in ipairs(pts) do
+                        local mx, my = worldToMap(c.cont, p[1], p[2])
+                        if mx then
+                            local x, y = proj(mx, my)
+                            if not px then px, py = x, y
+                            elseif (x - px) ^ 2 + (y - py) ^ 2 >= 4 then seg(px, py, x, y, leg.mode == "walk" or leg.mode == "ride"); px, py = x, y end
+                        end
+                    end
+                end
+            end
+            local d = trip.dest
+            local mx, my
+            if d then mx, my = worldToMap(d.map, d.x, d.y) end
+            if mx and my then dest = { proj(mx, my) } end
+        end
+        for i = nl + 1, #ui.lines do if ui.lines[i] then ui.lines[i]:Hide() end end
+        M.stats.lines = nl
+        if dest then
+            ui.pin:ClearAllPoints(); ui.pin:SetPoint("BOTTOM", ui.clip, "TOPLEFT", dest[1], -dest[2] - 2); ui.pin:Show()
+            ui.pinGlow:ClearAllPoints(); ui.pinGlow:SetPoint("CENTER", ui.clip, "TOPLEFT", dest[1], -dest[2]); ui.pinGlow:Show()
+        else ui.pin:Hide(); ui.pinGlow:Hide() end
+        M.stats.dest = dest ~= nil
+        M.stats.pins = 0
+        return
+    end
+    ui.pin:Hide(); ui.pinGlow:Hide()
+    if not c then
+        for i = 1, #ui.lines do if ui.lines[i] then ui.lines[i]:Hide() end end
+        M.stats.lines = 0; M.stats.dest = false; M.stats.pins = 0
+        return
+    end
+    local idx = trip.stopIdx or 1
+    local nStops = #trip.stops
+    local function legIt(k)
+        if k == idx and trip.res and trip.res.best then return trip.res.best end
+        local mleg = trip.multi.legs[k]
+        if not (mleg and sameDest(mleg.dest, trip.stops[k])) then return nil end
+        return mleg.it or (mleg.res and mleg.res.best) or nil
+    end
+    local hasActiveDrawable = false
+    local activeIt = legIt(idx)
+    if activeIt and activeIt.legs then
+        for _, leg in ipairs(activeIt.legs) do
+            if leg.from.map == c.cont and leg.to.map == c.cont and leg.mode ~= "hearth" and leg.mode ~= "teleport" then
+                hasActiveDrawable = true
+                break
+            end
+        end
+    end
+    local bgCap = hasActiveDrawable and (MAX_LINES - ACTIVE_RESERVE) or MAX_LINES
+    local completedCap = (idx > 1 and idx < nStops) and floor(bgCap * 0.5) or bgCap
+    local function drawStopLegs(k, alpha, isActive, cap)
+        local it = legIt(k)
+        if not (it and it.legs) then return end
+        local legPolys = (k == idx and trip.polys) or (trip.polysByStop and trip.polysByStop[k])
+        for i, leg in ipairs(it.legs) do
             if leg.from.map == c.cont and leg.to.map == c.cont and leg.mode ~= "hearth" and leg.mode ~= "teleport" then
                 local pts = {}
-                local poly = trip.polys and trip.polys[i]
+                local poly = legPolys and legPolys[i]
                 if poly and #poly >= 2 then for _, p in ipairs(poly) do pts[#pts + 1] = { p.x, p.y } end
                 else pts = { { leg.from.px or leg.from.x, leg.from.py or leg.from.y }, { leg.to.px or leg.to.x, leg.to.py or leg.to.y } } end
+                local ground = leg.mode == "walk" or leg.mode == "ride"
+                local segAlpha = isActive and (ground and 0.90 or 1.0) or alpha
+                local segThick = isActive and (ground and 3 or 4) or (ground and 2 or 3)
                 local px, py
                 for _, p in ipairs(pts) do
                     local mx, my = worldToMap(c.cont, p[1], p[2])
                     if mx then
                         local x, y = proj(mx, my)
                         if not px then px, py = x, y
-                        elseif (x - px) ^ 2 + (y - py) ^ 2 >= 4 then seg(px, py, x, y, leg.mode == "walk" or leg.mode == "ride"); px, py = x, y end
+                        elseif (x - px) ^ 2 + (y - py) ^ 2 >= 4 then seg(px, py, x, y, ground, segAlpha, segThick, cap); px, py = x, y end
                     end
                 end
             end
         end
-        local d = trip.dest
-        local mx, my
-        if d then mx, my = worldToMap(d.map, d.x, d.y) end
-        if mx and my then dest = { proj(mx, my) } end
     end
+    for k = 1, idx - 1 do drawStopLegs(k, 0.30, false, completedCap) end
+    for k = idx + 1, nStops do drawStopLegs(k, 0.60, false, bgCap) end
+    drawStopLegs(idx, nil, true, MAX_LINES)
     for i = nl + 1, #ui.lines do if ui.lines[i] then ui.lines[i]:Hide() end end
     M.stats.lines = nl
-    if dest then
-        ui.pin:ClearAllPoints(); ui.pin:SetPoint("BOTTOM", ui.clip, "TOPLEFT", dest[1], -dest[2] - 2); ui.pin:Show()
-        ui.pinGlow:ClearAllPoints(); ui.pinGlow:SetPoint("CENTER", ui.clip, "TOPLEFT", dest[1], -dest[2]); ui.pinGlow:Show()
-    else ui.pin:Hide(); ui.pinGlow:Hide() end
-    M.stats.dest = dest ~= nil
+    local np = 0
+    for k = 1, nStops do
+        local s = trip.stops[k]
+        local mx, my
+        if s then mx, my = worldToMap(s.map, s.x, s.y) end
+        if mx and my and mx >= -0.05 and mx <= 1.05 and my >= -0.05 and my <= 1.05 then
+            local px, py = proj(mx, my)
+            np = np + 1
+            local pin = pinAt(np)
+            pin.num:SetText(tostring(k))
+            if k < idx then
+                pin:SetAlpha(0.32)
+                K.Tint(pin.ring, C.black, 0.9)
+                K.Tint(pin.bg, C.text2, 1)
+                K.Color(pin.num, C.panel, 1)
+            elseif k == idx then
+                pin:SetAlpha(1)
+                K.Tint(pin.ring, C.white, 0.95)
+                K.Tint(pin.bg, C.teal, 1)
+                K.Color(pin.num, C.onTeal, 1)
+                ui.pinGlow:ClearAllPoints()
+                ui.pinGlow:SetPoint("CENTER", ui.clip, "TOPLEFT", px, -py)
+                ui.pinGlow:Show()
+            else
+                pin:SetAlpha(0.78)
+                K.Tint(pin.ring, C.teal, 0.9)
+                K.Tint(pin.bg, C.panel, 0.95)
+                K.Color(pin.num, C.teal, 1)
+            end
+            pin:ClearAllPoints()
+            pin:SetPoint("CENTER", ui.clip, "TOPLEFT", px, -py)
+            pin:Show()
+        end
+    end
+    M.stats.pins = np
+    M.stats.dest = np > 0
 end
 
 local function drawFlightMasters()
@@ -259,7 +383,9 @@ local function redraw()
         layoutTiles()
         for _, l in ipairs(ui.lines) do if l then l:Hide() end end
         for _, d in ipairs(ui.fps) do d:Hide() end
+        for _, p in pairs(ui.pins) do p:Hide() end
         ui.me:Hide(); ui.pin:Hide(); ui.pinGlow:Hide()
+        M.stats.lines = 0; M.stats.fps = 0; M.stats.player = false; M.stats.dest = false; M.stats.pins = 0
         return
     end
     clampView()
@@ -312,7 +438,7 @@ function M.Recentre()
 end
 
 -- plan a route to the map point under view offsets lx, ly
-function M.PlanAt(lx, ly)
+function M.PlanAt(lx, ly, addStop)
     if not st.art then return false end
     local mx, my = unproj(lx, ly)
     local c = st.id and Cat.MapCorners(st.id)
@@ -321,7 +447,11 @@ function M.PlanAt(lx, ly)
     local entry = { key = string.format("pt:%d:%d:%d", c.cont, floor(wx), floor(wy)), name = "Map point", zone = Cat.ZoneName(c.cont, wx, wy),
         kind = "Map point", icon = "pin", map = c.cont, x = wx, y = wy, transient = true }
     M.lastPlan = entry
-    WS.RouteSheet.PlanTo(entry, nil)
+    if addStop and WS.RouteSheet and type(WS.RouteSheet.AddStop) == "function" then
+        WS.RouteSheet.AddStop(entry, nil)
+    else
+        WS.RouteSheet.PlanTo(entry, nil)
+    end
     return true
 end
 
@@ -358,6 +488,7 @@ end
 WS.PhoneApps.map = {
     Build = function(p)
         local Ph = WS.Phone
+        ui.page = p
         local clip = CreateFrame("Frame", nil, p)
         clip:SetAllPoints(p)
         Quiet("SetClipsChildren", clip.SetClipsChildren, clip, true)
@@ -441,7 +572,14 @@ WS.PhoneApps.map = {
             drag = nil
             if btn ~= "LeftButton" or not d or d.moved or d.held then return end
             local okA, alt = Quiet("IsAltKeyDown", IsAltKeyDown)
-            if okA and alt == true and d.x then M.PlanAt(d.x, d.y) end
+            if okA and alt == true and d.x then
+                local shift = false
+                if type(IsShiftKeyDown) == "function" then
+                    local okS, s = Quiet("IsShiftKeyDown", IsShiftKeyDown)
+                    shift = okS and s == true
+                end
+                M.PlanAt(d.x, d.y, shift)
+            end
         end)
         clip:SetScript("OnMouseWheel", function(_, delta)
             local x, y = cursor()
@@ -478,12 +616,20 @@ WS.PhoneApps.map = {
     end,
 }
 
-Nav.On(function(ev) if ev == "start" or ev == "replan" or ev == "polys" or ev == "stop" or ev == "arrived" then st.dirty = true end end)
+Nav.On(function(ev)
+    if ev == "start" or ev == "replan" or ev == "polys" or ev == "stop" or ev == "arrived"
+        or ev == "pause" or ev == "step" or ev == "refresh" then
+        st.dirty = true
+        if ui.page and ui.page:IsShown() and (not ui.page.IsVisible or ui.page:IsVisible() ~= false) then
+            redraw()
+        end
+    end
+end)
 
 -- for tests
 function M.State()
     return { kind = st.kind, id = st.id, art = st.art ~= nil, zoom = st.z, cx = st.cx, cy = st.cy, follow = st.follow,
         placeholder = ui.placeholder and ui.placeholder:IsShown() or false, title = ui.title and ui.title:GetText(),
-        tiles = M.stats.tiles, lines = M.stats.lines, fps = M.stats.fps, player = M.stats.player, dest = M.stats.dest }
+        tiles = M.stats.tiles, lines = M.stats.lines, fps = M.stats.fps, player = M.stats.player, dest = M.stats.dest, pins = M.stats.pins }
 end
 function M.Clip() return ui.clip end
