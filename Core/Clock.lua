@@ -1,912 +1,996 @@
 -------------------------------------------------------------------------------
---  Transit Core/Clock.lua - boat, zeppelin and tram clocks.
---  A port of AzerothTripview 1.16.1's timing model (GPL-3.0, AzerothTripview.lua):
---  Calibrate (source preference), SEED.Twins / CLOCK (server millisecond
---  counter seeds) / SEED.Solve (shared start), RIDE (position-trace fit while
---  aboard) and COMM (addon-message sharing, wire-compatible: prefix
---  "AzTripview", "S|route|loopstart|acc|seenat|how" and "Q|route,route").
---  Until someone rides a route (you, a group member whose position we can read,
---  or a player who sends a reading), its time is worked out from the server
---  clock. Data: TransitGraph.transports (periods, docks) + TransitRoutes (traces).
---  Store: TransitDB.clock[realm][routeKey] = { e, q, at, src, by, carried? },
---  the same meaning as AzerothTripviewDB.sync (see State.lua's S.Epochs).
+--  Transit Core/Clock.lua - clean-room transport timing & schedule engine.
+--
+--  Consumes Contract 2A TransitRoutes (schema == 2) joined with
+--  TransitGraph.transports / hubs. Estimates per-route loop epochs via 3 layers:
+--    Layer 1: Aboard detection via bounding-box-filtered UnitPosition sliding
+--             window (position + velocity fit), persisted in
+--             TransitDB.clocks[realm][routeKey], plus twin route derivation.
+--    Layer 2: Peer synchronization delegated to Core/ClockSync.lua ACL.
+--    Layer 3: Unobserved fallback (estimated = true, P / 2 expected wait).
 -------------------------------------------------------------------------------
 local WS = Transit or {}
 Transit = WS
-local S = WS.State
 local C = {}
 WS.Clock = C
 
-local floor, abs, sqrt, min, max = math.floor, math.abs, math.sqrt, math.min, math.max
-local format = string.format
+local State = WS.State
+local floor, abs, sqrt, max, min, huge = math.floor, math.abs, math.sqrt, math.max, math.min, math.huge
 
-local PREFIX = "AzTripview"
-local NEAR = 150                    -- yards from a dock that count as "at the dock"
-local STALE = 12 * 3600             -- a timing this old is worth refreshing
+-------------------------------------------------------------------------------
+--  Constants
+-------------------------------------------------------------------------------
+local DRIFT_PER_LOOP = 0.0005      -- uncertainty growth (s) per elapsed loop
+local MAX_AGE = 7 * 86400          -- expire observations older than 7 days
+local FUTURE_SKEW_MAX = 60         -- reject observations > 60 s in the future
+local RIDE_GRACE_SEC = 3600        -- local ride outranks peer for at least 1 h
 
-local function Plain(v)
-    if WS.IsSecret(v) then return nil end
+-- Layer 1 aboard-detection parameters
+local SAMPLE_INTERVAL = 1.0        -- seconds between UnitPosition samples
+local BBOX_PAD = 45                -- yards padding around route bounding boxes
+local WIN_MAX = 12                 -- max samples in sliding window
+local WIN_MIN_SAMPLES = 5          -- min samples before fitting
+local WIN_MIN_SPAN = 4.0           -- min time span (s) across window
+local WIN_MIN_MOVE = 15.0          -- min same-map displacement (yd) across window
+local WIN_MIN_MOVING_PAIRS = 3     -- min consecutive moving sample pairs
+local WIN_MAX_GAP = 30.0           -- reset window if sample gap exceeds this
+local MAX_DECK_RADIUS = 50.0       -- coarse pre-filter radius around vessel center
+local FIT_MAX_POS_RMS = 40.0       -- max position RMS (yd) for valid aboard fit
+local FIT_MAX_VEL_RMS = 6.0        -- max velocity RMS (yd/s)
+local FIT_MAX_REL_RMS = 15.0       -- max relative-offset RMS (yd)
+local FIT_MIN_VESSEL_SPEED = 2.0   -- vessel must be moving (not docked)
+local FIT_MIN_COSINE = 0.7         -- player velocity must align with vessel velocity
+local FIT_VEL_WEIGHT = 3.0         -- velocity residual weight in fit cost
+local FIT_REL_WEIGHT = 2.0         -- offset-consistency weight in fit cost
+local RIDE_REFIT_MIN_GAP = 10.0    -- throttle redundant identical ride commits
+
+local SOURCE_MIN_ACC = {
+    ride = 0.2,
+    peer = 1.0,
+    twin = 1.5,
+}
+
+-------------------------------------------------------------------------------
+--  Math & helpers
+-------------------------------------------------------------------------------
+local function num(v)
+    if WS.Num then return WS.Num(v) end
+    if type(v) ~= "number" or v ~= v or v == huge or v == -huge then return nil end
     return v
 end
--- call an optional game API: nil on failure, secret values become nil
-local function Call(fn, ...)
-    if type(fn) ~= "function" then return nil end
-    local ok, a, b, c, d = pcall(fn, ...)
-    if not ok then return nil end
-    return Plain(a), Plain(b), Plain(c), Plain(d)
-end
-local function Msg(text) WS.Print(text) end
-local function Now() return S.Now() end
-local function GameTime() return GetTime and GetTime() or 0 end
 
--------------------------------------------------------------------------------
---  Routes: TransitGraph.transports joined with TransitRoutes (lazy decode)
--------------------------------------------------------------------------------
-local ROUTES, BYKEY = {}, {}
-local DATA = TransitRoutes or {}
-local CK = DATA.clock or {}
-
-local function BuildRoutes()
-    local hubs = {}
-    for _, h in ipairs((TransitGraph and TransitGraph.hubs) or {}) do hubs[h.id] = h end
-    for _, t in ipairs((TransitGraph and TransitGraph.transports) or {}) do
-        local d = DATA.routes and DATA.routes[t.key]
-        if d then
-            local r = { key = t.key, kind = t.kind, faction = t.faction, vessel = t.vessel, period = t.period, twin = t.twin,
-                        clockq = d.clockq, data = d, box = d.box or {}, docks = {} }
-            for k, dk in ipairs(t.docks) do
-                local spot, h = d.spots and d.spots[k], hubs[dk.hub]
-                r.docks[k] = { arrive = dk.arrive, depart = dk.depart, dwell = (dk.depart - dk.arrive) % t.period, hub = dk.hub,
-                               place = d.places and d.places[k] or (h and h.name) or dk.hub,
-                               map = spot and spot[1], x = spot and spot[2], y = spot and spot[3],
-                               hubMap = h and h.map, hubX = h and h.x, hubY = h and h.y }
-            end
-            ROUTES[#ROUTES + 1] = r
-            BYKEY[r.key] = r
-        end
-    end
-end
-BuildRoutes()
-C.routes, C.byKey = ROUTES, BYKEY
-
-local function Decode(s)
-    local out, acc = {}, 0
-    for tok in string.gmatch(s, "[^,]+") do
-        acc = acc + tonumber(tok)
-        out[#out + 1] = acc / 10
-    end
-    return out
+local function isFinite(v)
+    local n = num(v)
+    return n ~= nil and n ~= huge and n ~= -huge
 end
 
--- the per-sample fields Tripview derives at load (n, m, jumps, headings)
-local function Prep(r)
-    if r.n then return r end
-    local d = r.data
-    r.step = d.step or 1
-    r.x, r.y = Decode(d.x), Decode(d.y)
-    r.n = #r.x
-    r.m = {}
-    local runs = d.maps
-    for i = 1, #runs, 2 do
-        local last = (runs[i + 2] or r.n) - 1
-        for s = runs[i], last do r.m[s + 1] = runs[i + 1] end
-    end
-    r.jumps = {}
-    for _, j in ipairs(d.jumps or {}) do r.jumps[j] = true end
-    -- heading at each sample (unit vector, x north / y west): towards where the
-    -- ship is next seen; a docked ship faces the way it will leave
-    r.hx, r.hy = {}, {}
-    for s = 1, r.n do
-        local hx, hy = 0, 0
-        for k = 1, 90 do
-            local j = (s - 1 + k) % r.n + 1
-            if r.m[j] ~= r.m[s] or r.jumps[(s - 2 + k) % r.n] then break end
-            local dx, dy = r.x[j] - r.x[s], r.y[j] - r.y[s]
-            local d2 = dx * dx + dy * dy
-            if d2 > 4 then
-                local l = sqrt(d2)
-                hx, hy = dx / l, dy / l
-                break
-            end
-        end
-        if hx == 0 and hy == 0 and s > 1 then hx, hy = r.hx[s - 1], r.hy[s - 1] end
-        r.hx[s], r.hy[s] = hx, hy
-    end
-    if r.hx[1] == 0 and r.hy[1] == 0 then r.hx[1], r.hy[1] = r.hx[r.n], r.hy[r.n] end
+local function nowSec()
+    if State and State.Now then return State.Now() end
+    return GetTime and GetTime() or 0
+end
+
+local function wrapPhase(a, p)
+    local r = a % p
+    if r < 0 then r = r + p end
+    if r >= p then r = 0 end
     return r
 end
 
--- Where route r's ship is at `t` seconds into its loop: continent, x, y, heading.
-local function PosAt(r, t)
-    Prep(r)
-    local n, step = r.n, r.step
-    t = t % r.period
-    local i = floor(t / step)
-    if i >= n then i = n - 1 end
-    local x1, y1 = r.x[i + 1], r.y[i + 1]
-    if r.jumps[i] then return r.m[i + 1], x1, y1, r.hx[i + 1], r.hy[i + 1] end
-    local j, span = i + 1, step
-    if j >= n then j, span = 0, r.period - i * step end
-    local u = (t - i * step) / span
-    return r.m[i + 1], x1 + (r.x[j + 1] - x1) * u, y1 + (r.y[j + 1] - y1) * u, r.hx[i + 1], r.hy[i + 1]
-end
-function C.PosAt(key, t) local r = BYKEY[key]; if r then return PosAt(r, t) end end
-
--- Docked: dock index, nil, seconds until it leaves. Sailing: nil, next dock, seconds until it arrives.
-local function StateAt(r, t)
-    local docks, P = r.docks, r.period
-    for k, d in ipairs(docks) do
-        local into = (t - d.arrive) % P
-        if into < d.dwell then return k, nil, d.dwell - into, into / d.dwell end
-    end
-    local best, bk
-    for k, d in ipairs(docks) do
-        local wait = (d.arrive - t) % P
-        if not best or wait < best then best, bk = wait, k end
-    end
-    local prev = docks[bk - 1] or docks[#docks]
-    local leg = (docks[bk].arrive - prev.depart) % P
-    return nil, bk, best, leg > 0 and (leg - best) / leg or 0
-end
-C.StateAt = StateAt
-
--------------------------------------------------------------------------------
---  Store and source preference (Tripview A.Calibrate)
--------------------------------------------------------------------------------
-local listeners = {}
-local SEED = { dirty = true, span = 3 * 86400, risk = 0.05 }
-
-local function Realm()
-    local _, realm = WS.Quiet("GetRealmName", GetRealmName)
-    if type(realm) ~= "string" or WS.IsSecret(realm) then realm = "?" end
-    return realm
-end
-local function Store()
-    local db = S.DB()
-    db.clock = db.clock or {}
-    return db
-end
-local function RealmTimings()
-    local db, realm = Store(), Realm()
-    local t = db.clock[realm]
-    if not t then t = {}; db.clock[realm] = t end
-    return t
-end
-local function Timing(r) return RealmTimings()[r.key] end
-
-local function Changed(key, src)
-    if src ~= "seed" then SEED.dirty = true end
-    for _, fn in ipairs(listeners) do pcall(fn, key) end
-end
-function C.On(fn) if type(fn) == "function" then listeners[#listeners + 1] = fn end end
-
-local function Wrap(d, P)                   -- a signed difference folded into (-P/2, P/2]
-    d = d % P
-    if d > P / 2 then d = d - P end
+local function signedPhaseDiff(a, b, p)
+    local d = wrapPhase(a - b + p * 0.5, p) - p * 0.5
     return d
 end
-C.Wrap = Wrap
 
--- Take a new reading, unless it agrees with a more precise one we already have
--- (that one just counts as confirmed) or disagrees with a newer one. A newer
--- reading that disagrees wins (the server may have restarted), except that
--- your own reading beats someone else's for six hours (layers).
-local function Calibrate(r, e, q, src, by, at)
-    local t = RealmTimings()
-    at = at or Now()
-    e = at - ((at - e) % r.period)
-    local old = t[r.key]
-    if old and old.src == "seed" and src ~= "seed" then old = nil end   -- a real reading always replaces a worked-out one
-    if old then
-        if src == "seed" and old.src ~= "seed" then return false end     -- and is never replaced by one
-        local d = Wrap(e - old.e, r.period)
-        if abs(d) <= q + old.q + 0.5 then
-            if q >= old.q then
-                if at > old.at then old.at = at end
-                return false, d
-            end
-            if old.at > at then at = old.at end
-        elseif at < old.at then
-            return false, d
-        elseif src == "share" and old.src ~= "share" and at - old.at < 21600 then
-            return false, d
+local function round2(v)
+    return floor(v * 100 + 0.5) / 100
+end
+
+local function cleanPlaceName(s)
+    if type(s) ~= "string" then return "?" end
+    local head = string.match(s, "^([^%(]+)")
+    if head then
+        head = string.gsub(head, "^%s*(.-)%s*$", "%1")
+        if head ~= "" then return head end
+    end
+    return s
+end
+
+local function normalizeSource(src)
+    if src == "ride" then return "ride" end
+    if src == "twin" then return "twin" end
+    if src == "peer" or src == "share" then return "peer" end
+    return "peer"
+end
+
+local function realmKey()
+    if WS.Quiet and GetRealmName then
+        local ok, r = WS.Quiet("GetRealmName", GetRealmName)
+        if ok and type(r) == "string" and not (WS.IsSecret and WS.IsSecret(r)) and r ~= "" then
+            return r
+        end
+    elseif GetRealmName then
+        local ok, r = pcall(GetRealmName)
+        if ok and type(r) == "string" and r ~= "" then return r end
+    end
+    return "default"
+end
+
+local function clockStore()
+    local db
+    if State and State.DB then
+        db = State.DB()
+    else
+        if type(TransitDB) ~= "table" then TransitDB = {} end
+        db = TransitDB
+    end
+    if type(db.clocks) ~= "table" then db.clocks = {} end
+    local rk = realmKey()
+    if type(db.clocks[rk]) ~= "table" then db.clocks[rk] = {} end
+    return db.clocks[rk]
+end
+
+local function effAcc(entry, route, now)
+    local age = now - (entry.at or now)
+    if age < 0 then age = 0 end
+    return (entry.acc or 0) + (age / route.period) * DRIFT_PER_LOOP
+end
+
+local function isEntryValid(entry, route, now)
+    if type(entry) ~= "table" then return false end
+    if not isFinite(entry.epoch) or not isFinite(entry.acc) or not isFinite(entry.at) then return false end
+    if entry.at > now + FUTURE_SKEW_MAX then return false end
+    if now - entry.at > MAX_AGE then return false end
+    local a = effAcc(entry, route, now)
+    if a >= route.period * 0.25 then return false end
+    return true, a
+end
+
+-------------------------------------------------------------------------------
+--  Listeners
+-------------------------------------------------------------------------------
+local listeners = {}
+
+function C.On(fn)
+    if type(fn) ~= "function" then return end
+    listeners[#listeners + 1] = fn
+end
+
+local function notifyListeners(routeKey)
+    for i = 1, #listeners do
+        local ok, err = pcall(listeners[i], routeKey)
+        if not ok and WS.failures then
+            WS.failures["Clock.Listener"] = WS.failures["Clock.Listener"] or tostring(err)
         end
     end
-    t[r.key] = { e = e, q = q, at = at, src = src, by = by }
-    Changed(r.key, src)
+end
+
+-------------------------------------------------------------------------------
+--  Route catalog & lazy trajectory decoding (Contract 2A)
+-------------------------------------------------------------------------------
+local catalog = nil
+local srcRoutesRef = nil
+local srcGraphRef = nil
+
+local function decodeDeltas(str, expectedCount)
+    if type(str) ~= "string" then return nil end
+    local out = {}
+    local acc = 0
+    local n = 0
+    for token in string.gmatch(str, "[^,]+") do
+        local d = tonumber(token)
+        if not d then return nil end
+        acc = acc + d
+        n = n + 1
+        out[n] = acc * 0.1
+    end
+    if expectedCount and n ~= expectedCount then return nil end
+    return out, n
+end
+
+local function decodeRouteTrace(route)
+    if route._decoded then return route._traceOk end
+    route._decoded = true
+    local raw = route._raw
+    if type(raw) ~= "table" or type(raw.dx) ~= "string" or type(raw.dy) ~= "string" then
+        route._traceOk = false
+        return false
+    end
+    local count = num(raw.count)
+    local xs, nx = decodeDeltas(raw.dx, count)
+    local ys, ny = decodeDeltas(raw.dy, count)
+    if not xs or not ys or nx < 2 or nx ~= ny then
+        route._traceOk = false
+        return false
+    end
+    count = nx
+    -- Expand mapRuns: alternating { startSample0Based, continentMapId, ... }
+    local maps = {}
+    local runs = raw.mapRuns
+    if type(runs) == "table" and #runs >= 2 then
+        local runIdx = 1
+        local curMap = runs[2]
+        local nextStart = runs[3]
+        for s = 0, count - 1 do
+            while nextStart ~= nil and s >= nextStart do
+                runIdx = runIdx + 2
+                curMap = runs[runIdx + 1]
+                nextStart = runs[runIdx + 2]
+            end
+            maps[s + 1] = curMap
+        end
+    else
+        local fallbackMap = (route.docks[1] and route.docks[1].map) or 0
+        for i = 1, count do maps[i] = fallbackMap end
+    end
+    -- Build 1-based jump set from 0-based jumps array
+    local jumpSet = {}
+    if type(raw.jumps) == "table" then
+        for i = 1, #raw.jumps do
+            local s0 = num(raw.jumps[i])
+            if s0 and s0 >= 0 and s0 < count then
+                jumpSet[s0 + 1] = true
+            end
+        end
+    end
+    route.xs = xs
+    route.ys = ys
+    route.maps = maps
+    route.jumpSet = jumpSet
+    route.count = count
+    route.step = num(raw.step) or 1
+    route._traceOk = true
     return true
 end
-function C.Calibrate(key, e, q, src, by, at)
-    local r = BYKEY[key]
-    if not r then return false end
-    return Calibrate(r, e, q, src, by, at)
-end
 
--------------------------------------------------------------------------------
---  Seeds: the twin tram, the server millisecond counter (CLOCK) and, when the
---  counter does not hold, the start many routes agree on (SEED.Solve).
--------------------------------------------------------------------------------
-function SEED.Solve()
-    local now, list = Now(), {}
-    for _, r in ipairs(ROUTES) do
-        local s = Timing(r)
-        if s and s.src ~= "seed" and s.q <= 1.5 and now - s.at < SEED.span and r.kind ~= "tram" then
-            list[#list + 1] = { r = r, s = s }
-        end
+local function buildCatalog()
+    local tr = TransitRoutes
+    local tg = TransitGraph
+    if catalog and srcRoutesRef == tr and srcGraphRef == tg then
+        return catalog
     end
-    table.sort(list, function(a, b) return a.s.at > b.s.at end)
-    SEED.total, SEED.timed, SEED.hits, SEED.cands, SEED.chance, SEED.start, SEED.base = #list, 0, 0, 0, 1, nil, list[1]
-    if #list == 0 then return end
-    local base, best = list[1], 1
-    local P = base.r.period
-    local lo, hi = now - SEED.span, base.s.e
-    local B = hi - ((hi - base.s.e) % P)
-    while B >= lo do
-        SEED.cands = SEED.cands + 1
-        local agree, odds = 1, 1
-        for i = 2, #list do
-            local it = list[i]
-            local loops = (it.s.at - B) / it.r.period
-            local tol = it.s.q + base.s.q + 0.3 + loops * 0.0005
-            if abs(Wrap(it.s.e - B, it.r.period)) <= tol then
-                agree, odds = agree + 1, odds * min(1, 2 * tol / it.r.period)
+    srcRoutesRef = tr
+    srcGraphRef = tg
+
+    local byKey = {}
+    local ordered = {}
+
+    -- Index TransitGraph hubs & transports if available
+    local hubsById = {}
+    local graphTransports = {}
+    if type(tg) == "table" then
+        if type(tg.hubs) == "table" then
+            for i = 1, #tg.hubs do
+                local h = tg.hubs[i]
+                if h and h.id then hubsById[h.id] = h end
             end
         end
-        if agree > SEED.timed then
-            SEED.timed, SEED.hits, SEED.start, best = agree, 1, B, odds
-        elseif agree == SEED.timed then
-            SEED.hits = SEED.hits + 1
-        end
-        B = B - P
-    end
-    SEED.chance = (SEED.cands - 1) * best
-    if SEED.hits ~= 1 or SEED.chance > SEED.risk or SEED.timed * 3 < SEED.total * 2 then SEED.start = nil end
-end
-
-function SEED.Twins()
-    for _, r in ipairs(ROUTES) do
-        local s, twin = Timing(r), r.twin and BYKEY[r.twin]
-        if twin and s and s.src ~= "seed" then
-            local t = Timing(twin)
-            if not t or (t.src == "seed" and abs(Wrap(t.e - s.e, twin.period)) > 0.05) then
-                RealmTimings()[twin.key] = { e = s.e, q = max(2, s.q), at = s.at, src = "seed", by = "the other tram" }
-                Changed(twin.key, "seed")
+        if type(tg.transports) == "table" then
+            for i = 1, #tg.transports do
+                local t = tg.transports[i]
+                if t and t.key then graphTransports[t.key] = t end
             end
         end
     end
-end
 
-local CLOCK = {
-    wrap = CK.wrap or 4294967.296, lag = CK.lag or 1, tol = CK.tol or 2.5, BY = "the server clock", OLD = "the ship clock",
-    kinds = {
-        ship = { name = "ships", short = "ship", agree = 0, disagree = 0 },
-        tram = { name = "trams", short = "tram", agree = 0, disagree = 0 },
-    },
-}
-C.ServerClock = CLOCK
-local function ClockKind(r) return CLOCK.kinds[r.kind == "tram" and "tram" or "ship"] end
+    local hasSchema2 = type(tr) == "table" and tr.schema == 2 and type(tr.routes) == "table"
 
-function CLOCK.Start(t) return floor((t - CLOCK.lag) / CLOCK.wrap) * CLOCK.wrap end
-function CLOCK.Offset(r, s) return Wrap(s.e - CLOCK.Start(s.at), r.period) end
+    local function registerRoute(key, rawRoute, gTr)
+        local period = (rawRoute and num(rawRoute.period)) or (gTr and num(gTr.period))
+        if not period or period <= 0 then return end
 
-function CLOCK.Check()
-    for _, k in pairs(CLOCK.kinds) do k.sum, k.weight, k.agree, k.disagree = 0, 0, 0, 0 end
-    for _, r in ipairs(ROUTES) do
-        local s, k = Timing(r), ClockKind(r)
-        if s and s.src ~= "seed" and not s.carried and s.q <= 1.5 then
-            local d, unsure = CLOCK.Offset(r, s), r.clockq or 0
-            if abs(d) <= CLOCK.tol + s.q + unsure then
-                local w = 1 / (s.q * s.q + unsure * unsure + 0.1)
-                k.sum, k.weight, k.agree = k.sum + d * w, k.weight + w, k.agree + 1
-            else
-                k.disagree = k.disagree + 1
+        local rawDocks = (rawRoute and type(rawRoute.docks) == "table") and rawRoute.docks or nil
+        local gDocks = (gTr and type(gTr.docks) == "table") and gTr.docks or nil
+        local dockCount = max(rawDocks and #rawDocks or 0, gDocks and #gDocks or 0)
+        local docks = {}
+        for i = 1, dockCount do
+            local rd = rawDocks and rawDocks[i] or nil
+            local gd = gDocks and gDocks[i] or nil
+            local hubId = (gd and gd.hub) or (rd and rd.hub) or nil
+            local hub = hubId and hubsById[hubId] or nil
+            local place = (rd and rd.place) or (hub and cleanPlaceName(hub.name)) or ("Dock " .. i)
+            local map = (rd and num(rd.map)) or (hub and num(hub.map)) or nil
+            local x = (rd and num(rd.x)) or (hub and num(hub.x)) or nil
+            local y = (rd and num(rd.y)) or (hub and num(hub.y)) or nil
+            local arrive = (rd and num(rd.arrive)) or (gd and num(gd.arrive)) or 0
+            local depart = (rd and num(rd.depart)) or (gd and num(gd.depart)) or 0
+            docks[i] = {
+                place = place,
+                hub = hubId,
+                map = map,
+                x = x,
+                y = y,
+                arrive = arrive,
+                depart = depart,
+            }
+        end
+
+        local bounds = nil
+        if rawRoute and type(rawRoute.bounds) == "table" then
+            bounds = {}
+            for mKey, box in pairs(rawRoute.bounds) do
+                local mId = tonumber(mKey) or mKey
+                if type(box) == "table" and isFinite(box[1]) and isFinite(box[2]) and isFinite(box[3]) and isFinite(box[4]) then
+                    bounds[mId] = { box[1], box[2], box[3], box[4] }
+                end
+            end
+        end
+
+        local route = {
+            key = key,
+            kind = (gTr and gTr.kind) or (rawRoute and rawRoute.kind) or "boat",
+            faction = (gTr and num(gTr.faction)) or (rawRoute and num(rawRoute.faction)) or 3,
+            vessel = (gTr and gTr.vessel) or (rawRoute and rawRoute.vessel) or key,
+            twin = (gTr and gTr.twin) or (rawRoute and rawRoute.twin) or nil,
+            twinOffset = (rawRoute and num(rawRoute.twinOffset)) or (gTr and num(gTr.twinOffset)) or 0,
+            period = period,
+            docks = docks,
+            bounds = bounds,
+            _raw = rawRoute,
+            _decoded = false,
+            _traceOk = false,
+        }
+        byKey[key] = route
+        ordered[#ordered + 1] = route
+    end
+
+    local seen = {}
+    -- Prefer TransitGraph transport ordering if present
+    if type(tg) == "table" and type(tg.transports) == "table" then
+        for i = 1, #tg.transports do
+            local gTr = tg.transports[i]
+            if gTr and gTr.key and not seen[gTr.key] then
+                seen[gTr.key] = true
+                local rawRoute = hasSchema2 and tr.routes[gTr.key] or nil
+                registerRoute(gTr.key, rawRoute, gTr)
             end
         end
     end
-    for _, k in pairs(CLOCK.kinds) do
-        k.fit = k.weight > 0 and k.sum / k.weight or 0
-        k.on = not CLOCK.disabled and (k.disagree < 2 or k.agree > k.disagree)
+    -- Include any schema==2 routes not listed in TransitGraph
+    if hasSchema2 then
+        local extraKeys = {}
+        for k in pairs(tr.routes) do
+            if not seen[k] then extraKeys[#extraKeys + 1] = k end
+        end
+        table.sort(extraKeys)
+        for i = 1, #extraKeys do
+            local k = extraKeys[i]
+            seen[k] = true
+            registerRoute(k, tr.routes[k], graphTransports[k])
+        end
     end
-    CLOCK.on = CLOCK.kinds.ship.on
-    return CLOCK.on
+
+    catalog = { byKey = byKey, ordered = ordered }
+    return catalog
 end
 
-local function RealTiming(r)
-    local s = r and Timing(r)
-    return s and s.src ~= "seed" and s
+local function getRoute(routeKey)
+    local cat = buildCatalog()
+    return cat.byKey[routeKey]
 end
 
-function CLOCK.Run(now)
-    local was, t = {}, RealmTimings()
-    for key, k in pairs(CLOCK.kinds) do was[key] = k.on end
-    CLOCK.Check()
-    local start = CLOCK.Start(now)
-    CLOCK.next = start + CLOCK.wrap + CLOCK.lag
-    local changed, gone = {}, 0
-    for _, r in ipairs(ROUTES) do
-        local s, k = t[r.key], ClockKind(r)
-        if not k.on then
-            if s and s.src == "seed" and (s.by == CLOCK.BY or s.by == CLOCK.OLD) then
-                t[r.key] = nil
-                gone = gone + 1
-                changed[#changed + 1] = r.key
+-------------------------------------------------------------------------------
+--  Trajectory evaluation: PosAt & velocity
+-------------------------------------------------------------------------------
+local function samplePosVel(route, t)
+    if not decodeRouteTrace(route) then return nil end
+    local period = route.period
+    local count = route.count
+    local step = route.step
+    local phase = wrapPhase(t, period)
+
+    local s0 = floor(phase / step)
+    if s0 < 0 then s0 = 0 end
+    if s0 >= count then s0 = count - 1 end
+
+    local i0 = s0 + 1
+    local i1, dt, f
+    if i0 < count then
+        i1 = i0 + 1
+        dt = step
+        f = (phase - s0 * step) / dt
+    else
+        i1 = 1
+        dt = period - (count - 1) * step
+        if dt > 1e-6 then
+            f = (phase - (count - 1) * step) / dt
+        else
+            dt = step
+            f = 0
+        end
+    end
+    if f < 0 then f = 0 elseif f > 1 then f = 1 end
+
+    local maps, xs, ys, jumpSet = route.maps, route.xs, route.ys, route.jumpSet
+    local m0, m1 = maps[i0], maps[i1]
+    if jumpSet[i0] or m0 ~= m1 then
+        -- Do not linearly interpolate across a continent/teleport jump.
+        local vx, vy = 0, 0
+        if i0 > 1 and not jumpSet[i0 - 1] and maps[i0 - 1] == m0 then
+            vx = (xs[i0] - xs[i0 - 1]) / step
+            vy = (ys[i0] - ys[i0 - 1]) / step
+        end
+        local spd = sqrt(vx * vx + vy * vy)
+        local hx, hy = 0, 0
+        if spd > 1e-4 then hx, hy = vx / spd, vy / spd end
+        return m0, xs[i0], ys[i0], hx, hy, vx, vy
+    end
+
+    local x0, y0 = xs[i0], ys[i0]
+    local dx = xs[i1] - x0
+    local dy = ys[i1] - y0
+    local x = x0 + dx * f
+    local y = y0 + dy * f
+    local vx = dx / dt
+    local vy = dy / dt
+    local spd = sqrt(vx * vx + vy * vy)
+    local hx, hy = 0, 0
+    if spd > 1e-4 then hx, hy = vx / spd, vy / spd end
+    return m0, x, y, hx, hy, vx, vy
+end
+
+-- Contract 2B: Interpolated vessel position at loop phase `t` seconds: map, x, y, hx, hy
+function C.PosAt(routeKey, t)
+    local route = getRoute(routeKey)
+    if not route or not isFinite(t) then return nil end
+    local m, x, y, hx, hy = samplePosVel(route, t)
+    if not m then return nil end
+    return m, x, y, hx, hy
+end
+
+-------------------------------------------------------------------------------
+--  Calibration & Freshness Arbitration (Contract 2B)
+-------------------------------------------------------------------------------
+function C.GetEntry(routeKey)
+    local store = clockStore()
+    return store[routeKey]
+end
+
+local function shouldAccept(cur, curEff, newSrc, newAcc, newEff, newAt, delta)
+    if not cur then return true end
+    local curSrc = cur.src
+
+    if newSrc == "ride" then
+        -- Local ride always outranks peer and twin observations
+        if curSrc ~= "ride" then return true end
+        -- Newer ride observation
+        if newAt > cur.at then return true end
+        -- Same-time or slightly earlier ride only if strictly more accurate
+        if newAt >= cur.at - 10 and newEff < curEff - 0.05 then return true end
+        if abs(delta) > max(curEff, newAcc) and newAt >= cur.at - 5 then return true end
+        return false
+    end
+
+    if newSrc == "peer" then
+        -- Local ride outranks peer unless the local ride is stale (> RIDE_GRACE_SEC older)
+        if curSrc == "ride" then
+            if newAt > cur.at + RIDE_GRACE_SEC and newEff <= curEff + 1.0 then
+                return true
             end
-        elseif s and s.src ~= "seed" and CLOCK.Start(s.at) < start then
-            -- seen before the counter last wrapped: the loop jumped with it
-            s.e, s.at, s.carried = s.e + (start - CLOCK.Start(s.at)), start + CLOCK.lag + 1, true
-            changed[#changed + 1] = r.key
-        elseif (not s or s.src == "seed") and not RealTiming(BYKEY[r.twin]) then
-            local e = now - ((now - start - k.fit) % r.period)
-            if not s or s.by ~= CLOCK.BY or abs(Wrap(s.e - e, r.period)) > 0.05 then
-                t[r.key] = { e = e, q = r.clockq or 2, at = now, src = "seed", by = CLOCK.BY }
-                changed[#changed + 1] = r.key
-            end
+            return false
         end
-    end
-    for key, k in pairs(CLOCK.kinds) do
-        if was[key] and not k.on and gone > 0 then
-            Msg(format("some %s times looked wrong, so they were cleared. Ride one to set them.", k.short))
+        if curSrc == "twin" then
+            -- Direct peer observation outranks a derived twin
+            if newEff <= curEff + 0.5 or newAt > cur.at then return true end
+            return false
         end
+        -- Both peer: accept strictly better accuracy or meaningfully fresher reading
+        if newEff < curEff - 0.1 and newAt >= cur.at - 300 then return true end
+        if newAt > cur.at + 60 and newEff <= curEff + 0.5 then return true end
+        if newAt > cur.at + 300 then return true end
+        return false
     end
-    for _, key in ipairs(changed) do Changed(key, "seed") end
-    return CLOCK.on
-end
 
-function SEED.Run()
-    SEED.Twins()
-    if CLOCK.Run(Now()) then return end
-    SEED.Solve()
-    local db, realm = Store(), Realm()
-    db.clockSeedStart = db.clockSeedStart or {}
-    local last = db.clockSeedStart[realm]
-    if SEED.start then
-        db.clockSeedStart[realm] = SEED.start
-        local added = 0
-        for _, r in ipairs(ROUTES) do
-            local s = Timing(r)
-            if r.kind ~= "tram" and (not s or s.src == "seed") and Calibrate(r, SEED.start, 2, "seed") and not s then added = added + 1 end
-        end
-        if added > 0 then Msg(format("worked out %d more ship times.", added)) end
-        return
+    -- newSrc == "twin"
+    if curSrc == "ride" then return false end
+    if curSrc == "peer" then
+        if newAt > cur.at + RIDE_GRACE_SEC and newEff < curEff then return true end
+        return false
     end
-    -- the newest reading contradicts the clock the seeds came from: the server
-    -- has probably restarted, so the worked-out timers go
-    local base = SEED.base
-    if last and base and abs(Wrap(base.s.e - last, base.r.period)) > base.s.q + 1.5 then
-        db.clockSeedStart[realm] = nil
-        local t, gone = RealmTimings(), {}
-        for key, s in pairs(t) do
-            if s.src == "seed" then t[key] = nil; gone[#gone + 1] = key end
-        end
-        if #gone > 0 then
-            Msg("ship times moved, so the estimates were cleared. Ride a ship to set them.")
-            for _, key in ipairs(gone) do Changed(key, "seed") end
-        end
-    end
-end
-
--------------------------------------------------------------------------------
---  A small timer queue (in place of C_Timer.After)
--------------------------------------------------------------------------------
-local queue = {}
-local function After(sec, fn) queue[#queue + 1] = { at = GameTime() + sec, fn = fn } end
-local function RunQueue()
-    local t = GameTime()
-    for i = #queue, 1, -1 do
-        local q = queue[i]
-        if t >= q.at then table.remove(queue, i); pcall(q.fn) end
-    end
-end
-
--------------------------------------------------------------------------------
---  Sharing (Tripview COMM), all automatic. TransitDB.clockShare = false stops it.
--------------------------------------------------------------------------------
-local COMM = { due = {}, lastSent = {}, lastQuery = 0, lastAsk = 0, lastYell = {}, heard = {}, sent = 0, got = 0 }
-C.comm = COMM
-local function Sharing() return Store().clockShare ~= false end
-
-function COMM.Channels(send)
-    if Call(IsInGuild) then send("GUILD") end
-    if Call(IsInRaid) then send("RAID")
-    elseif Call(IsInGroup) then send("PARTY") end
-end
-
-function COMM.Send(text, only)
-    if not (Sharing() and C_ChatInfo and type(C_ChatInfo.SendAddonMessage) == "function") then return end
-    local send = function(chan)
-        if pcall(C_ChatInfo.SendAddonMessage, PREFIX, text, chan) then COMM.sent = COMM.sent + 1 end
-    end
-    if only then send(only) else COMM.Channels(send) end
-end
-
-function COMM.SendTiming(r, force, only, relay)
-    local s = Timing(r)
-    if not s or s.src == "seed" or s.carried or (s.src == "share" and not relay) then return end
-    local now = Now()
-    local id = r.key .. (only or "")
-    if not force and now - (COMM.lastSent[id] or 0) < 60 then return end
-    COMM.lastSent[id] = now
-    local how = (s.src == "ride" and "r") or (s.src == "dock" and "d") or "s"
-    COMM.Send(format("S|%s|%.2f|%.1f|%d|%s", r.key, s.e, s.q, floor(s.at), how), only)
-end
-
-function COMM.Wanted(now)
-    local keys = {}
-    for _, r in ipairs(ROUTES) do
-        local s = Timing(r)
-        if not s or s.src == "seed" or now - s.at > STALE then keys[#keys + 1] = r.key end
-    end
-    return keys
-end
-
-function COMM.Query(soon)
-    local now = Now()
-    if now - COMM.lastQuery < (soon and 120 or 600) then return end
-    local keys = COMM.Wanted(now)
-    if #keys == 0 then return end
-    COMM.lastQuery = now
-    COMM.Send("Q|" .. table.concat(keys, ","))
-end
-
-function COMM.Dock(near, now)
-    if not Sharing() or #near == 0 then return end
-    local want, seen = {}, {}
-    for _, n in ipairs(near) do
-        local s = Timing(n.r)
-        if not s or s.src == "seed" or now - s.at > STALE then
-            if not seen[n.r.key] then
-                seen[n.r.key] = true
-                want[#want + 1] = n.r.key
-            end
-        elseif (s.src == "ride" or s.src == "dock") and now - (COMM.lastYell[n.r.key] or 0) >= 300 then
-            COMM.lastYell[n.r.key] = now
-            COMM.SendTiming(n.r, true, "YELL")
-        end
-    end
-    if #want > 0 then
-        if now - COMM.lastAsk >= 120 then
-            COMM.lastAsk = now
-            COMM.Send("Q|" .. table.concat(want, ","), "YELL")
-        end
-        COMM.Query(true)
-    end
-end
-
-function COMM.Later(r) COMM.due[r.key] = Now() + 20 end
-
-function COMM.Tick(now)
-    for key, when in pairs(COMM.due) do
-        if now >= when then
-            COMM.due[key] = nil
-            if BYKEY[key] then COMM.SendTiming(BYKEY[key]) end
-        end
-    end
-    COMM.Query()
-end
-
-function COMM.Reply(chan, list)
-    local yell = (chan == "YELL")
-    local now = Now()
-    local delay = 1 + math.random() * 4
-    for _, r in ipairs(list or ROUTES) do
-        local s = Timing(r)
-        local id = r.key .. (yell and "YELL" or "")
-        if s and s.src ~= "seed" and now - s.at < STALE and (s.src ~= "share" or not yell)
-            and now - (COMM.lastSent[id] or 0) >= 30 then
-            delay = delay + 0.3
-            After(delay, function()
-                if (COMM.heard[r.key] or 0) > now then return end      -- answered since we were asked
-                COMM.SendTiming(r, true, yell and "YELL" or nil, true)
-            end)
-        end
-    end
-end
-
-function COMM.Receive(prefix, text, chan, sender)
-    if Plain(prefix) ~= PREFIX then return end
-    text, chan, sender = Plain(text), Plain(chan), Plain(sender)
-    if type(text) ~= "string" then return end
-    local who = sender
-    if type(sender) == "string" and Ambiguate then who = Call(Ambiguate, sender, "short") or sender end
-    if who and who == Call(UnitName, "player") then return end
-    if text == "Q" or text:sub(1, 2) == "Q|" then
-        if not Sharing() then return end
-        local list
-        if text ~= "Q" then
-            list = {}
-            for key in text:sub(3):gmatch("[%w_]+") do
-                if BYKEY[key] then list[#list + 1] = BYKEY[key] end
-            end
-        end
-        COMM.Reply(chan, list)
-        return
-    end
-    local key, e, q, at = text:match("^S|([%w_]+)|([%d%.]+)|([%d%.]+)|(%d+)|%a$")
-    local r = key and BYKEY[key]
-    e, q, at = tonumber(e), tonumber(q), tonumber(at)
-    if not r or not e or not q or not at then return end
-    local now = Now()
-    COMM.heard[key] = now
-    COMM.got = COMM.got + 1
-    if at > now + 120 or now - at > 7 * 86400 or q > 30 then return end
-    Calibrate(r, e, max(q, 1), "share", who, at)
-end
-C.Receive = COMM.Receive
-
--------------------------------------------------------------------------------
---  Riding (Tripview RIDE): while a ship carries you, your position moves
---  although you do not; the last 8 s are fitted against every route nearby.
--------------------------------------------------------------------------------
-local RIDE = { size = 48, n = 0, head = 0, map = nil, t = {}, x = {}, y = {}, still = {}, group = {} }
-local WIN = { n = 0, t = {}, x = {}, y = {} }
-C.ride = RIDE
-
-local function SelfMoving()
-    if type(IsPlayerMoving) == "function" then
-        if Call(IsPlayerMoving) then return true end
-    elseif type(GetUnitSpeed) == "function" then
-        local s = Call(GetUnitSpeed, "player")
-        if type(s) == "number" and s > 0.1 then return true end
-    end
-    if type(IsFalling) == "function" and Call(IsFalling) then return true end
+    -- Both twin
+    if newAt > cur.at or newEff < curEff - 0.1 then return true end
     return false
 end
 
-local function Push(buf, map, x, y, still)
-    if map ~= buf.map then
-        buf.map = map
-        buf.n = 0
-    end
-    local h = buf.head % buf.size + 1
-    buf.head = h
-    buf.t[h], buf.x[h], buf.y[h], buf.still[h] = GameTime(), x, y, still
-    if buf.n < buf.size then buf.n = buf.n + 1 end
-end
+local function applyCalibration(routeKey, epoch, accuracy, source, sender, observedAt, fromTwin)
+    local route = getRoute(routeKey)
+    if not route then return false, nil end
+    if not isFinite(epoch) then return false, nil end
 
-local function UnitPos(unit)
-    local x, y, _, map = Call(UnitPosition, unit)
-    if type(x) ~= "number" or type(y) ~= "number" or map == nil then return nil end
-    return map, x, y
-end
+    local now = nowSec()
+    local at = isFinite(observedAt) and observedAt or now
+    if at > now + FUTURE_SKEW_MAX then return false, nil end
+    if now - at > MAX_AGE then return false, nil end
 
-function RIDE.SampleGroup()
-    local raid = Call(IsInRaid)
-    local count = 0
-    if raid then count = Call(GetNumGroupMembers) or 0
-    elseif Call(IsInGroup) then count = Call(GetNumSubgroupMembers) or 0 end
-    if type(count) ~= "number" then count = 0 end
-    local me = Call(UnitName, "player")
-    local seen = {}
-    for i = 1, count do
-        local unit = (raid and "raid" or "party") .. i
-        local name = Call(UnitName, unit)
-        if name and name ~= me then
-            seen[unit] = true
-            local buf = RIDE.group[unit]
-            if not buf or buf.name ~= name then
-                buf = { size = 48, n = 0, head = 0, t = {}, x = {}, y = {}, still = {}, name = name }
-                RIDE.group[unit] = buf
-            end
-            local map, x, y = UnitPos(unit)
-            if not map or Call(UnitOnTaxi, unit) then
-                buf.n = 0
-            else
-                local speed = Call(GetUnitSpeed, unit)
-                Push(buf, map, x, y, not (type(speed) == "number" and speed > 0.1))
-            end
-        end
-    end
-    for unit in pairs(RIDE.group) do
-        if not seen[unit] then RIDE.group[unit] = nil end
-    end
-end
+    local src = normalizeSource(source)
+    local minAcc = SOURCE_MIN_ACC[src] or 1.0
+    local acc = isFinite(accuracy) and accuracy or (src == "ride" and 1.0 or 2.0)
+    if acc < minAcc then acc = minAcc end
+    if acc >= route.period * 0.25 then return false, nil end
 
-function RIDE.Sample()
-    local carried = Call(UnitOnTaxi, "player") or Call(UnitInVehicle, "player")
-    local map, x, y = S.PlayerPos()
-    if carried or not map then
-        RIDE.n = 0
+    local P = route.period
+    local canonEpoch = at - wrapPhase(at - epoch, P)
+
+    local store = clockStore()
+    local cur = store[routeKey]
+    local curValid, curEff = isEntryValid(cur, route, now)
+    local delta = nil
+    if curValid then
+        delta = signedPhaseDiff(canonEpoch, cur.epoch, P)
     else
-        Push(RIDE, map, x, y, not SelfMoving())
+        cur = nil
+        curEff = huge
     end
-    RIDE.SampleGroup()
-end
 
-local function FillWindow(span, buf)
-    local size, head = buf.size, buf.head
-    if buf.n < 12 then return false end
-    local tNew, c, k = buf.t[head], 0, head
-    while c < buf.n and tNew - buf.t[k] <= span do
-        if not buf.still[k] then return false end
-        c = c + 1
-        k = (k - 2) % size + 1
+    local newEff = effAcc({ acc = acc, at = at }, route, now)
+    if not shouldAccept(cur, curEff, src, acc, newEff, at, delta or 0) then
+        return false, delta
     end
-    if c < 12 then return false end
-    k = (head - c) % size + 1
-    for i = 1, c do
-        WIN.t[i], WIN.x[i], WIN.y[i] = buf.t[k], buf.x[k], buf.y[k]
-        k = k % size + 1
-    end
-    WIN.n = c
-    return true
-end
 
--- Mean squared misfit (yd^2) if route r's ship was at loop time tau at the
--- newest sample; a fixed deck offset (a yd ahead, b aside) is solved per tau.
-local function Misfit(r, tau, map)
-    local n = WIN.n
-    local tn = WIN.t[n]
-    local sa, sb, sd = 0, 0, 0
-    for k = 1, n do
-        local m, mx, my, hx, hy = PosAt(r, tau - (tn - WIN.t[k]))
-        if m ~= map then return nil end
-        local dx, dy = WIN.x[k] - mx, WIN.y[k] - my
-        sa = sa + dx * hx + dy * hy
-        sb = sb + dy * hx - dx * hy
-        sd = sd + dx * dx + dy * dy
-    end
-    local A, B = sa / n, sb / n
-    local a, b = max(-35, min(35, A)), max(-15, min(15, B))
-    return sd / n - 2 * a * A - 2 * b * B + a * a + b * b + 0.002 * (a * a + b * b)
-end
+    local entry = {
+        epoch = round2(canonEpoch),
+        acc = round2(acc),
+        at = floor(at + 0.5),
+        src = src,
+        by = type(sender) == "string" and sender ~= "" and sender or nil,
+    }
+    store[routeKey] = entry
+    notifyListeners(routeKey)
 
-local function FitStretch(r, a, b, map)
-    local bestM, bestTau
-    local tau, hi = a * r.step - 3, b * r.step + 3
-    while tau <= hi do
-        local m = Misfit(r, tau, map)
-        if m and (not bestM or m < bestM) then bestM, bestTau = m, tau end
-        tau = tau + 0.5
-    end
-    if not bestM then return nil end
-    local center = bestTau
-    for k = -10, 10 do
-        local m = Misfit(r, center + k * 0.05, map)
-        if m and m < bestM then bestM, bestTau = m, center + k * 0.05 end
-    end
-    local lim, w1, w2 = bestM + 6, 0, 0
-    for k = 1, 40 do
-        local m = Misfit(r, bestTau - k * 0.25, map)
-        if not m or m > lim then break end
-        w1 = k * 0.25
-    end
-    for k = 1, 40 do
-        local m = Misfit(r, bestTau + k * 0.25, map)
-        if not m or m > lim then break end
-        w2 = k * 0.25
-    end
-    return bestTau, bestM, max(r.kind == "tram" and 0.75 or 0.3, (w1 + w2) / 2 + 0.1)
-end
-
-function RIDE.Evaluate(buf)
-    buf = buf or RIDE
-    if not FillWindow(8, buf) then return end
-    local n, map = WIN.n, buf.map
-    local px, py = WIN.x[n], WIN.y[n]
-    local mx, my = px - WIN.x[1], py - WIN.y[1]
-    if mx * mx + my * my < 36 then return end              -- not being carried anywhere
-    if buf ~= RIDE and mx * mx + my * my < 14400 then return end   -- others: faster than 15 yd/s only
-    local best, second
-    for _, r in ipairs(ROUTES) do
-        local b = r.box[map]
-        if b and px > b[1] - 80 and px < b[2] + 80 and py > b[3] - 80 and py < b[4] + 80 then
-            Prep(r)
-            local s = 0
-            while s < r.n do
-                local dx, dy = r.x[s + 1] - px, r.y[s + 1] - py
-                if r.m[s + 1] == map and dx * dx + dy * dy < 6400 then
-                    local a = s
-                    while s + 1 < r.n and r.m[s + 2] == map do
-                        local ex, ey = r.x[s + 2] - px, r.y[s + 2] - py
-                        if ex * ex + ey * ey >= 6400 then break end
-                        s = s + 1
-                    end
-                    local tau, m, q = FitStretch(r, a, s, map)
-                    if tau then
-                        local fit = { r = r, tau = tau, m = m, q = q }
-                        if not best or m < best.m then
-                            if best and best.r ~= r then second = best end
-                            best = fit
-                        elseif best.r ~= r and (not second or m < second.m) then
-                            second = fit
-                        end
-                    end
-                end
-                s = s + 1
-            end
+    -- Twin derivation (e.g. Deeprun Tram north/south tracks)
+    if not fromTwin and route.twin and src ~= "twin" then
+        local twinRoute = getRoute(route.twin)
+        if twinRoute then
+            local twinEpoch = canonEpoch + (route.twinOffset or 0)
+            local twinAcc = max(SOURCE_MIN_ACC.twin, acc + 0.5)
+            applyCalibration(route.twin, twinEpoch, twinAcc, "twin", routeKey, at, true)
         end
     end
-    buf.last, buf.lastAt = best, GameTime()
-    if not best or best.m > 36 or best.q > 6 then return end
-    if second and second.m < best.m * 2 + 9 then return end    -- two routes fit: wait
-    local e = (WIN.t[n] + (Now() - GameTime())) - best.tau
-    Calibrate(best.r, e, best.q, "ride", buf.name)
-    COMM.Later(best.r)
-end
 
-local function NearbyDocks(map, x, y)
-    local out = {}
-    if not map then return out end
-    for _, r in ipairs(ROUTES) do
-        for k, d in ipairs(r.docks) do
-            if d.map == map and d.x then
-                local dx, dy = d.x - x, d.y - y
-                local dist = sqrt(dx * dx + dy * dy)
-                if dist <= NEAR then out[#out + 1] = { r = r, k = k, dist = dist } end
-            end
-        end
+    -- Notify ClockSync on fresh local ride calibration
+    if src == "ride" and WS.ClockSync and type(WS.ClockSync.OnLocalCalibration) == "function" then
+        pcall(WS.ClockSync.OnLocalCalibration, routeKey, entry)
     end
-    table.sort(out, function(a, b) return a.dist < b.dist end)
-    return out
+
+    return true, delta
+end
+
+-- Contract 2B: Submit a timing observation -> accepted (boolean), deltaSeconds (number|nil)
+function C.Calibrate(routeKey, epoch, accuracy, source, sender, observedAt)
+    return applyCalibration(routeKey, epoch, accuracy, source, sender, observedAt, false)
 end
 
 -------------------------------------------------------------------------------
---  One-time import of what AzerothTripview learned (better entries only)
+--  Public Read APIs: Epochs, Board, Status (Contract 2B)
 -------------------------------------------------------------------------------
-local function ImportTripview()
-    local db = AzerothTripviewDB
-    if type(db) ~= "table" or type(db.sync) ~= "table" then return 0 end
-    local sync = db.sync[Realm()]
-    if type(sync) ~= "table" then return 0 end
-    local n = 0
-    for key, s in pairs(sync) do
-        local r = BYKEY[key]
-        if r and type(s) == "table" and s.src ~= "seed" and WS.Num(s.e) and WS.Num(s.q) and WS.Num(s.at) then
-            local by = type(s.by) == "string" and s.by or nil
-            if Calibrate(r, s.e, s.q, tostring(s.src or "share"), by, s.at) then
-                n = n + 1
-                if s.carried then RealmTimings()[key].carried = true end
-            end
-        end
-    end
-    return n
-end
-
--------------------------------------------------------------------------------
---  API
--------------------------------------------------------------------------------
-local function Acc(r, s, now)
-    local loops = (now - s.at) / r.period
-    if loops < 0 then loops = 0 end
-    return s.q + loops * 0.0005
-end
-
-local function Refresh()
-    if SEED.dirty and C.ready then SEED.dirty = false; SEED.Run() end
-end
-
 function C.Epochs(now)
-    now = now or Now()
-    Refresh()
-    local out, n, srcs = {}, 0, {}
-    local t = RealmTimings()
-    for _, r in ipairs(ROUTES) do
-        local s = t[r.key]
-        if s and WS.Num(s.e) then
-            out[r.key] = { e = s.e, acc = Acc(r, s, now), src = s.src }
-            n = n + 1
-            srcs[s.src or "?"] = (srcs[s.src or "?"] or 0) + 1
+    local t = isFinite(now) and now or nowSec()
+    local cat = buildCatalog()
+    local store = clockStore()
+    local out = {}
+    local count = 0
+    local bySrc = { ride = 0, peer = 0, twin = 0 }
+
+    for i = 1, #cat.ordered do
+        local r = cat.ordered[i]
+        local entry = store[r.key]
+        local ok, a = isEntryValid(entry, r, t)
+        if ok then
+            out[r.key] = { e = entry.epoch, acc = round2(a), src = entry.src }
+            count = count + 1
+            bySrc[entry.src] = (bySrc[entry.src] or 0) + 1
         end
     end
-    if n == 0 then return out, 0, "no readings yet (waits are estimated)" end
-    local parts = {}
-    for k, v in pairs(srcs) do parts[#parts + 1] = k .. " " .. v end
-    table.sort(parts)
-    return out, n, n .. " routes (" .. table.concat(parts, ", ") .. ")"
-end
 
-function C.Reading(key)
-    local r = BYKEY[key]
-    local s = r and RealmTimings()[key]
-    if not s then return nil end
-    return { e = s.e, q = s.q, acc = Acc(r, s, Now()), src = s.src, at = s.at, by = s.by, carried = s.carried }
+    local note
+    if count == 0 then
+        note = "no observations yet (ride a boat, zeppelin or tram)"
+    else
+        local parts = {}
+        if bySrc.ride > 0 then parts[#parts + 1] = "ride " .. bySrc.ride end
+        if bySrc.peer > 0 then parts[#parts + 1] = "peer " .. bySrc.peer end
+        if bySrc.twin > 0 then parts[#parts + 1] = "twin " .. bySrc.twin end
+        note = string.format("%d %s (%s)", count, count == 1 and "route" or "routes", table.concat(parts, ", "))
+    end
+    return out, count, note
 end
 
 function C.Board(now)
-    now = now or Now()
-    Refresh()
-    local rows, t = {}, RealmTimings()
-    for _, r in ipairs(ROUTES) do
-        local s = t[r.key]
-        local P = r.period
-        local c = s and WS.Num(s.e) and (now - s.e) % P
-        local at = c and StateAt(r, c)
-        local acc = s and c and Acc(r, s, now) or nil
-        for k, d in ipairs(r.docks) do
-            local nd = r.docks[k % #r.docks + 1]
-            rows[#rows + 1] = {
-                route = r.key, kind = r.kind, vessel = r.vessel, from = d.place, to = nd.place, fromHub = d.hub,
-                map = d.hubMap or d.map, x = d.hubX or d.x, y = d.hubY or d.y,
-                departsIn = c and (d.depart - c) % P or P / 2, docked = (at == k),
-                period = P, acc = acc, src = c and s.src or nil, estimated = not c, faction = r.faction,
-            }
+    local t = isFinite(now) and now or nowSec()
+    local cat = buildCatalog()
+    local epochs = C.Epochs(t)
+    local rows = {}
+
+    for i = 1, #cat.ordered do
+        local r = cat.ordered[i]
+        local docks = r.docks
+        local nDocks = #docks
+        if nDocks >= 2 then
+            local ep = epochs[r.key]
+            local P = r.period
+            for dIdx = 1, nDocks do
+                local d = docks[dIdx]
+                local nextD = docks[(dIdx % nDocks) + 1]
+                local departsIn, docked, estimated, acc, src
+                if ep then
+                    local phase = wrapPhase(t - ep.e, P)
+                    if d.depart >= d.arrive then
+                        docked = (phase >= d.arrive and phase <= d.depart)
+                    else
+                        docked = (phase >= d.arrive or phase <= d.depart)
+                    end
+                    departsIn = wrapPhase(d.depart - phase, P)
+                    estimated = false
+                    acc = ep.acc
+                    src = ep.src
+                else
+                    docked = false
+                    departsIn = P * 0.5
+                    estimated = true
+                    acc = nil
+                    src = nil
+                end
+
+                rows[#rows + 1] = {
+                    route = r.key,
+                    kind = r.kind,
+                    vessel = r.vessel,
+                    from = d.place,
+                    to = nextD.place,
+                    fromHub = d.hub,
+                    map = d.map,
+                    x = d.x,
+                    y = d.y,
+                    departsIn = departsIn,
+                    docked = docked,
+                    period = P,
+                    acc = acc,
+                    src = src,
+                    estimated = estimated,
+                    faction = r.faction,
+                }
+            end
         end
     end
+
     table.sort(rows, function(a, b)
+        if a.estimated ~= b.estimated then return not a.estimated end
+        if a.docked ~= b.docked then return a.docked end
         if a.departsIn ~= b.departsIn then return a.departsIn < b.departsIn end
         if a.route ~= b.route then return a.route < b.route end
-        return a.fromHub < b.fromHub
+        return tostring(a.from) < tostring(b.from)
     end)
+
     return rows
 end
 
 function C.Status()
-    local _, n, note = C.Epochs(Now())
-    local k = CLOCK.kinds
-    local function kind(x) return x.on == nil and "?" or (x.on and "on" or "off") .. format(" %d/%d", x.agree or 0, x.disagree or 0) end
-    return format("%s; server clock ships %s, trams %s; sharing %s (%d sent, %d heard)", n > 0 and note or "no readings",
-        kind(k.ship), kind(k.tram), Sharing() and "on" or "off", COMM.sent, COMM.got)
-end
-
--- for tests and /transit debugging
-C._seed = SEED
-C._comm = COMM
-C._ride = RIDE
-C._import = ImportTripview
-function C.Tick(now) -- the once-a-second work
-    now = now or Now()
-    RIDE.Evaluate()
-    for _, buf in pairs(RIDE.group) do RIDE.Evaluate(buf) end
-    local map, x, y = S.PlayerPos()
-    local near = NearbyDocks(map, x, y)
-    COMM.Tick(now)
-    COMM.Dock(near, now)
-    if CLOCK.next and now >= CLOCK.next then SEED.dirty = true end
-    Refresh()
-end
-
--------------------------------------------------------------------------------
---  Driver: its own frame (ride samples 4 times a second, the rest once a second)
--------------------------------------------------------------------------------
-local frame = CreateFrame and CreateFrame("Frame")
-local beat = { sample = 0, slow = 0 }
-local function OnUpdate(_, elapsed)
-    elapsed = type(elapsed) == "number" and elapsed or 0
-    RunQueue()
-    beat.sample = beat.sample + elapsed
-    if beat.sample >= 0.25 then
-        beat.sample = 0
-        local ok, err = pcall(RIDE.Sample)
-        if not ok then WS.failures["Clock.Sample"] = WS.failures["Clock.Sample"] or tostring(err) end
-    end
-    beat.slow = beat.slow + elapsed
-    if beat.slow >= 1 then
-        beat.slow = 0
-        local ok, err = pcall(C.Tick)
-        if not ok then WS.failures["Clock.Tick"] = WS.failures["Clock.Tick"] or tostring(err) end
-    end
-end
-
-local function Register(event)
-    if frame then pcall(frame.RegisterEvent, frame, event) end
-end
-
-local function OnEvent(_, event, a1, ...)
-    if event == "PLAYER_LOGIN" then
-        if C.ready then return end
-        C.ready = true
-        Store()
-        C.imported = ImportTripview()
-        if C_ChatInfo and type(C_ChatInfo.RegisterAddonMessagePrefix) == "function" then
-            pcall(C_ChatInfo.RegisterAddonMessagePrefix, PREFIX)
+    local cat = buildCatalog()
+    local _, count, note = C.Epochs(nowSec())
+    local total = #cat.ordered
+    local s = string.format("%d/%d calibrated (%s)", count, total, note)
+    if WS.ClockSync and type(WS.ClockSync.Status) == "function" then
+        local ok, syncStr = pcall(WS.ClockSync.Status)
+        if ok and type(syncStr) == "string" and syncStr ~= "" then
+            s = s .. "; sync: " .. syncStr
         end
-        Register("CHAT_MSG_ADDON")
-        Register("PLAYER_ENTERING_WORLD")
-        Register("GROUP_JOINED")
-        SEED.dirty = true
-        Refresh()
-        After(25, function() COMM.Query() end)
-        if frame then frame:SetScript("OnUpdate", OnUpdate) end
-    elseif event == "CHAT_MSG_ADDON" then
-        pcall(COMM.Receive, a1, ...)
-    elseif event == "PLAYER_ENTERING_WORLD" then
-        RIDE.n = 0
-    elseif event == "GROUP_JOINED" then
-        After(5, function() COMM.Query() end)
     end
+    return s
 end
 
-if frame then
-    frame:SetScript("OnEvent", OnEvent)
-    frame:RegisterEvent("PLAYER_LOGIN")
+-------------------------------------------------------------------------------
+--  Layer 1: Aboard Detection & Sliding-Window Position + Velocity Fit
+-------------------------------------------------------------------------------
+local rider = {
+    samples = {},          -- { t, map, x, y }
+    lastCommitAt = {},     -- [routeKey] = t
+    lastCommitAcc = {},    -- [routeKey] = acc
+    lastCommitEpoch = {},  -- [routeKey] = epoch
+}
+
+function C.ResetRider()
+    rider.samples = {}
+    rider.lastCommitAt = {}
+    rider.lastCommitAcc = {}
+    rider.lastCommitEpoch = {}
+end
+
+local function inBox(box, x, y, pad)
+    return x >= box[1] - pad and x <= box[2] + pad and y >= box[3] - pad and y <= box[4] + pad
+end
+
+local function candidateRoutesAt(map, x, y)
+    local cat = buildCatalog()
+    local out = {}
+    for i = 1, #cat.ordered do
+        local r = cat.ordered[i]
+        local box = r.bounds and r.bounds[map]
+        if box and inBox(box, x, y, BBOX_PAD) and decodeRouteTrace(r) then
+            out[#out + 1] = r
+        end
+    end
+    return out
+end
+
+local function windowHasMotion(samples)
+    local n = #samples
+    if n < WIN_MIN_SAMPLES then return false end
+    if samples[n].t - samples[1].t < WIN_MIN_SPAN then return false end
+
+    local totalDisp = 0
+    local movingPairs = 0
+    for i = 2, n do
+        local a, b = samples[i - 1], samples[i]
+        if a.map == b.map then
+            local dt = b.t - a.t
+            if dt > 0.2 and dt < 5.0 then
+                local dx, dy = b.x - a.x, b.y - a.y
+                local dist = sqrt(dx * dx + dy * dy)
+                totalDisp = totalDisp + dist
+                if dist / dt >= FIT_MIN_VESSEL_SPEED then
+                    movingPairs = movingPairs + 1
+                end
+            end
+        end
+    end
+    return totalDisp >= WIN_MIN_MOVE and movingPairs >= WIN_MIN_MOVING_PAIRS
+end
+
+-- Evaluate position + velocity + relative-offset consistency for a candidate epoch
+local function scoreEpoch(route, samples, epoch)
+    local n = #samples
+    local oxs, oys = {}, {}
+    local sumOx, sumOy = 0, 0
+    local sumPos2 = 0
+    local sumVel2 = 0
+    local velCount = 0
+    local sumVesselSpd = 0
+    local sumCos = 0
+    local cosCount = 0
+
+    local prevM, prevVx, prevVy
+    for i = 1, n do
+        local s = samples[i]
+        local m, rx, ry, _, _, vx, vy = samplePosVel(route, s.t - epoch)
+        if not m or m ~= s.map then return nil end
+
+        local ox = s.x - rx
+        local oy = s.y - ry
+        oxs[i], oys[i] = ox, oy
+        sumOx = sumOx + ox
+        sumOy = sumOy + oy
+        sumPos2 = sumPos2 + ox * ox + oy * oy
+
+        if i > 1 then
+            local prev = samples[i - 1]
+            local dt = s.t - prev.t
+            if prev.map == s.map and dt > 0.2 and dt < 5.0 and prevM == m then
+                local pvx = (s.x - prev.x) / dt
+                local pvy = (s.y - prev.y) / dt
+                local mvx = (prevVx + vx) * 0.5
+                local mvy = (prevVy + vy) * 0.5
+                local dvx = pvx - mvx
+                local dvy = pvy - mvy
+                sumVel2 = sumVel2 + dvx * dvx + dvy * dvy
+                velCount = velCount + 1
+
+                local vSpd = sqrt(mvx * mvx + mvy * mvy)
+                local pSpd = sqrt(pvx * pvx + pvy * pvy)
+                sumVesselSpd = sumVesselSpd + vSpd
+                if vSpd > 1.0 and pSpd > 1.0 then
+                    sumCos = sumCos + (pvx * mvx + pvy * mvy) / (pSpd * vSpd)
+                    cosCount = cosCount + 1
+                end
+            end
+        end
+        prevM, prevVx, prevVy = m, vx, vy
+    end
+
+    if velCount < WIN_MIN_MOVING_PAIRS then return nil end
+    local meanVesselSpd = sumVesselSpd / velCount
+    if meanVesselSpd < FIT_MIN_VESSEL_SPEED then return nil end
+    if cosCount == 0 or (sumCos / cosCount) < FIT_MIN_COSINE then return nil end
+
+    local meanOx, meanOy = sumOx / n, sumOy / n
+    local sumRel2 = 0
+    for i = 1, n do
+        local dx = oxs[i] - meanOx
+        local dy = oys[i] - meanOy
+        sumRel2 = sumRel2 + dx * dx + dy * dy
+    end
+
+    local posRMS = sqrt(sumPos2 / n)
+    local velRMS = sqrt(sumVel2 / velCount)
+    local relRMS = sqrt(sumRel2 / n)
+
+    if posRMS > FIT_MAX_POS_RMS or velRMS > FIT_MAX_VEL_RMS or relRMS > FIT_MAX_REL_RMS then
+        return nil
+    end
+
+    local cost = posRMS * posRMS
+        + (FIT_VEL_WEIGHT * velRMS) * (FIT_VEL_WEIGHT * velRMS)
+        + (FIT_REL_WEIGHT * relRMS) * (FIT_REL_WEIGHT * relRMS)
+    return cost, posRMS, velRMS, meanVesselSpd
+end
+
+local function fitRoute(route, samples)
+    local last = samples[#samples]
+    local xs, ys, maps = route.xs, route.ys, route.maps
+    local count, step, P = route.count, route.step, route.period
+    local r2Max = MAX_DECK_RADIUS * MAX_DECK_RADIUS
+
+    -- Coarse scan at sample resolution (1 s), keeping up to 2 well-separated minima
+    local best1Cost, best1Phase = huge, nil
+    local best2Cost, best2Phase = huge, nil
+
+    for i = 1, count do
+        if maps[i] == last.map then
+            local dx = last.x - xs[i]
+            local dy = last.y - ys[i]
+            if dx * dx + dy * dy <= r2Max then
+                local phase = (i - 1) * step
+                local cost = scoreEpoch(route, samples, last.t - phase)
+                if cost then
+                    if cost < best1Cost then
+                        if best1Phase and abs(signedPhaseDiff(phase, best1Phase, P)) > 3.0 then
+                            best2Cost, best2Phase = best1Cost, best1Phase
+                        end
+                        best1Cost, best1Phase = cost, phase
+                    elseif cost < best2Cost and best1Phase and abs(signedPhaseDiff(phase, best1Phase, P)) > 3.0 then
+                        best2Cost, best2Phase = cost, phase
+                    end
+                end
+            end
+        end
+    end
+
+    if not best1Phase then return nil end
+
+    -- Two-stage local refinement around the top candidate(s): +/-1.5 s at 0.2 s, then +/-0.24 s at 0.02 s
+    local function refine(centerPhase)
+        local bCost, bPhase, bPos, bVel, bSpd = huge, centerPhase, huge, huge, 0
+        for k = -8, 8 do
+            local ph = wrapPhase(centerPhase + k * 0.2, P)
+            local c, pR, vR, spd = scoreEpoch(route, samples, last.t - ph)
+            if c and c < bCost then
+                bCost, bPhase, bPos, bVel, bSpd = c, ph, pR, vR, spd
+            end
+        end
+        local c2 = bPhase
+        for k = -12, 12 do
+            local ph = wrapPhase(c2 + k * 0.02, P)
+            local c, pR, vR, spd = scoreEpoch(route, samples, last.t - ph)
+            if c and c < bCost then
+                bCost, bPhase, bPos, bVel, bSpd = c, ph, pR, vR, spd
+            end
+        end
+        if bCost == huge then return nil end
+        return bCost, bPhase, bPos, bVel, bSpd
+    end
+
+    local cost, phase, posRMS, velRMS, meanSpd = refine(best1Phase)
+    if best2Phase then
+        local c2, ph2, p2, v2, s2 = refine(best2Phase)
+        if c2 and (not cost or c2 < cost) then
+            cost, phase, posRMS, velRMS, meanSpd = c2, ph2, p2, v2, s2
+        end
+    end
+    if not cost then return nil end
+
+    local epoch = last.t - phase
+    local acc = 0.3 + (posRMS / max(meanSpd, 8.0)) * 0.25 + velRMS * 0.15
+    if acc < 0.3 then acc = 0.3 elseif acc > 4.0 then acc = 4.0 end
+    return {
+        route = route,
+        epoch = epoch,
+        cost = cost,
+        acc = acc,
+        posRMS = posRMS,
+        velRMS = velRMS,
+    }
+end
+
+local function onTaxi()
+    if not UnitOnTaxi then return false end
+    local ok, v
+    if WS.Quiet then
+        ok, v = WS.Quiet("UnitOnTaxi", UnitOnTaxi, "player")
+    else
+        ok, v = pcall(UnitOnTaxi, "player")
+    end
+    if not ok or (WS.IsSecret and WS.IsSecret(v)) then return false end
+    return v and true or false
+end
+
+function C.Sample(now)
+    local t = isFinite(now) and now or nowSec()
+    if not (State and State.PlayerPos) then return nil end
+    if onTaxi() then
+        rider.samples = {}
+        return nil
+    end
+
+    local map, x, y = State.PlayerPos()
+    if not map or not isFinite(x) or not isFinite(y) then
+        rider.samples = {}
+        return nil
+    end
+
+    local cands = candidateRoutesAt(map, x, y)
+    if #cands == 0 then
+        rider.samples = {}
+        return nil
+    end
+
+    local samples = rider.samples
+    local prev = samples[#samples]
+    if prev then
+        local dt = t - prev.t
+        if dt < 0.4 then return nil end
+        if dt > WIN_MAX_GAP then
+            samples = {}
+            rider.samples = samples
+        end
+    end
+
+    samples[#samples + 1] = { t = t, map = map, x = x, y = y }
+    while #samples > WIN_MAX do
+        table.remove(samples, 1)
+    end
+
+    if not windowHasMotion(samples) then return nil end
+
+    local best, secondCost = nil, huge
+    for i = 1, #cands do
+        local fit = fitRoute(cands[i], samples)
+        if fit then
+            if not best or fit.cost < best.cost then
+                if best then secondCost = min(secondCost, best.cost) end
+                best = fit
+            else
+                secondCost = min(secondCost, fit.cost)
+            end
+        end
+    end
+
+    if not best then return nil end
+    -- Reject ambiguous matches when two distinct routes score similarly
+    if secondCost < huge and best.cost >= secondCost * 0.5 then
+        return nil
+    end
+
+    local key = best.route.key
+    local lastT = rider.lastCommitAt[key]
+    local lastAcc = rider.lastCommitAcc[key]
+    local lastEp = rider.lastCommitEpoch[key]
+    if lastT and (t - lastT) < RIDE_REFIT_MIN_GAP then
+        local shift = lastEp and abs(signedPhaseDiff(best.epoch, lastEp, best.route.period)) or huge
+        if shift < 0.25 and lastAcc and best.acc >= lastAcc - 0.1 then
+            return nil
+        end
+    end
+
+    local ok, delta = C.Calibrate(key, best.epoch, best.acc, "ride", nil, t)
+    if ok then
+        rider.lastCommitAt[key] = t
+        rider.lastCommitAcc[key] = best.acc
+        rider.lastCommitEpoch[key] = best.epoch
+    end
+    return ok and key or nil, delta
+end
+
+-------------------------------------------------------------------------------
+--  Frame driver (OnUpdate)
+-------------------------------------------------------------------------------
+if type(CreateFrame) == "function" then
+    local frame = CreateFrame("Frame")
+    local sampleAcc = 0
+    frame:SetScript("OnUpdate", function(_, dt)
+        sampleAcc = sampleAcc + (dt or 0)
+        if sampleAcc < SAMPLE_INTERVAL then return end
+        sampleAcc = 0
+        local ok, err = pcall(C.Sample)
+        if not ok and WS.failures then
+            WS.failures["Clock.Sample"] = WS.failures["Clock.Sample"] or tostring(err)
+        end
+    end)
 end
