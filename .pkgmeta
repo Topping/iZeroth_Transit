@@ -13,5 +13,7 @@ ignore:
   - .github
   - .gitignore
   - .pkgmeta
+  - AGENTS.md
+  - CLAUDE.md
   - tools
   - package.json
