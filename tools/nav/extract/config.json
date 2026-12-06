@@ -1,0 +1,16 @@
+{
+  "_note": "mmaps_generator (TrinityCore master 358d514239ff) has no config.json; Recast params are compiled in (TileBuilder.cpp). This records the effective values + CLI used by extract-spike.sh.",
+  "client": { "product": "wowf", "build": "1.60.1.71309", "casc": "/mnt/f/blizzard/World of Warcraft", "mapDb2LayoutHash": "0xD43AFAC3" },
+  "cli": { "maxAngle": 50, "skipLiquid": false, "bigBaseUnit": false, "debugOutput": false },
+  "recast": {
+    "baseUnitYards": 0.26667,
+    "cellSize": 0.26667, "cellHeight": 0.26667,
+    "agentHeightYards": 1.6, "agentRadiusYards": 0.5333, "maxClimbYards": 1.6,
+    "walkableSlopeDeg": 50, "walkableSlopeNotSteepDeg": 55,
+    "maxSimplificationError": 1.8, "minRegionArea": 3600, "mergeRegionArea": 2500,
+    "detailSampleDistYards": 4.27, "maxVertsPerPoly": 6
+  },
+  "areas": { "8": "magma_slime", "9": "water (flag 0x04 NAV_WATER)", "10": "ground_steep (flag 0x02)", "11": "ground (flag 0x01)" },
+  "deviationFromWP3ATarget": "TC bakes agentHeight 1.6/radius 0.533/climb 1.6 (6/2/6 base units); target 2.0/0.6/1.0 needs a TileBuilder.cpp edit (not done in spike, out of minimal-patch scope).",
+  "spikeTiles": { "map0": { "x": [47, 50], "y": [30, 32], "filename": "0000_<x>_<y>.mmtile" }, "map2991": "all (tile files 2991_x_y)" }
+}
