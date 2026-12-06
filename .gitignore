@@ -6,3 +6,4 @@ tools/out/
 *.swp
 .DS_Store
 Thumbs.db
+tools/data/db2/
