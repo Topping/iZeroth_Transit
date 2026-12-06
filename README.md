@@ -18,7 +18,7 @@
 ## Features
 
 * **Multi-modal route planning.** Walking, flight masters, boats, zeppelins, the Deeprun Tram, portals, the hearthstone, and mage, druid, and shaman teleports are all considered, and you can ban any mode per trip.
-* **Terrain-true walking.** Walking legs use a navmesh (HPA\* over the bundled nav packs), so the walk you see follows the ground, not a straight line.
+* **Terrain-true walking.** Walking legs use a navmesh (HPA\* over the bundled nav packs), so the walk you see follows the ground, not a straight line. See **Smart Nav** below.
 * **Blizzard-faithful flights.** Flight masters and their single-click routes follow the game's own flight-path data (Blizzard's `TaxiPathGraph`). When a one-click flight is slower than landing at an intermediate flight master and booking again, the route offers a **"Land & re-book"** split ticket and shows the time saved.
 * **Self-learning flight durations.** Transit measures how long each flight actually takes and refines its estimates, so the planner's times converge on your server.
 * **Crooked flight curves.** Flight paths on the map follow the curved routes the game draws, not straight lines.
@@ -27,6 +27,19 @@
 * **Hearthstone and teleports.** Hearthstone is a route option (it can be switched off in settings). Mage, druid, and shaman teleports and portals are planned like any other leg.
 * **Spirit waypoint and navigation.** The spirit guides you across the route, with a navigation pill and a minimap route line.
 * **Optional runtime POI adapter.** Described under Dependencies above: zero-dependency, read-only, and cleanly hidden when no POI provider is loaded.
+
+## Smart Nav (v0.4.0)
+
+Transit owns its whole offline geometry and DB2 pipeline, so the navmesh understands how the game actually plays, not just raw distance. Costs are in seconds, driven by your live movement state:
+
+* **Road-hugging auto-run.** Roads are read from client terrain texture layers. Routes prefer cobblestone and dirt roads and only cut cross-country when it genuinely saves time (toggle: "Prefer roads").
+* **True travel-time routing (mount, indoors, swim).** Knows which buildings, caves, and archways force a dismount, and optimizes real seconds using your live mount speed, Travel or Aquatic Form, Ghost Wolf, or Water Walking.
+* **Faction-safe detours and ghost corpse-run bypass.** Alliance routes skirt Horde towns and guard footprints, and Horde routes skirt Alliance ones. When you are a ghost, the avoidance turns off for the shortest run back to your corpse.
+* **Off-mesh elevators.** Moving lifts that static navmeshes miss are bridged: Thunder Bluff, Undercity, and The Great Lift.
+* **One-way safe cliff drop-offs.** Non-lethal ledge drops are used as shortcuts going down, never going up (toggle: "Allow drop shortcuts").
+* **Adaptive HD city resolution.** Per-cluster cell size gives fine precision inside capital cities while keeping open plains compact: sharper city navigation in a smaller download.
+
+The nav packs for Eastern Kingdoms, Kalimdor, and Zephras Isle total about 22.8 MB zipped, loaded on demand. Custom Forever content such as Zephras Isle is re-baked directly from client builds.
 
 ## Commands
 
