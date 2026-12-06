@@ -1,4 +1,4 @@
-## Interface: 16001, 120100, 120105, 11509
+## Interface: 16001
 ## Title: iZeroth: Transit — Nav (Kalimdor)
 ## Notes: Clean-room MIT navmesh data for iZeroth: Transit
 ## Author: Topping

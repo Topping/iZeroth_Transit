@@ -1,4 +1,4 @@
-## Interface: 16001, 120100, 120105, 11509
+## Interface: 16001
 ## Title: iZeroth: Transit
 ## Notes: Route planner, live departures, and interactive map on iZeroth — walk, ride, flights, boats, zeppelins, trams, portals, hearth, and teleports. /transit
 ## Author: Topping
