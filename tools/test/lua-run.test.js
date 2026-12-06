@@ -42,8 +42,6 @@ test('Lua planner reproduces every self-test case (within 1 s, same modes)', () 
     assert.equal(r.modes, r.expModes, r.id);
     assert.equal(r.alts, r.expAlts, r.id + ': number of alternatives');
   }
-  const t = h.json('{ last = Transit.WalkNet.last, stats = Transit.WalkNet.stats }');
-  console.log(`# fengari: last field ${t.last.ms.toFixed(0)} ms over ${t.last.nodes} nodes (map ${t.last.map}); ${t.stats.fields} fields, mean ${(t.stats.fieldMs / t.stats.fields).toFixed(0)} ms; parse ${JSON.stringify(t.stats.parseMs)}`);
 });
 
 // seeded PRNG (mulberry32)

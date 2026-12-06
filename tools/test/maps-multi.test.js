@@ -254,8 +254,8 @@ function createMapVM(opts = {}) {
   for (const f of TOC) h.file(f);
 
   h.exec(`
-    if TransitWalkNet and TransitWalkNet.zones then
-      for _, z in ipairs(TransitWalkNet.zones) do
+    if TransitZones then
+      for _, z in ipairs(TransitZones) do
         __rects[z[1]] = { z[2], z[3], z[4], z[5], z[6] }
       end
     end

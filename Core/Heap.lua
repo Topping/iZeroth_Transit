@@ -1,6 +1,6 @@
 -------------------------------------------------------------------------------
---  Transit Core/Heap.lua - the binary heap shared by the walk-net fields and
---  the router (same comparisons as the JS Heap in tools/lib/walknet.js, so equal
+--  Transit Core/Heap.lua - the binary heap used by the router (same comparisons
+--  as the JS Heap in tools/lib/heap.js, so equal
 --  costs pop alike), and time slicing for searches run inside a coroutine.
 --  Plain Lua 5.1; no WoW API except debugprofilestop (optional).
 -------------------------------------------------------------------------------

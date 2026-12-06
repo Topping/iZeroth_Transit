@@ -2,8 +2,8 @@
 'use strict';
 // build-data.js - Transit offline data compiler.
 //
-//   node tools\build-data.js            writes tools\out\graph.json, tools\out\walknet.json,
-//                                       tools\out\build-report.json, Data\Graph.lua, Data\WalkNet.lua
+//   node tools\build-data.js            writes tools\out\graph.json, tools\out\walknet.json (zones only),
+//                                       tools\out\build-report.json, Data\Graph.lua, Data\Zones.lua
 //                                       and Data\SelfTest.lua (JS planner answers for /ws selftest)
 //
 // Reads only local files (see CONFIG and SOURCES.md). Deterministic: same inputs, same bytes out.
@@ -19,31 +19,27 @@ const AO = process.env.WOW_ADDONS_DIR
     ? SIBLING_AO
     : 'F:\\blizzard\\World of Warcraft\\_forever_\\Interface\\AddOns');
 const CONFIG = {
-  db2Dir: process.env.WOW_DB2_DIR || path.join(__dirname, 'data', 'db2'), // wago.tools CSV export, build 1.60.1.71139
-  db2Build: '1.60.1.71139',
+  db2Dir: process.env.WOW_DB2_DIR || path.join(__dirname, 'data', 'db2'), // wago.tools CSV export, build 1.60.1.71309
+  db2Build: '1.60.1.71309',
   tripviewDir: path.join(AO, 'AzerothTripview'),                       // GPL-3.0
-  fdjWalkNet: path.join(AO, 'ForeverDungeonJournal', 'Data', 'WalkNet.lua'),
-  fdjMapMarkers: path.join(AO, 'ForeverDungeonJournal', 'Systems', 'MapMarkers.lua'),
-  rxpFlightData: path.join(AO, 'RXPGuides', 'DB', 'forever', 'flightData.lua'), // CC BY-NC-SA 4.0
-  whatsTrainingDir: path.join(AO, 'WhatsTraining', 'Classes'),         // MIT
-  questieDbDir: path.join(AO, 'QuestieDB'),                            // GPL-3.0 (baked Forever CBOR TOC)
   outDir: path.join(__dirname, 'out'),
   luaOut: path.join(__dirname, '..', 'Data', 'Graph.lua'),
-  walkNetLuaOut: path.join(__dirname, '..', 'Data', 'WalkNet.lua'),
+  zonesLuaOut: path.join(__dirname, '..', 'Data', 'Zones.lua'),
+  worldFactsFile: path.join(__dirname, 'data', 'world-facts.json'),
+  teleportsFile: path.join(__dirname, 'data', 'teleports.json'),
   selfTestLuaOut: path.join(__dirname, '..', 'Data', 'SelfTest.lua'),
   routesLuaOut: path.join(__dirname, '..', 'Data', 'Routes.lua'),
-  luaChunkChars: 60000,   // longest string literal in Data/WalkNet.lua
   walkMaxYards: 6000,
   detour: 1.3,
 };
 
 const luasv = require('./lib/luasv');
-const { buildTaxi, buildUiMap, zoneRects, uiToWorld, round } = require('./lib/db2');
-const { parseWalknetLua } = require('./lib/walknet');
+const { buildTaxi, buildUiMap, zoneRects, round } = require('./lib/db2');
+const { readTable } = require('./lib/db2');
+const { writeZonesLua } = require('./lib/zones');
 const { makeGround } = require('./lib/ground');
 const { emitFile, emit } = require('./lib/lua-emit');
 const { DEFAULT_PARAMS } = require('./lib/router');
-const { extractRestAndMailboxes } = require('./lib/questiedb');
 const selftest = require('./lib/selftest-cases');
 
 const FACTION_BIT = { Alliance: 1, Horde: 2, Neutral: 3 };
@@ -54,28 +50,6 @@ const r1 = v => round(v, 1);
 const EPL_TOWERS = new Set([84, 85, 86, 87]);   // EPL tower nodes: only 0-copper one-way paths 84->85/86/87 (TBC world-PvP style), no way in
 const DRUID_NODES = new Set([62, 63]);          // Nighthaven: druid-only flight masters (paths 62->27, 63->22, cost 0)
 const NODE_MAPS = new Set([0, 1]);              // 30 = Alterac Valley (battleground) nodes are left out
-
-// Known landing points of the class teleports (spell_target_position of the Classic server cores, from
-// general knowledge - not read from any input; approximate). Dalaran: no landing point known, the
-// Dalaran zeppelin dock (AzerothTripview) is used.
-const TELEPORT_LANDINGS = {
-  3561: { name: 'Stormwind City (Mage Quarter)', map: 0, x: -9003.5, y: 870.0 },
-  3562: { name: 'Ironforge (Hall of Mysteries)', map: 0, x: -4613.6, y: -915.4 },
-  3563: { name: 'Undercity (Magic Quarter)', map: 0, x: 1773.5, y: 61.1 },
-  3565: { name: 'Darnassus', map: 1, x: 9660.8, y: 2513.6 },
-  3566: { name: 'Thunder Bluff', map: 1, x: -965.0, y: 283.4 },
-  3567: { name: 'Orgrimmar', map: 1, x: 1469.9, y: -4221.5 },
-  18960: { name: 'Moonglade', map: 1, x: 7991.9, y: -2679.8 },
-};
-// Deeprun Tram entrances: the Stormwind one is RestedXP's "Enter the Deeprun Tram" waypoint
-// (RXPGuides/Guides/forever/Alliance-1-13_Human.lua: .goto 1453/0,522.000,-8352.101 = world y, x);
-// the other three are approximate, from general knowledge. Tunnel side is map 369's own frame.
-const TRAM_PORTALS = [
-  { id: 'pt:tram-sw', name: 'Deeprun Tram entrance, Stormwind (Dwarven District)', map: 0, x: -8352.1, y: 522.0 },
-  { id: 'pt:tram-sw-in', name: 'Deeprun Tram, Stormwind end', map: 369, x: 68.0, y: 2491.0 },
-  { id: 'pt:tram-if', name: 'Deeprun Tram entrance, Ironforge (Tinker Town)', map: 0, x: -4839.1, y: -1318.7 },
-  { id: 'pt:tram-if-in', name: 'Deeprun Tram, Ironforge end', map: 369, x: -21.0, y: 31.0 },
-];
 
 function read(file) { return fs.readFileSync(file, 'utf8'); }
 function luaChunk(file) { return luasv.parseLuaChunk(read(file), { lenient: true }).globals; }
@@ -101,34 +75,6 @@ function chunkRecords(records, maxChars) {
   }
   if (cur) out.push(cur);
   return out;
-}
-
-// Data/WalkNet.lua: the walk net in compact form for Core/WalkNet.lua (parsed on first use, then released).
-//   TransitWalkNet[map] = { nodeCount, edgeCount, nodes = {"x y x y ", ...}, edges = {"a b yards cost flags ", ...},
-//                             avoid = {{side, r, points = {"x y ", ...}}, ...} }   node indices 1-based
-//   TransitWalkNet.zones = {{uiMapID, instance, minX, maxX, minY, maxY}, ...}   (zone/city rectangles, file order)
-function walkNetLua(walknetOut, maxChars) {
-  const L = [];
-  L.push('-- Transit walk net. GENERATED by Transit/tools/build-data.js - do not edit by hand.');
-  L.push('-- From ForeverDungeonJournal Data/WalkNet.lua (FDJ.WALKNET, FDJ.WALKNET_AVOID; no licence stated, see');
-  L.push('-- tools/SOURCES.md) and UiMap zone rectangles. Same content as tools/out/walknet.json, but node indices');
-  L.push('-- are 1-based. nodes: "x y " (UnitPosition frame, yards); edges: "a b yards cost flags " (flags 1 Alliance,');
-  L.push('-- 2 Horde, 4 a->b walkable, 8 b->a walkable, 16 corridor). Core/WalkNet.lua parses a map on first use.');
-  L.push('TransitWalkNet = {');
-  L.push('format=1,');
-  L.push('zones={' + walknetOut.zones.map(z => emit([z.id, z.instance, z.minX, z.maxX, z.minY, z.maxY])).join(',\n') + '},');
-  for (const k of Object.keys(walknetOut.nets).sort((a, b) => a - b)) {
-    const n = walknetOut.nets[k];
-    const nodes = chunkRecords(n.nodes, maxChars);
-    const edges = chunkRecords(n.edges.map(e => [e[0] + 1, e[1] + 1, e[2], e[3], e[4]]), maxChars);
-    const avoid = n.avoid.map(a => '{side=' + a.side + ',r=' + (a.r || 90) + ',points={' + chunkRecords(a.points, maxChars).map(s => '"' + s + '"').join(',\n') + '}}');
-    L.push('[' + Number(k) + ']={nodeCount=' + n.nodes.length + ',edgeCount=' + n.edges.length + ',');
-    L.push('nodes={\n' + nodes.map(s => '"' + s + '"').join(',\n') + '\n},');
-    L.push('edges={\n' + edges.map(s => '"' + s + '"').join(',\n') + '\n},');
-    L.push('avoid={' + avoid.join(',\n') + '}},');
-  }
-  L.push('}');
-  return L.join('\n') + '\n';
 }
 
 // Data/SelfTest.lua: fixed planner cases with the JS planner's answers (tools/lib/selftest-cases.js).
@@ -157,46 +103,35 @@ function build() {
   const piers = luaChunk(path.join(CONFIG.tripviewDir, 'AzerothTripviewPiers.lua')).ns.piers;
   const tvFlights = luaChunk(path.join(CONFIG.tripviewDir, 'AzerothTripviewFlights.lua')).ns.flights;
   const measured = luaChunk(path.join(CONFIG.tripviewDir, 'AzerothTripviewFlightTimes.lua')).ns.flightTimes;
-  const fpdb = luaChunk(CONFIG.rxpFlightData).addon.FPDB;
-  const walk = parseWalknetLua(read(CONFIG.fdjWalkNet));
-  const mmText = read(CONFIG.fdjMapMarkers);
-  const Way = tableAfter(mmText, 'local Way = ', 'MapMarkers.lua');
-  const RIDES = tableAfter(mmText, 'local RIDES = ', 'MapMarkers.lua');
+  const facts = JSON.parse(read(CONFIG.worldFactsFile));
+  if (facts.db2Build && facts.db2Build !== CONFIG.db2Build) report.notes.push('world-facts.json db2Build ' + facts.db2Build + ' != CONFIG.db2Build ' + CONFIG.db2Build);
+  // Ground has no walk net any more (straight line x detour, or Core/Terrain at run time); the planner's
+  // second argument keeps its place and now carries only the zone rectangles (tools/out/walknet.json).
+  const walknetOut = { note: 'Zone rectangles only (UiMap). Generated by Transit tools/build-data.js.', zones };
 
-  const walknetOut = { note: 'ForeverDungeonJournal Data/WalkNet.lua (FDJ.WALKNET, FDJ.WALKNET_AVOID) as JSON, 0-based node indices; zones = UiMap zone rectangles for the router\'s same-zone rules. Generated by Transit tools/build-data.js.', nets: walk.net, zones };
-  report.walknet = walk.stats;
-
-  // ---------------------------------------------------------------- regions (FDJ Way: ISLANDS, SHORE, BOXES)
+  // ---------------------------------------------------------------- regions (tools/data/world-facts.json)
   const rectOf = id => uimap.assignments.find(a => a.uiMapId === id && a.uiMin[0] === 0 && a.uiMax[0] === 1);
   const regions = [];
+  for (const fr of facts.regions) {
+    const reg = { id: fr.id, name: fr.name };
+    if (fr.shoreSplit !== undefined) {
+      // Teldrassil map: map y >= shoreSplit (south shore) is Rut'theran Village, the rest is the top of the tree.
+      const t = rectOf(fr.uiMap);
+      if (!t) throw new Error('world-facts region ' + fr.id + ': uiMap ' + fr.uiMap + ' not in UiMapAssignment');
+      const xCut = t.maxX - fr.shoreSplit * (t.maxX - t.minX);
+      Object.assign(reg, { map: t.instance, y0: r1(t.minY), y1: r1(t.maxY) });
+      if (fr.side === 'south') Object.assign(reg, { x0: r1(t.minX), x1: r1(xCut) });
+      else Object.assign(reg, { x0: r1(xCut), x1: r1(t.maxX) });
+    } else {
+      Object.assign(reg, { map: fr.map, x0: fr.x0, x1: fr.x1, y0: fr.y0, y1: fr.y1 });
+      if (fr.faction) reg.faction = fr.faction;
+    }
+    if (![reg.id, reg.map, reg.x0, reg.x1, reg.y0, reg.y1].every(Number.isFinite) || reg.x0 > reg.x1 || reg.y0 > reg.y1) throw new Error('bad world-facts region ' + fr.id);
+    regions.push(reg);
+  }
   {
-    // Way.ISLANDS = {[1457]=1001,[1438]=1001}; Way.SHORE = {[1438]={0.84,1002}}: on the Teldrassil map,
-    // map y >= 0.84 (south) is Rut'theran Village (1002), the rest of Teldrassil and Darnassus is 1001.
-    const shore = Way.SHORE['1438'];
-    const t = rectOf(1438);
-    const xCut = t.maxX - shore[0] * (t.maxX - t.minX);
-    regions.push({ id: shore[1], name: "Rut'theran Village (foot of Teldrassil)", map: t.instance, x0: r1(t.minX), x1: r1(xCut), y0: r1(t.minY), y1: r1(t.maxY) });
-    regions.push({ id: Way.ISLANDS['1438'], name: 'Teldrassil and Darnassus (top of the tree)', map: t.instance, x0: r1(xCut), x1: r1(t.maxX), y0: r1(t.minY), y1: r1(t.maxY) });
-    const d = rectOf(1457);
-    if (!(d.minX >= xCut && d.maxX <= t.maxX && d.minY >= t.minY && d.maxY <= t.maxY)) report.notes.push('Darnassus rectangle is not inside the Teldrassil top region');
-    // Way.BOXES = { [1] = { {...} } }: keys exactly 1..n make luasv return a JS array (index 0 = Lua key 1)
-    const boxConts = Array.isArray(Way.BOXES) ? Way.BOXES.map((l, i) => [i + 1, l]) : Object.entries(Way.BOXES);
-    for (const [cont, list] of boxConts) for (const b of list) {
-      // { x from, x to, y from, y to, region, faction = ... }: the faction key makes luasv return an object
-      const v = k => (Array.isArray(b) ? b[k - 1] : b[String(k)]);
-      const fac = b.faction ? FACTION_BIT[b.faction] : undefined;
-      const reg = { id: v(5), name: 'Sardor Isle (Feathermoon Stronghold)', map: Number(cont), x0: v(1), x1: v(2), y0: v(3), y1: v(4) };
-      if (![reg.id, reg.x0, reg.x1, reg.y0, reg.y1].every(Number.isFinite) || reg.x0 > reg.x1 || reg.y0 > reg.y1) throw new Error('bad FDJ Way.BOXES row');
-      if (fac) reg.faction = fac;
-      regions.push(reg);
-    }
-    for (const reg of regions) {
-      const net = walk.net[reg.map];
-      let n = 0;
-      if (net) for (const p of net.nodes) if (p[0] >= reg.x0 && p[0] <= reg.x1 && p[1] >= reg.y0 && p[1] <= reg.y1) n++;
-      reg.netNodes = n;
-      if (!n) reg.noNet = true;
-    }
+    const d = rectOf(1457), top = regions.find(r => r.id === 1001);
+    if (d && top && !(d.minX >= top.x0 && d.maxX <= top.x1 && d.minY >= top.y0 && d.maxY <= top.y1)) report.notes.push('Darnassus rectangle is not inside the Teldrassil top region');
   }
 
   // ---------------------------------------------------------------- hubs: flight masters
@@ -238,46 +173,22 @@ function build() {
     transports.push(tr);
   }
 
-  // ---------------------------------------------------------------- hubs: portals
+  // ---------------------------------------------------------------- hubs: portals (tools/data/world-facts.json)
   const portals = [];
-  {
-    const tp = RIDES.filter(r => r.kind === 'portal');
-    if (tp.length !== 2) report.notes.push('expected 2 Teldrassil portal rides in FDJ RIDES, found ' + tp.length);
-    const ids = [];
-    for (const r of tp) {
-      const w = uiToWorld(uimap, r.from[0], r.from[1], r.from[2]);
-      const nm = r.from[0] === 1457 ? 'Darnassus portal (to Rut\'theran Village)' : 'Rut\'theran Village portal (to Darnassus)';
-      const id = r.from[0] === 1457 ? 'pt:darnassus' : 'pt:ruttheran';
-      addHub({ id, kind: 'portal', name: nm, map: w.map, x: r1(w.x), y: r1(w.y), faction: r.faction ? FACTION_BIT[r.faction] : 3 });
-      ids.push({ id, to: r.to[0] === 1457 ? 'pt:darnassus' : 'pt:ruttheran', faction: r.faction ? FACTION_BIT[r.faction] : 3 });
-    }
-    for (const p of ids) portals.push({ from: p.id, to: p.to, seconds: 2, faction: p.faction });
-    for (const p of TRAM_PORTALS) addHub({ id: p.id, kind: 'portal', name: p.name, map: p.map, x: p.x, y: p.y, faction: 1, approx: true });
-    portals.push({ from: 'pt:tram-sw', to: 'pt:tram-sw-in', seconds: 0, faction: 1, approx: true });
-    portals.push({ from: 'pt:tram-sw-in', to: 'pt:tram-sw', seconds: 0, faction: 1, approx: true });
-    portals.push({ from: 'pt:tram-if', to: 'pt:tram-if-in', seconds: 0, faction: 1, approx: true });
-    portals.push({ from: 'pt:tram-if-in', to: 'pt:tram-if', seconds: 0, faction: 1, approx: true });
+  for (const p of facts.portals) {
+    const h = { id: p.id, kind: 'portal', name: p.name, map: p.map, x: p.x, y: p.y, faction: p.faction };
+    if (p.areaTriggerId === null) h.approx = true;
+    addHub(h);
+  }
+  for (const p of facts.portals) {
+    if (!facts.portals.some(o => o.id === p.to)) throw new Error('world-facts portal ' + p.id + ' targets unknown ' + p.to);
+    const e = { from: p.id, to: p.to, seconds: p.seconds, faction: p.faction };
+    if (p.areaTriggerId === null) e.approx = true;
+    portals.push(e);
   }
 
-  // FDJ RIDES (boats/zeppelins, where the dock NPCs stand) vs AzerothTripview docks: distance check only.
-  report.ridesVsDocks = [];
-  for (const r of RIDES.filter(x => x.kind !== 'portal')) {
-    for (const end of [r.from, r.to]) {
-      const w = uiToWorld(uimap, end[0], end[1], end[2]);
-      if (!w) { report.ridesVsDocks.push({ uiMap: end[0], note: 'uiMap not in UiMapAssignment' }); continue; }
-      let best = null;
-      for (const h of hubs) if (h.kind === 'dock' && h.map === w.map) { const d = Math.hypot(h.x - w.x, h.y - w.y); if (!best || d < best.d) best = { hub: h.id, d }; }
-      report.ridesVsDocks.push({ kind: r.kind, uiMap: end[0], world: [r1(w.x), r1(w.y)], nearestDock: best && best.hub, yards: best && r1(best.d) });
-    }
-  }
-
-  // ---------------------------------------------------------------- inns (FDJ Way.INNS) for hearth presets
-  const inns = Way.INNS.map(r => { const w = uiToWorld(uimap, r[0], r[1], r[2]); return { name: r.length > 4 ? `${r[4]} (${r[3]})` : r[3], map: w.map, x: r1(w.x), y: r1(w.y), uiMap: r[0] }; });
-
-  // ---------------------------------------------------------------- rest areas & mailboxes (QuestieDB Forever)
-  const poi = extractRestAndMailboxes({ questieDbDir: CONFIG.questieDbDir, db2Dir: CONFIG.db2Dir, uimap, hubs, walknet: walknetOut });
-  const { restAreas, mailboxes } = poi;
-  report.poi = poi.report;
+  // ---------------------------------------------------------------- inns (world-facts.json) for hearth presets
+  const inns = facts.inns.map(i => ({ name: i.name, map: i.map, x: r1(i.x), y: r1(i.y), uiMap: i.uiMap }));
 
   // ---------------------------------------------------------------- flights (direct hops)
   // speed fit for hops with no time: least squares t = yards / v over direct hops that have a measured time
@@ -292,11 +203,10 @@ function build() {
   }
   const secPerYard = sxy / sxx;
   report.flightSpeedFit = { yardsPerSecond: round(1 / secPerYard, 3), n: nfit };
-  const rxpTime = (fac, a, b) => { const row = fpdb[fac] && fpdb[fac][String(a)]; const v = row && row[String(b)]; return typeof v === 'number' ? v : undefined; };
   const flights = [];
   const seenHop = new Set();
   const dupHops = [];
-  const srcCount = { measured: 0, rxp: 0, estimated: 0 };
+  const srcCount = { measured: 0, estimated: 0 };
   const estimatedHops = [];
   const yardsCheck = [];
   for (const e of taxi.edges) {
@@ -313,7 +223,6 @@ function build() {
       const fac = FAC_NAME[s];
       let sec, src;
       if (measured[fac] && measured[fac][key] !== undefined) { sec = measured[fac][key]; src = 'measured'; }
-      else if (rxpTime(fac, e.from, e.to) !== undefined) { sec = rxpTime(fac, e.from, e.to); src = 'rxp'; }
       else { sec = r1(e.yards * secPerYard); src = 'estimated'; }
       per.push({ s, sec, src });
     }
@@ -362,45 +271,41 @@ function build() {
     report.multiHopCheck = { n: res.length, stopSecondsAssumed: STOP, medianSignedErr_measuredMinusModel: round(quantile(err, 0.5), 1), p10: round(quantile(err, 0.1), 1), p90: round(quantile(err, 0.9), 1), medianAbsErr: round(quantile(abs, 0.5), 1), p90AbsErr: round(quantile(abs, 0.9), 1), note: 'measured trips may follow another chain than the fastest one modelled' };
   }
 
-  // ---------------------------------------------------------------- teleports
+  // ---------------------------------------------------------------- teleports (tools/data/teleports.json + DB2 SpellName/SpellLevels)
   const teleports = [];
   {
-    const files = { MAGE: 'Mage.lua', DRUID: 'Druid.lua', SHAMAN: 'Shaman.lua' };
-    for (const cls of Object.keys(files)) {
-      const text = read(path.join(CONFIG.whatsTrainingDir, files[cls]));
-      for (const line of text.split(/\r?\n/)) {
-        if (!/n = "(Teleport: [^"]+|Astral Recall)"/.test(line)) continue;
-        const m = /\{.*\}/.exec(line);
-        const row = luasv.parseLuaValue(m[0]);
-        const t = { spell: row.id, name: row.n, class: cls, faction: row.faction ? FACTION_BIT[row.faction] : 3, level: row.level, cast: 10 };
-        if (row.n === 'Astral Recall') { t.hearth = true; teleports.push(t); continue; }
-        let to = TELEPORT_LANDINGS[row.id];
-        if (!to && /Dalaran/.test(row.n)) {
-          const h = hubById.get('dk:ZI_DA:1');
-          to = { name: 'Dalaran (zeppelin dock; real landing point unknown)', map: h.map, x: h.x, y: h.y };
-        }
-        if (!to) { report.notes.push('no landing point for ' + row.n + ' (' + row.id + '), left out'); continue; }
-        t.to = Object.assign({}, to, { approx: true });
-        if (row.est) t.estimated = true; // WhatsTraining marks the level/cost as estimated
-        teleports.push(t);
+    const spellName = new Map(readTable(CONFIG.db2Dir, 'SpellName').map(r => [Number(r.ID), r.Name_lang]));
+    const spellLevel = new Map();
+    for (const r of readTable(CONFIG.db2Dir, 'SpellLevels')) { const id = Number(r.SpellID); if (!spellLevel.has(id) || Number(r.SpellLevel) > 0) spellLevel.set(id, Number(r.SpellLevel) || Number(r.BaseLevel)); }
+    for (const row of JSON.parse(read(CONFIG.teleportsFile))) {
+      const name = spellName.get(row.spell);
+      if (!name) throw new Error('teleport spell ' + row.spell + ' not in DB2 SpellName');
+      if (name !== row.name) report.notes.push('teleport ' + row.spell + ': DB2 name "' + name + '" != teleports.json "' + row.name + '"');
+      const lvl = spellLevel.get(row.spell);
+      if (lvl !== undefined && lvl !== row.level) report.notes.push('teleport ' + row.spell + ': DB2 level ' + lvl + ' != teleports.json ' + row.level);
+      const t = { spell: row.spell, name, class: row.class, faction: row.faction, level: lvl || row.level, cast: row.cast };
+      if (row.hearth) { t.hearth = true; teleports.push(t); continue; }
+      let to = row.to;
+      if (!to && row.dockFallback) {
+        const h = hubById.get(row.dockFallback);
+        if (!h) throw new Error('teleport ' + row.spell + ': dock ' + row.dockFallback + ' not a hub');
+        to = { name: 'Dalaran (zeppelin dock; real landing point unknown)', map: h.map, x: h.x, y: h.y };
       }
+      if (!to) { report.notes.push('no landing point for ' + row.name + ' (' + row.spell + '), left out'); continue; }
+      t.to = Object.assign({}, to, { approx: true });
+      if (row.estimated) t.estimated = true;
+      teleports.push(t);
     }
   }
 
   // ---------------------------------------------------------------- walk matrix
+  // No baked walk net: hub-to-hub ground links are straight line x detour (maps with terrain meshes get
+  // terrain-aware yards from Core/Terrain.lua at run time). Terrain-aware matrix returns in Phase 3.
   const ground = makeGround(walknetOut, regions, { detour: CONFIG.detour });
   const walkOut = {};
   const howCount = {};
-  const hubJoin = [];
-  for (const h of hubs) {
-    if (!ground.hasNet(h.map)) continue;
-    const reg = ground.regionOf(h.faction & 1 ? 1 : 2, h);
-    const jd = Math.min(...[1, 2].filter(s => h.faction & s).map(s => ground.joinDist(s, h)));
-    hubJoin.push({ hub: h.id, name: h.name, joinYards: Number.isFinite(jd) ? r1(jd) : null, region: reg ? reg.id : null });
-  }
-  for (const mapKey of Object.keys(walknetOut.nets)) {
-    const map = Number(mapKey);
-    const list = hubs.filter(h => h.map === map);
+  for (const mapKey of [0, 1]) {
+    const list = hubs.filter(h => h.map === mapKey);
     const ent = new Map(); // "a|b" -> [a, b, yA, yH]
     for (const b of list) for (const s of [1, 2]) {
       if (!(b.faction & s)) continue;
@@ -409,8 +314,6 @@ function build() {
         if (Math.hypot(a.x - b.x, a.y - b.y) > CONFIG.walkMaxYards) continue;
         const g = ground.yards(s, a, b);
         if (!g || g.yards > CONFIG.walkMaxYards) continue;
-        // A hub far off the net keeps only local links (ground.hubLinkOk); far places via an on-net neighbour.
-        if (!ground.hubLinkOk(s, a, b, g, true, true)) { howCount['dropped-offnet'] = (howCount['dropped-offnet'] || 0) + 1; continue; }
         howCount[g.how] = (howCount[g.how] || 0) + 1;
         const k = a.id + '|' + b.id;
         let row = ent.get(k);
@@ -420,17 +323,7 @@ function build() {
     }
     walkOut[mapKey] = Array.from(ent.values()).sort((p, q) => (p[0] < q[0] ? -1 : p[0] > q[0] ? 1 : p[1] < q[1] ? -1 : p[1] > q[1] ? 1 : 0));
   }
-  // hubs without walk links (for a side they serve)
-  const noWalk = [];
-  for (const h of hubs) {
-    if (!ground.hasNet(h.map)) continue;
-    for (const s of [1, 2]) {
-      if (!(h.faction & s)) continue;
-      const rows = walkOut[h.map].filter(r => (r[0] === h.id || r[1] === h.id) && r[1 + s] >= 0);
-      if (!rows.length) noWalk.push({ hub: h.id, name: h.name, side: FAC_NAME[s] });
-    }
-  }
-  report.walk = { pairs: Object.fromEntries(Object.entries(walkOut).map(([k, v]) => [k, v.length])), how: howCount, hubsWithoutWalkLinks: noWalk, hubJoinDistances: hubJoin.filter(j => j.joinYards === null || j.joinYards > 100) };
+  report.walk = { pairs: Object.fromEntries(Object.entries(walkOut).map(([k, v]) => [k, v.length])), how: howCount, hubsWithoutWalkLinks: [], hubJoinDistances: [] };
 
   // ---------------------------------------------------------------- assemble
   const graph = {
@@ -438,13 +331,13 @@ function build() {
     meta: {
       frame: 'UnitPosition: x = north, y = west, yards; map = continent/instance id (0 Eastern Kingdoms, 1 Kalimdor, 369 Deeprun Tram own frame, 2991 Zephras Isle)',
       factions: '1 Alliance, 2 Horde, 3 both',
-      walk: 'walk[map] = {from, to, yardsAlliance, yardsHorde}; -1 = no way for that faction or longer than walkMaxYards. Maps with no walk net (369, 2991) are not listed: straight line x detour at run time.',
+      walk: 'walk[map] = {from, to, yardsAlliance, yardsHorde}; -1 = no way for that faction or longer than walkMaxYards. Only maps 0 and 1 are listed; hub-to-hub yards are straight line x detour until the Phase 3 navmesh bake; other maps use straight line x detour at run time.',
       transports: 'docks in loop order; arrive/depart = seconds into the loop; depart < arrive: the stay wraps over the loop end. Cycle position = (now - epoch) mod period. hub.dock is the 1-based index into docks.',
       sources: 'see Transit/tools/SOURCES.md',
       db2Build: CONFIG.db2Build, tripviewBuild: tv.build, walkMaxYards: CONFIG.walkMaxYards, walkDetour: CONFIG.detour,
       flightYardsPerSecond: round(1 / secPerYard, 3),
     },
-    hubs, walk: walkOut, flights, transports, portals, teleports, regions, inns, restAreas, mailboxes,
+    hubs, walk: walkOut, flights, transports, portals, teleports, regions, inns,
   };
 
   // integrity
@@ -457,22 +350,20 @@ function build() {
   fs.writeFileSync(path.join(CONFIG.outDir, 'graph.json'), json + '\n');
   const walknetJson = JSON.stringify(walknetOut);
   fs.writeFileSync(path.join(CONFIG.outDir, 'walknet.json'), walknetJson + '\n');
-  const wnLua = walkNetLua(walknetOut, CONFIG.luaChunkChars);
-  fs.mkdirSync(path.dirname(CONFIG.walkNetLuaOut), { recursive: true });
-  fs.writeFileSync(CONFIG.walkNetLuaOut, wnLua);
+  const zonesOut = writeZonesLua(CONFIG.db2Dir, CONFIG.zonesLuaOut);
   const st = selfTestLua(json, walknetJson);
   fs.writeFileSync(CONFIG.selfTestLuaOut, st.lua);
   report.selfTest = st.cases.map(c => ({ id: c.id, seconds: c.expect.seconds, modes: c.expect.modes }));
   const routesLua = writeRoutesLua(tv);
   const lua = emitFile('TransitGraph', graph, [
     'Transit travel graph. GENERATED by Transit/tools/build-data.js - do not edit by hand.',
-    'Inputs and licences: Transit/tools/SOURCES.md (includes GPL-3.0 AzerothTripview data and',
-    'CC BY-NC-SA 4.0 RestedXP flight times). Same content as tools/out/graph.json.',
+    'Inputs and licences: Transit/tools/SOURCES.md (includes GPL-3.0 AzerothTripview data).',
+    'Same content as tools/out/graph.json.',
   ]);
   fs.mkdirSync(path.dirname(CONFIG.luaOut), { recursive: true });
   fs.writeFileSync(CONFIG.luaOut, lua);
-  report.counts = { hubs: hubs.length, fp: hubs.filter(h => h.kind === 'fp').length, docks: hubs.filter(h => h.kind === 'dock').length, portalsHubs: hubs.filter(h => h.kind === 'portal').length, flights: flights.length, transports: transports.length, portals: portals.length, teleports: teleports.length, regions: regions.length, inns: inns.length, restAreas: restAreas.length, mailboxes: mailboxes.length };
-  report.sizes = { graphJson: Buffer.byteLength(json), graphLua: Buffer.byteLength(lua), routesLua: Buffer.byteLength(routesLua),walkNetLua: Buffer.byteLength(wnLua), selfTestLua: Buffer.byteLength(st.lua) };
+  report.counts = { hubs: hubs.length, fp: hubs.filter(h => h.kind === 'fp').length, docks: hubs.filter(h => h.kind === 'dock').length, portalsHubs: hubs.filter(h => h.kind === 'portal').length, flights: flights.length, transports: transports.length, portals: portals.length, teleports: teleports.length, regions: regions.length, inns: inns.length, zones: zonesOut.rows };
+  report.sizes = { graphJson: Buffer.byteLength(json), graphLua: Buffer.byteLength(lua), routesLua: Buffer.byteLength(routesLua),zonesLua: zonesOut.bytes, selfTestLua: Buffer.byteLength(st.lua) };
   report.ms = Date.now() - t0;
   fs.writeFileSync(path.join(CONFIG.outDir, 'build-report.json'), JSON.stringify(report, null, 1) + '\n');
   return report;
@@ -529,7 +420,7 @@ if (require.main === module && process.argv.includes('--routes')) {
   console.log('Data/Routes.lua: ' + Buffer.byteLength(lua) + ' bytes');
 } else if (require.main === module) {
   const rep = build();
-  console.log(JSON.stringify({ counts: rep.counts, sizes: rep.sizes, flights: { bySource: rep.flights.bySource, yards: rep.flights.yardsVsTripviewFlights }, multiHop: rep.multiHopCheck, walk: { pairs: rep.walk.pairs, how: rep.walk.how, noWalk: rep.walk.hubsWithoutWalkLinks.length }, notes: rep.notes, ms: rep.ms }, null, 1));
+  console.log(JSON.stringify({ counts: rep.counts, sizes: rep.sizes, flights: { bySource: rep.flights.bySource, yards: rep.flights.yardsVsTripviewFlights }, multiHop: rep.multiHopCheck, walk: { pairs: rep.walk.pairs, how: rep.walk.how }, notes: rep.notes, ms: rep.ms }, null, 1));
 }
 
 module.exports = { build, CONFIG };
