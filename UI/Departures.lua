@@ -23,7 +23,7 @@ local KIND = {
     zeppelin = { icon = "zeppelin", tile = C.amber, ink = hex("3A2404"), word = "Zeppelin" },
     tram = { icon = "tram", tile = hex("9B7BF0"), ink = C.white, word = "Tram" },
 }
-local TAG = { ride = { "learned", C.teal }, share = { "shared", hex("7FB2FF") } }
+local TAG = { ride = { "learned", C.teal }, peer = { "shared", hex("7FB2FF") }, twin = { "twin", C.teal }, share = { "shared", hex("7FB2FF") } }
 
 local st = { filter = "nearby", rows = nil, at = 0, dirty = true, listening = false }
 local ui = {}

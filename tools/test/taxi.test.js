@@ -422,7 +422,6 @@ function bootFlight(extra = '') {
   const h = boot(TAXI_API + extra);
   h.exec(flightsLua(compiled().flights));
   h.exec(formatFlightPathsLua(compiled().fp), '@Data/FlightPaths.lua');
-  h.file('Core\\Flight.lua');
   h.exec(`
     __mock.px, __mock.py, __mock.inst, __mock.taxi = 6813.1, -4611.1, 1, false
     __fire("ADDON_LOADED", "iZeroth_Transit")
@@ -685,7 +684,6 @@ test('Flight: aborted flights (TaxiRequestEarlyLanding), reloads and disconnects
   h = boot(TAXI_API);
   h.exec(flightsLua(compiled().flights));
   h.exec(formatFlightPathsLua(compiled().fp), '@Data/FlightPaths.lua');
-  h.file('Core\\Flight.lua');
   h.exec(`
     __mock.px, __mock.py, __mock.inst, __mock.taxi = 6813.1, -4611.1, 1, true
     __fire("ADDON_LOADED", "iZeroth_Transit")

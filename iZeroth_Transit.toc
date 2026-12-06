@@ -9,24 +9,28 @@
 ## X-Website: https://github.com/Topping/iZeroth_Transit
 ## X-Curse-Project-ID: 1853784
 ## Dependencies: iZeroth
-## OptionalDeps: AzerothTripview, Questie, Polestar
 ## SavedVariables: TransitDB
 
 Data\Graph.lua
-Data\WalkNet.lua
+Data\Zones.lua
 Data\SelfTest.lua
 Data\Routes.lua
+Data\FlightPaths.lua
 Core\Heap.lua
-Core\WalkNet.lua
 Core\Ground.lua
 Core\Router.lua
 Core\State.lua
+Core\ClockSync.lua
 Core\Clock.lua
+Core\Adapters\TripviewClockSync.lua
 Core\Spirit.lua
 Core\Terrain.lua
 Core\Jobs.lua
 Core\MultiRoute.lua
+Core\POI.lua
+Core\Adapters\QuestiePOI.lua
 Core\Main.lua
+Core\Flight.lua
 Core\Corpse.lua
 Core\Friends.lua
 UI\Kit.lua

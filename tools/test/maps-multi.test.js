@@ -277,7 +277,6 @@ function createMapVM(opts = {}) {
       return list
     end
     Transit.State.RefreshTaxi()
-    AzerothTripviewDB = { sync = { Testrealm = {} } }
     Transit.State.Epochs(Transit.State.Now())
 
     function __drain()

@@ -59,9 +59,9 @@ const FIXTURES = {
     IF: { key: 'fp6', name: 'Ironforge', zone: 'Dun Morogh', kind: 'Flight master', icon: 'feather', map: 0, x: -4821.8, y: -1155.4 },
     IF_INN: { key: 'inn:Ironforge (The Commons)', name: 'Ironforge', zone: 'The Commons', kind: 'Inn', icon: 'inn', map: 0, x: -4841, y: -859.9 },
     MH: { key: 'fp7', name: 'Menethil Harbor', zone: 'Wetlands', kind: 'Flight master', icon: 'feather', map: 0, x: -3792.3, y: -783.3 },
-    MH_DOCK: { key: 'dk:MH_TH:1', name: 'Menethil Harbor to Theramore Isle', zone: 'Wetlands', kind: 'Boat', icon: 'boat', map: 0, x: -3898.2, y: -598.6 },
+    MH_DOCK: { key: 'dk:MH_TH:1', name: 'Menethil Harbor to Theramore Isle', zone: 'Wetlands', kind: 'Boat', icon: 'boat', map: 0, x: -3905.2, y: -585.8 },
     TH: { key: 'fp32', name: 'Theramore', zone: 'Dustwallow Marsh', kind: 'Flight master', icon: 'feather', map: 1, x: -3825.4, y: -4516.6 },
-    TH_DOCK: { key: 'dk:MH_TH:2', name: 'Theramore Isle to Menethil Harbor', zone: 'Dustwallow Marsh', kind: 'Boat', icon: 'boat', map: 1, x: -4006.7, y: -4729.5 },
+    TH_DOCK: { key: 'dk:MH_TH:2', name: 'Theramore Isle to Menethil Harbor', zone: 'Dustwallow Marsh', kind: 'Boat', icon: 'boat', map: 1, x: -4016.4, y: -4740.6 },
     AU: { key: 'fp26', name: 'Auberdine', zone: 'Darkshore', kind: 'Flight master', icon: 'feather', map: 1, x: 6341.4, y: 557.7 },
     DN_INN: { key: "inn:Darnassus (Craftsmen's Terrace)", name: 'Darnassus', zone: "Craftsmen's Terrace", kind: 'Inn', icon: 'inn', map: 1, x: 10128.2, y: 2227.2 },
     DN_PT: { key: 'pt:darnassus', name: 'Darnassus portal', zone: 'Teldrassil', kind: 'Portal', icon: 'portal', map: 1, x: 9947.6, y: 2620.9 },
@@ -79,18 +79,18 @@ const FIXTURES = {
     UC_INN: { key: 'inn:Undercity (Trade Quarter)', name: 'Undercity', zone: 'Trade Quarter', kind: 'Inn', icon: 'inn', map: 0, x: 1633.4, y: 226.6 },
     GG: { key: 'fp20', name: "Grom'gol", zone: 'Stranglethorn', kind: 'Flight master', icon: 'feather', map: 0, x: -12414.2, y: 146.3 },
     RA: { key: 'fp80', name: 'Ratchet', zone: 'The Barrens', kind: 'Flight master', icon: 'feather', map: 1, x: -894.6, y: -3773 },
-    RA_DOCK: { key: 'dk:RA_BB:1', name: 'Ratchet to Booty Bay', zone: 'The Barrens', kind: 'Boat', icon: 'boat', map: 1, x: -996.8, y: -3829.7 },
+    RA_DOCK: { key: 'dk:RA_BB:1', name: 'Ratchet to Booty Bay', zone: 'The Barrens', kind: 'Boat', icon: 'boat', map: 1, x: -1005.6, y: -3841.6 },
     XR: { key: 'fp25', name: 'Crossroads', zone: 'The Barrens', kind: 'Flight master', icon: 'feather', map: 1, x: -441.8, y: -2596.1 },
     GZ: { key: 'fp40', name: 'Gadgetzan', zone: 'Tanaris', kind: 'Flight master', icon: 'feather', map: 1, x: -7048.9, y: -3780.4 },
     BB: { key: 'fp18', name: 'Booty Bay', zone: 'Stranglethorn', kind: 'Flight master', icon: 'feather', map: 0, x: -14444.3, y: 509.6 },
   },
   TRANSPORTS: {
-    MH_TH: { key: 'MH_TH', kind: 'boat', faction: 1, period: 329.31492, docks: [{ hub: 'dk:MH_TH:1', arrive: 54.307, depart: 114.307 }, { hub: 'dk:MH_TH:2', arrive: 217.99, depart: 277.99 }] },
-    SW_AU: { key: 'SW_AU', kind: 'boat', faction: 1, period: 246.63489, docks: [{ hub: 'dk:SW_AU:1', arrive: 34.394, depart: 94.394 }, { hub: 'dk:SW_AU:2', arrive: 161.662, depart: 221.662 }] },
-    RA_BB: { key: 'RA_BB', kind: 'boat', faction: 3, period: 350.82235, docks: [{ hub: 'dk:RA_BB:1', arrive: 66.858, depart: 126.858 }, { hub: 'dk:RA_BB:2', arrive: 233.731, depart: 293.731 }] },
-    OG_UC: { key: 'OG_UC', kind: 'zeppelin', faction: 2, period: 356.2872, docks: [{ hub: 'dk:OG_UC:1', arrive: 49.775, depart: 109.775 }, { hub: 'dk:OG_UC:2', arrive: 240.694, depart: 300.694 }] },
-    OG_GG: { key: 'OG_GG', kind: 'zeppelin', faction: 2, period: 303.4662, docks: [{ hub: 'dk:OG_GG:1', arrive: 38.559, depart: 98.559 }, { hub: 'dk:OG_GG:2', arrive: 203.577, depart: 263.577 }] },
-    TRAM_N: { key: 'TRAM_N', kind: 'tram', faction: 1, period: 143.333, docks: [{ hub: 'dk:TRAM_N:1', arrive: 59.067, depart: 71.167 }, { hub: 'dk:TRAM_N:2', arrive: 129.8, depart: 0 }] },
+    MH_TH: { key: 'MH_TH', kind: 'boat', faction: 1, period: 329.31, docks: [{ hub: 'dk:MH_TH:1', arrive: 0, depart: 60 }, { hub: 'dk:MH_TH:2', arrive: 163.683, depart: 223.683 }] },
+    SW_AU: { key: 'SW_AU', kind: 'boat', faction: 1, period: 246.633, docks: [{ hub: 'dk:SW_AU:1', arrive: 0, depart: 60 }, { hub: 'dk:SW_AU:2', arrive: 127.268, depart: 187.268 }] },
+    RA_BB: { key: 'RA_BB', kind: 'boat', faction: 3, period: 350.817, docks: [{ hub: 'dk:RA_BB:1', arrive: 0, depart: 60 }, { hub: 'dk:RA_BB:2', arrive: 166.873, depart: 226.873 }] },
+    OG_UC: { key: 'OG_UC', kind: 'zeppelin', faction: 2, period: 356.282, docks: [{ hub: 'dk:OG_UC:1', arrive: 0, depart: 60 }, { hub: 'dk:OG_UC:2', arrive: 190.919, depart: 250.919 }] },
+    OG_GG: { key: 'OG_GG', kind: 'zeppelin', faction: 2, period: 303.459, docks: [{ hub: 'dk:OG_GG:1', arrive: 0, depart: 60 }, { hub: 'dk:OG_GG:2', arrive: 165.018, depart: 225.018 }] },
+    TRAM_N: { key: 'TRAM_N', kind: 'tram', faction: 1, period: 143.333, docks: [{ hub: 'dk:TRAM_N:1', arrive: 0, depart: 12.1 }, { hub: 'dk:TRAM_N:2', arrive: 70.733, depart: 84.699 }] },
   },
 };
 
@@ -99,10 +99,10 @@ FIXTURES.SETS = {
     faction: 'Alliance',
     origin: FIXTURES.ALLIANCE.SW,
     stops: [FIXTURES.ALLIANCE.GZ, FIXTURES.ALLIANCE.IF, FIXTURES.ALLIANCE.TH, FIXTURES.ALLIANCE.MH],
-    orderedSeconds: 2094.2,
+    orderedSeconds: 2131.1,
     optimalOrderKeys: ['fp6', 'fp7', 'fp32', 'fp39'],
     optimalSeconds: 874.2,
-    savedSeconds: 1219.9,
+    savedSeconds: 1257.3,
     pinnedEndKey: 'fp7',
     pinnedOrderKeys: ['fp6', 'fp39', 'fp32', 'fp7'],
     pinnedSeconds: 1371.8,
@@ -114,7 +114,7 @@ FIXTURES.SETS = {
     freeOrderKeys: ['fp6', 'fp7', 'fp32'],
     freeSeconds: 709.2,
     pinnedOrderKeys: ['fp32', 'fp7', 'fp6'],
-    pinnedSeconds: 1141.8,
+    pinnedSeconds: 1101.6,
   },
   H4: {
     faction: 'Horde',
@@ -122,17 +122,17 @@ FIXTURES.SETS = {
     stops: [FIXTURES.HORDE.UC, FIXTURES.HORDE.GZ, FIXTURES.HORDE.GG, FIXTURES.HORDE.XR],
     orderedSeconds: 2556.3,
     optimalOrderKeys: ['fp25', 'fp40', 'fp20', 'fp11'],
-    optimalSeconds: 1520.5,
+    optimalSeconds: 1444.5,
     savedSeconds: 1035.8,
     pinnedEndKey: 'fp25',
     pinnedOrderKeys: ['fp20', 'fp11', 'fp40', 'fp25'],
-    pinnedSeconds: 1949.7,
+    pinnedSeconds: 1773.5,
   },
   A6: {
     faction: 'Alliance',
     origin: FIXTURES.ALLIANCE.SW,
     stops: [FIXTURES.ALLIANCE.GZ, FIXTURES.ALLIANCE.AU, FIXTURES.ALLIANCE.IF, FIXTURES.ALLIANCE.BB, FIXTURES.ALLIANCE.TH, FIXTURES.ALLIANCE.MH],
-    orderedSeconds: 3122.7,
+    orderedSeconds: 3212.1,
     optimalOrderKeys: ['fp26', 'fp7', 'fp6', 'fp19', 'fp32', 'fp39'],
     optimalSeconds: 1902.4,
     extraStop: FIXTURES.ALLIANCE.SH,
@@ -152,9 +152,9 @@ FIXTURES.SETS = {
     bindLocation: 'Undercity',
     stops: [FIXTURES.HORDE.UC, FIXTURES.HORDE.BB, FIXTURES.HORDE.GZ],
     readyOrderKeys: ['fp40', 'fp11', 'fp18'],
-    readySeconds: 936.7,
+    readySeconds: 856.6,
     cdOrderKeys: ['fp40', 'fp18', 'fp11'],
-    cdSeconds: 1609.6,
+    cdSeconds: 1555.3,
   },
   EDGE: {
     colocated036: { map: 1, x: 1677.9, y: -4315.9 },
@@ -719,7 +719,6 @@ function createSession(opts = {}) {
       h.exec(`
         if Transit.Clock and Transit.Clock.ServerClock then Transit.Clock.ServerClock.disabled = true end
         if TransitDB then TransitDB.clock = {} end
-        if AzerothTripviewDB then AzerothTripviewDB.sync = {} end
       `, '=e2e-epochs-clear');
       return;
     }
@@ -727,7 +726,6 @@ function createSession(opts = {}) {
       const lines = [
         'if Transit.Clock and Transit.Clock.ServerClock then Transit.Clock.ServerClock.disabled = true end',
         'if TransitDB then TransitDB.clock = {} end',
-        'if AzerothTripviewDB then AzerothTripviewDB.sync = {} end',
         'local now = Transit.State.Now()',
       ];
       for (const [k, v] of Object.entries(epochs)) {
@@ -987,7 +985,6 @@ function createSession(opts = {}) {
         h.exec(`
           if Transit.Clock and Transit.Clock.ServerClock then Transit.Clock.ServerClock.disabled = false end
           if TransitDB then TransitDB.clock = {} end
-          if AzerothTripviewDB then AzerothTripviewDB.sync = {} end
         `, '=e2e-epochs-reset');
       }
       if (resetOpts.mounted !== undefined) seedMounted(resetOpts.mounted);

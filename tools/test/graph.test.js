@@ -36,7 +36,7 @@ test('hub fields and factions are in range', () => {
   }
   for (const f of graph.flights) {
     assert.ok([1, 2, 3].includes(f.faction));
-    assert.ok(['measured', 'rxp', 'estimated'].includes(f.src));
+    assert.ok(['measured', 'db2'].includes(f.src));
     assert.ok(f.seconds > 0);
     const a = hubs.get(f.from), b = hubs.get(f.to);
     assert.ok((a.faction & f.faction) === f.faction && (b.faction & f.faction) === f.faction, `${f.from}>${f.to} faction ${f.faction} outside its ends`);

@@ -124,7 +124,6 @@ function createVM(opts = {}) {
       return list
     end
     Transit.State.RefreshTaxi()
-    AzerothTripviewDB = { sync = { Testrealm = {} } }
     Transit.State.Epochs(Transit.State.Now())
     if ${opts.hosted ? 'true' : 'false'} then
       iZeroth.SetMode(false); iZeroth.SetMode(true)

@@ -59,7 +59,12 @@ test('legs are contiguous and non-decreasing (best and alternatives, with and wi
   for (const t of TRIPS) for (const epochs of [{}, allEpochs(17.5, 2)]) {
     const r = plan(graph, walknet, ctx(Object.assign({ now: 1000, epochs }, t.c)));
     checkItinerary(r.best, 1000);
-    for (const a of r.alternatives) { checkItinerary(a, 1000); assert.notEqual(modeSeq(a.legs), modeSeq(r.best.legs), t.name + ': alternative repeats the best mode sequence'); }
+    for (const a of r.alternatives) {
+      checkItinerary(a, 1000);
+      // a split-ticket best and its one-click twin (WP-2C) intentionally share the mode sequence
+      const splitPair = a.splitAlternative === 'direct' || r.best.splitAlternative === 'split';
+      if (!splitPair) assert.notEqual(modeSeq(a.legs), modeSeq(r.best.legs), t.name + ': alternative repeats the best mode sequence');
+    }
     assert.ok(r.alternatives.length <= 2);
   }
 });
@@ -134,42 +139,45 @@ test('a ready mage teleport is used, and only by its faction', () => {
 });
 
 test('epoch given: the wait equals the hand-computed value (normal and wrap-around dock)', () => {
-  // OG_UC, Orgrimmar dock: depart 109.775 s into a 356.2872 s loop. Epoch 1000, now 1050 -> cycle 50 s
-  // -> wait 109.775 - 50 = 59.775 s; ride to Undercity (arrive 240.694) 130.919 s -> arrival 1240.694.
+  // OG_UC (DB2 schedule): Orgrimmar dock arrive 0, depart 60 s into a 356.282 s loop. Epoch 1000, now 1050 -> cycle 50
+  // -> wait 60 - 50 = 10 s; ride to Undercity (arrive 190.919) 130.919 s -> arrival 1050 + 10 + 130.919 = 1190.919.
   const r = plan(graph, walknet, ctx({ origin: hub('dk:OG_UC:1'), dest: hub('dk:OG_UC:2'), now: 1050, epochs: { OG_UC: { e: 1000, acc: 0 } } }));
   const z = r.best.legs.find(l => l.mode === 'zeppelin');
   assert.equal(z.route, 'OG_UC');
-  assert.ok(Math.abs(z.wait - 59.775) < 1e-6, 'wait ' + z.wait);
-  assert.ok(Math.abs(r.best.arrive - 1240.694) < 1e-6, 'arrive ' + r.best.arrive);
+  assert.ok(Math.abs(z.wait - 10) < 1e-6, 'wait ' + z.wait);
+  assert.ok(Math.abs(r.best.arrive - 1190.919) < 1e-6, 'arrive ' + r.best.arrive);
   assert.ok(!z.tight && !z.estimatedWait);
-  // FM_FC, Feathermoon dock: arrive 287.040, depart 30.000 (stay wraps the loop end), loop 317.0442 s.
-  // Epoch 0, now 300 -> cycle 300 s: the boat is docked; it leaves at cycle 30 of the next loop:
-  // wait 30 - 300 + 317.0442 = 47.0442 s; ride to the Forgotten Coast (arrive 90.108) 60.108 s.
+  // FM_FC, Feathermoon dock: arrive 0, depart 60, loop 317.04 s; Forgotten Coast arrive 120.108 (ride 60.108 s).
+  // Epoch 0, now 300 -> cycle 300: boat away; next departure at cycle 60 of the next loop: wait 60 - 300 + 317.04 = 77.04 s.
   const f = plan(graph, walknet, ctx({ faction: 'Alliance', origin: hub('dk:FM_FC:1'), dest: hub('dk:FM_FC:2'), knownTaxi: new Set(), now: 300, epochs: { FM_FC: { e: 0, acc: 0 } } }));
   const b = f.best.legs.find(l => l.mode === 'boat');
   assert.equal(b.route, 'FM_FC');
-  assert.ok(Math.abs(b.wait - 47.0442) < 1e-6, 'wait ' + b.wait);
-  assert.equal(b.docked, true);
-  assert.ok(Math.abs(f.best.arrive - (300 + 47.0442 + 60.108)) < 1e-6);
-  // same dock, now 100 (cycle 100, boat away): wait 30 - 100 + 317.0442 = 247.0442
+  assert.ok(Math.abs(b.wait - 77.04) < 1e-6, 'wait ' + b.wait);
+  assert.ok(!b.docked);
+  assert.ok(Math.abs(f.best.arrive - (300 + 77.04 + 60.108)) < 1e-6);
+  // now 30 (cycle 30): the boat is docked and leaves at 60 -> wait 30, docked
+  const dk = plan(graph, walknet, ctx({ faction: 'Alliance', origin: hub('dk:FM_FC:1'), dest: hub('dk:FM_FC:2'), knownTaxi: new Set(), now: 30, epochs: { FM_FC: { e: 0, acc: 0 } } }));
+  const bd = dk.best.legs.find(l => l.mode === 'boat');
+  assert.ok(Math.abs(bd.wait - 30) < 1e-6 && bd.docked === true);
+  // wrap-around: now 100 (cycle 100, boat away): wait 60 - 100 + 317.04 = 277.04
   const nd = nextDeparture(route('FM_FC'), 0, 100, { FM_FC: { e: 0, acc: 0 } });
-  assert.ok(Math.abs(nd.dep - 100 - 247.0442) < 1e-6);
+  assert.ok(Math.abs(nd.dep - 100 - 277.04) < 1e-6);
   assert.ok(!nd.docked);
-  // tram twin: an epoch on TRAM_N is used for TRAM_S
+  // tram twin: an epoch on TRAM_N is used for TRAM_S (depart 12.1 s into the loop)
   const t = nextDeparture(route('TRAM_S'), 0, 10, { TRAM_N: { e: 0, acc: 0 } });
-  assert.ok(Math.abs(t.dep - 71.167) < 1e-6 && !t.estimatedWait);
+  assert.ok(Math.abs(t.dep - 12.1) < 1e-6 && !t.estimatedWait);
 });
 
 test('a margin smaller than the epoch uncertainty is flagged tight and the next departure is taken', () => {
   const P = route('OG_UC').period;
-  // arrive at the dock 3 s before departure (cycle 106.775), uncertainty 5 s -> miss it, wait 3 + period
-  const r = plan(graph, walknet, ctx({ origin: hub('dk:OG_UC:1'), dest: hub('dk:OG_UC:2'), now: 106.775, epochs: { OG_UC: { e: 0, acc: 5 } } }));
+  // arrive at the dock 3 s before departure (cycle 57, depart 60), uncertainty 5 s -> miss it, wait 3 + period
+  const r = plan(graph, walknet, ctx({ origin: hub('dk:OG_UC:1'), dest: hub('dk:OG_UC:2'), now: 57, epochs: { OG_UC: { e: 0, acc: 5 } } }));
   const z = r.best.legs.find(l => l.mode === 'zeppelin');
   assert.equal(z.tight, true);
   assert.ok(Math.abs(z.margin - 3) < 1e-6, 'margin ' + z.margin);
   assert.ok(Math.abs(z.wait - (3 + P)) < 1e-6, 'wait ' + z.wait);
   // uncertainty 2 s < margin 3 s: catch it
-  const r2 = plan(graph, walknet, ctx({ origin: hub('dk:OG_UC:1'), dest: hub('dk:OG_UC:2'), now: 106.775, epochs: { OG_UC: { e: 0, acc: 2 } } }));
+  const r2 = plan(graph, walknet, ctx({ origin: hub('dk:OG_UC:1'), dest: hub('dk:OG_UC:2'), now: 57, epochs: { OG_UC: { e: 0, acc: 2 } } }));
   const z2 = r2.best.legs.find(l => l.mode === 'zeppelin');
   assert.ok(!z2.tight && Math.abs(z2.wait - 3) < 1e-6);
 });
@@ -188,11 +196,11 @@ test('Alliance Stormwind -> Ironforge without flights takes the tram', () => {
 });
 
 test('flight hops merge into one fly leg with via, and only known nodes are used', () => {
-  const r = plan(graph, walknet, ctx({ origin: hub('fp23'), dest: hub('fp40') }));
+  const r = plan(graph, walknet, ctx({ origin: hub('fp23'), dest: hub('fp40'), allowSplitFlights: false }));
   const fl = r.best.legs.filter(l => l.mode === 'fly');
   assert.equal(fl.length, 1);
-  assert.ok(fl[0].via.length >= 1);
+  assert.ok(Array.isArray(fl[0].via)); // DB2 has a direct Orgrimmar -> Gadgetzan TaxiPath, so via may be empty
   // knowing only Orgrimmar, Crossroads and Gadgetzan: no stop elsewhere
-  const r2 = plan(graph, walknet, ctx({ origin: hub('fp23'), dest: hub('fp40'), knownTaxi: new Set([23, 25, 40]) }));
+  const r2 = plan(graph, walknet, ctx({ origin: hub('fp23'), dest: hub('fp40'), knownTaxi: new Set([23, 25, 40]), allowSplitFlights: false }));
   for (const l of r2.best.legs.filter(x => x.mode === 'fly')) for (const v of l.via) assert.ok(/Crossroads/.test(v), v);
 });

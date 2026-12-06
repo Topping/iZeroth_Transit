@@ -869,9 +869,9 @@ describe('Tier 1 — F7: Quiet Auto-Refresh While Paused', () => {
   test('T1-F7-01: Trigger (a) State.Now() >= nextDep - 5 refreshes missed boat leg quietly', () => {
     s.assertExists('Transit.MultiRoute.PlanAsync', 'M1 MultiRoute.PlanAsync required');
     s.assertExists('Transit.Nav.FollowMulti', 'M2 Nav.FollowMulti required');
-    // Calibrate MH_TH Dock 1 (depart=114.307) to depart in 10s from now
+    // Calibrate MH_TH Dock 1 (depart=60) to depart in 10s from now
     const t0 = s.now();
-    s.setEpochs({ MH_TH: { e: t0 - 104.307, acc: 5.5 } });
+    s.setEpochs({ MH_TH: { e: t0 - 50, acc: 5.5 } });
     s.exec(`
       __f7p = nil
       Transit.MultiRoute.PlanAsync(${luaVal([A.MH_DOCK, A.TH])}, { mode = "ordered", fixedEnd = false }, function(p) __f7p = p end)
@@ -881,7 +881,7 @@ describe('Tier 1 — F7: Quiet Auto-Refresh While Paused', () => {
     s.arriveAtStop(A.MH_DOCK);
     // Re-calibrate relative to pause moment so nextDep = T_pause + 10s (acc=5.5 misses at +5.2s)
     const tPause = s.now();
-    s.setEpochs({ MH_TH: { e: tPause - 104.307, acc: 5.5 } });
+    s.setEpochs({ MH_TH: { e: tPause - 50, acc: 5.5 } });
     s.exec(`
       local t = Transit.Nav.Trip()
       if t and t.multi and t.multi.legs[2] then

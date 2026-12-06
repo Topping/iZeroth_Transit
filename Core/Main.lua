@@ -956,7 +956,7 @@ local function status()
     local _, _, epNote = State.Epochs(t)
     Print("transport timings: " .. epNote)
     if WS.Clock and WS.Clock.Status then Print("clocks: " .. tostring(WS.Clock.Status())) end
-    if WS.timing.planWall then Print(string.format("last plan: %.0f ms wall, %.0f ms in field searches", WS.timing.planWall, WS.timing.planFieldMs or 0)) end
+    if WS.timing.planWall then Print(string.format("last plan: %.0f ms wall", WS.timing.planWall)) end
     local s = Nav.Settings()
     Print(string.format("settings: hearthstone %s, class teleports %s; jobs: %s, %d queued", s.useHearth and "on" or "off", s.useTeleports and "on" or "off",
         Jobs.ForegroundName() or "idle", Jobs.BackgroundCount()))

@@ -37,10 +37,10 @@ local lastTick, lastBeat = nil, 0
 local function now() return WS.State and WS.State.Now() or (GetTime and GetTime() or 0) end
 
 local function db()
-    local d = WS.State and WS.State.DB() or TransitDB
-    if type(d) ~= "table" then TransitDB = {}; d = TransitDB end
-    d.flightTimes = type(d.flightTimes) == "table" and d.flightTimes or {}
-    return d
+    local store = WS.State and WS.State.DB() or TransitDB
+    if type(store) ~= "table" then TransitDB = {}; store = TransitDB end
+    store.flightTimes = type(store.flightTimes) == "table" and store.flightTimes or {}
+    return store
 end
 
 local function emit(event, state)

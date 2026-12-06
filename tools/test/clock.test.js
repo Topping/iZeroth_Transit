@@ -191,7 +191,6 @@ function bootClock() {
   h.file('tools\\test\\wow-mock.lua');
   h.exec(`
     -- Clean-room mock extensions for addon channels, group/guild, combat lockdown
-    AzerothTripviewDB = nil
     TransitDB = {}
     __mock.inCombat = false
     __mock.inGroup = true
@@ -732,7 +731,6 @@ test('Freshness arbitration: local "ride" outranks "peer" and self-heals disagre
 test('Consumer compatibility: State.Epochs and Router.NextDeparture consume WS.Clock cleanly', () => {
   const h = bootClock();
   h.file('Core\\Heap.lua');
-  h.file('Core\\WalkNet.lua');
   h.file('Core\\Ground.lua');
   h.file('Core\\Router.lua');
   const res = h.json(`(function()

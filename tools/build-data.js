@@ -6,22 +6,17 @@
 //                                       tools\out\build-report.json, Data\Graph.lua, Data\Zones.lua
 //                                       and Data\SelfTest.lua (JS planner answers for /ws selftest)
 //
-// Reads only local files (see CONFIG and SOURCES.md). Deterministic: same inputs, same bytes out.
+// Reads only local files: tools/data/db2 (Blizzard DB2 CSVs, wago.tools) and tools/data/*.json. Clean-room: no addon input.
+// Deterministic: same inputs, same bytes out.
 // Frame everywhere: UnitPosition - x = north, y = west, yards; map = continent/instance id.
 
 const fs = require('fs');
 const path = require('path');
 
 // ------------------------------------------------------------------------------------------------ config
-const SIBLING_AO = path.resolve(__dirname, '..', '..'); // tools -> iZeroth_Transit -> parent
-const AO = process.env.WOW_ADDONS_DIR
-  || (fs.existsSync(path.join(SIBLING_AO, 'Reroute'))
-    ? SIBLING_AO
-    : 'F:\\blizzard\\World of Warcraft\\_forever_\\Interface\\AddOns');
 const CONFIG = {
   db2Dir: process.env.WOW_DB2_DIR || path.join(__dirname, 'data', 'db2'), // wago.tools CSV export, build 1.60.1.71309
   db2Build: '1.60.1.71309',
-  tripviewDir: path.join(AO, 'AzerothTripview'),                       // GPL-3.0
   outDir: path.join(__dirname, 'out'),
   luaOut: path.join(__dirname, '..', 'Data', 'Graph.lua'),
   zonesLuaOut: path.join(__dirname, '..', 'Data', 'Zones.lua'),
@@ -29,21 +24,22 @@ const CONFIG = {
   teleportsFile: path.join(__dirname, 'data', 'teleports.json'),
   selfTestLuaOut: path.join(__dirname, '..', 'Data', 'SelfTest.lua'),
   routesLuaOut: path.join(__dirname, '..', 'Data', 'Routes.lua'),
+  flightPathsLuaOut: path.join(__dirname, '..', 'Data', 'FlightPaths.lua'),
+  flightTimesFile: path.join(__dirname, 'data', 'flight-times.json'),
+  transportIdsFile: path.join(__dirname, 'data', 'transport-ids.json'),
   walkMaxYards: 6000,
   detour: 1.3,
 };
 
-const luasv = require('./lib/luasv');
 const { buildTaxi, buildUiMap, zoneRects, round } = require('./lib/db2');
 const { readTable } = require('./lib/db2');
 const { writeZonesLua } = require('./lib/zones');
+const { compileTransports, formatRoutesLua } = require('./lib/transports');
+const { compileFlights, formatFlightPathsLua, FLIGHT_YARDS_PER_SECOND } = require('./lib/flights');
 const { makeGround } = require('./lib/ground');
 const { emitFile, emit } = require('./lib/lua-emit');
-const { DEFAULT_PARAMS } = require('./lib/router');
 const selftest = require('./lib/selftest-cases');
 
-const FACTION_BIT = { Alliance: 1, Horde: 2, Neutral: 3 };
-const FAC_NAME = { 1: 'Alliance', 2: 'Horde' };
 const r1 = v => round(v, 1);
 
 // Flight-master filter (see SOURCES.md / report): TaxiNodes rows a player can use as a flight master.
@@ -52,18 +48,6 @@ const DRUID_NODES = new Set([62, 63]);          // Nighthaven: druid-only flight
 const NODE_MAPS = new Set([0, 1]);              // 30 = Alterac Valley (battleground) nodes are left out
 
 function read(file) { return fs.readFileSync(file, 'utf8'); }
-function luaChunk(file) { return luasv.parseLuaChunk(read(file), { lenient: true }).globals; }
-function tableAfter(text, marker, file) {
-  const i = text.indexOf(marker);
-  if (i < 0) throw new Error(`${file}: marker '${marker}' not found`);
-  return luasv.parseLuaValue(text.slice(i + marker.length));
-}
-function quantile(sorted, q) {
-  if (!sorted.length) return null;
-  const pos = (sorted.length - 1) * q, lo = Math.floor(pos), hi = Math.ceil(pos);
-  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
-}
-
 // Numbers as "n n n " records in string chunks of at most maxChars characters (whole records per chunk).
 function chunkRecords(records, maxChars) {
   const out = [];
@@ -99,10 +83,8 @@ function build() {
   const taxi = buildTaxi(CONFIG.db2Dir);
   const uimap = buildUiMap(CONFIG.db2Dir);
   const zones = zoneRects(uimap);
-  const tv = luaChunk(path.join(CONFIG.tripviewDir, 'AzerothTripviewData.lua')).ns;
-  const piers = luaChunk(path.join(CONFIG.tripviewDir, 'AzerothTripviewPiers.lua')).ns.piers;
-  const tvFlights = luaChunk(path.join(CONFIG.tripviewDir, 'AzerothTripviewFlights.lua')).ns.flights;
-  const measured = luaChunk(path.join(CONFIG.tripviewDir, 'AzerothTripviewFlightTimes.lua')).ns.flightTimes;
+  const tr = compileTransports({ db2Dir: CONFIG.db2Dir, transportIdsPath: CONFIG.transportIdsFile, db2Build: CONFIG.db2Build });
+  const fl = compileFlights({ db2Dir: CONFIG.db2Dir, overridesPath: CONFIG.flightTimesFile, db2Build: CONFIG.db2Build });
   const facts = JSON.parse(read(CONFIG.worldFactsFile));
   if (facts.db2Build && facts.db2Build !== CONFIG.db2Build) report.notes.push('world-facts.json db2Build ' + facts.db2Build + ' != CONFIG.db2Build ' + CONFIG.db2Build);
   // Ground has no walk net any more (straight line x detour, or Core/Terrain at run time); the planner's
@@ -155,22 +137,12 @@ function build() {
     addHub(h);
   }
 
-  // ---------------------------------------------------------------- hubs: docks
-  const transports = [];
-  const pierFor = (key, i) => { const p = piers[key]; if (!p) return null; return Array.isArray(p) ? p[i] : p[String(i + 1)]; };
-  for (const r of tv.routes) {
-    const fac = FACTION_BIT[r.faction];
-    if (!fac) throw new Error('unknown faction ' + r.faction + ' on ' + r.key);
-    const tr = { key: r.key, kind: r.kind, faction: fac, vessel: r.vessel, period: r.period, docks: [] };
-    if (r.twin) tr.twin = r.twin;
-    r.docks.forEach((d, i) => {
-      const others = r.docks.filter((_, j) => j !== i).map(o => o.place);
-      const p = pierFor(r.key, i);
-      const id = 'dk:' + r.key + ':' + (i + 1);
-      addHub({ id, kind: 'dock', name: `${d.place} (${r.kind} to ${others.join(', ')})`, map: d.map, x: r1(p ? p[0] : d.x), y: r1(p ? p[1] : d.y), faction: fac, route: r.key, dock: i + 1 });
-      tr.docks.push({ hub: id, arrive: d.arrive, depart: d.depart });
-    });
-    transports.push(tr);
+  // ---------------------------------------------------------------- hubs: docks (tools/lib/transports.js, DB2 + transport-ids.json)
+  const transports = tr.transports;
+  // Dock hub names carry the route ("Menethil Harbor (boat to Theramore, Auberdine)") so same-place docks stay distinguishable.
+  for (const h of tr.hubs) {
+    const t = transports.find(x => x.key === h.route), places = tr.routes.routes[h.route].docks.map(d => d.place);
+    addHub(Object.assign({}, h, { name: `${places[h.dock - 1]} (${t.kind} to ${places.filter((_, j) => j !== h.dock - 1).join(', ')})` }));
   }
 
   // ---------------------------------------------------------------- hubs: portals (tools/data/world-facts.json)
@@ -190,86 +162,16 @@ function build() {
   // ---------------------------------------------------------------- inns (world-facts.json) for hearth presets
   const inns = facts.inns.map(i => ({ name: i.name, map: i.map, x: r1(i.x), y: r1(i.y), uiMap: i.uiMap }));
 
-  // ---------------------------------------------------------------- flights (direct hops)
-  // speed fit for hops with no time: least squares t = yards / v over direct hops that have a measured time
-  let sxy = 0, sxx = 0, nfit = 0;
-  for (const e of taxi.edges) {
-    if (!linked.has(e.from) || !linked.has(e.to) || e.yards <= 0) continue;
-    for (const fac of ['Alliance', 'Horde']) {
-      const t = measured[fac] && measured[fac][e.from + '>' + e.to];
-      const a = taxi.byId.get(e.from), b = taxi.byId.get(e.to);
-      if (t !== undefined && (a.f & FACTION_BIT[fac]) && (b.f & FACTION_BIT[fac])) { sxy += t * e.yards; sxx += e.yards * e.yards; nfit++; }
-    }
-  }
-  const secPerYard = sxy / sxx;
-  report.flightSpeedFit = { yardsPerSecond: round(1 / secPerYard, 3), n: nfit };
+  // ---------------------------------------------------------------- flights (direct TaxiPath hops, tools/lib/flights.js)
   const flights = [];
-  const seenHop = new Set();
-  const dupHops = [];
-  const srcCount = { measured: 0, estimated: 0 };
-  const estimatedHops = [];
-  const yardsCheck = [];
-  for (const e of taxi.edges) {
-    if (!linked.has(e.from) || !linked.has(e.to) || e.yards <= 0) continue;
-    const key = e.from + '>' + e.to;
-    if (seenHop.has(key)) { dupHops.push({ key, pathId: e.pathId }); continue; }
-    seenHop.add(key);
-    const a = taxi.byId.get(e.from), b = taxi.byId.get(e.to);
-    const tvf = tvFlights[e.from + ':' + e.to];
-    if (tvf) yardsCheck.push(Math.abs(tvf[0] - e.yards) / e.yards);
-    const per = [];
-    for (const s of [1, 2]) {
-      if (!(a.f & s) || !(b.f & s)) continue;
-      const fac = FAC_NAME[s];
-      let sec, src;
-      if (measured[fac] && measured[fac][key] !== undefined) { sec = measured[fac][key]; src = 'measured'; }
-      else { sec = r1(e.yards * secPerYard); src = 'estimated'; }
-      per.push({ s, sec, src });
-    }
-    const out = (faction, sec, src) => {
-      const f = { from: 'fp' + e.from, to: 'fp' + e.to, seconds: sec, faction, src, yards: Math.round(e.yards) };
-      if (DRUID_NODES.has(e.from) || DRUID_NODES.has(e.to)) f.class = 'DRUID';
-      flights.push(f); srcCount[src]++;
-      if (src === 'estimated') estimatedHops.push(`${a.name} -> ${b.name} (${FAC_NAME[faction] || 'both'}, ${sec} s)`);
-    };
-    if (per.length === 2 && per[0].sec === per[1].sec && per[0].src === per[1].src) out(3, per[0].sec, per[0].src);
-    else for (const p of per) out(p.s, p.sec, p.src);
+  let droppedFlights = 0;
+  for (const f of fl.flights) {
+    if (!hubById.has(f.from) || !hubById.has(f.to)) { droppedFlights++; continue; }
+    const out = Object.assign({}, f);
+    if (DRUID_NODES.has(Number(f.from.slice(2))) || DRUID_NODES.has(Number(f.to.slice(2)))) out.class = 'DRUID';
+    flights.push(out);
   }
-  yardsCheck.sort((x, y) => x - y);
-  report.flights = { hops: flights.length, bySource: srcCount, duplicateTaxiPathRows: dupHops, estimatedHops, yardsVsTripviewFlights: { n: yardsCheck.length, medianRelDiff: round(quantile(yardsCheck, 0.5), 5), maxRelDiff: round(yardsCheck[yardsCheck.length - 1] || 0, 5) } };
-
-  // multi-hop check: measured whole trips vs the router's model (sum of direct hops + stop time per stop)
-  {
-    const STOP = DEFAULT_PARAMS.flightStop;
-    const res = [];
-    for (const fac of ['Alliance', 'Horde']) {
-      const s = FACTION_BIT[fac];
-      const adj = new Map();
-      for (const f of flights) if (f.faction & s) { if (!adj.has(f.from)) adj.set(f.from, []); adj.get(f.from).push(f); }
-      const direct = new Set(flights.filter(f => f.faction & s).map(f => f.from + '>' + f.to));
-      for (const key of Object.keys(measured[fac] || {})) {
-        const [a, b] = key.split('>').map(Number);
-        const A = 'fp' + a, B = 'fp' + b;
-        if (direct.has(A + '>' + B) || !hubById.has(A) || !hubById.has(B)) continue;
-        // Dijkstra on time (hop seconds + stop for every hop after the first)
-        const dist = new Map([[A, 0]]), hops = new Map([[A, 0]]), done = new Set();
-        for (;;) {
-          let u = null, bd = Infinity;
-          for (const [k, d] of dist) if (!done.has(k) && d < bd) { bd = d; u = k; }
-          if (u === null || u === B) break;
-          done.add(u);
-          for (const f of adj.get(u) || []) {
-            const nd = bd + f.seconds + (u === A ? 0 : STOP);
-            if (!dist.has(f.to) || nd < dist.get(f.to)) { dist.set(f.to, nd); hops.set(f.to, hops.get(u) + 1); }
-          }
-        }
-        if (dist.has(B)) res.push({ fac, key, measured: measured[fac][key], model: dist.get(B), hops: hops.get(B) });
-      }
-    }
-    const err = res.map(r => r.measured - r.model).sort((x, y) => x - y);
-    const abs = err.map(Math.abs).sort((x, y) => x - y);
-    report.multiHopCheck = { n: res.length, stopSecondsAssumed: STOP, medianSignedErr_measuredMinusModel: round(quantile(err, 0.5), 1), p10: round(quantile(err, 0.1), 1), p90: round(quantile(err, 0.9), 1), medianAbsErr: round(quantile(abs, 0.5), 1), p90AbsErr: round(quantile(abs, 0.9), 1), note: 'measured trips may follow another chain than the fastest one modelled' };
-  }
+  report.flights = { hops: flights.length, bySource: { db2: fl.stats.db2, measured: fl.stats.measured }, duplicateTaxiPathRows: fl.stats.duplicates, droppedUnusableNode: droppedFlights };
 
   // ---------------------------------------------------------------- teleports (tools/data/teleports.json + DB2 SpellName/SpellLevels)
   const teleports = [];
@@ -334,8 +236,8 @@ function build() {
       walk: 'walk[map] = {from, to, yardsAlliance, yardsHorde}; -1 = no way for that faction or longer than walkMaxYards. Only maps 0 and 1 are listed; hub-to-hub yards are straight line x detour until the Phase 3 navmesh bake; other maps use straight line x detour at run time.',
       transports: 'docks in loop order; arrive/depart = seconds into the loop; depart < arrive: the stay wraps over the loop end. Cycle position = (now - epoch) mod period. hub.dock is the 1-based index into docks.',
       sources: 'see Transit/tools/SOURCES.md',
-      db2Build: CONFIG.db2Build, tripviewBuild: tv.build, walkMaxYards: CONFIG.walkMaxYards, walkDetour: CONFIG.detour,
-      flightYardsPerSecond: round(1 / secPerYard, 3),
+      db2Build: CONFIG.db2Build, walkMaxYards: CONFIG.walkMaxYards, walkDetour: CONFIG.detour,
+      flightYardsPerSecond: FLIGHT_YARDS_PER_SECOND,
     },
     hubs, walk: walkOut, flights, transports, portals, teleports, regions, inns,
   };
@@ -354,73 +256,28 @@ function build() {
   const st = selfTestLua(json, walknetJson);
   fs.writeFileSync(CONFIG.selfTestLuaOut, st.lua);
   report.selfTest = st.cases.map(c => ({ id: c.id, seconds: c.expect.seconds, modes: c.expect.modes }));
-  const routesLua = writeRoutesLua(tv);
+  const routesLua = formatRoutesLua(tr.routes);
+  fs.mkdirSync(path.dirname(CONFIG.routesLuaOut), { recursive: true });
+  fs.writeFileSync(CONFIG.routesLuaOut, routesLua);
+  const fpLua = formatFlightPathsLua(fl.fp);
+  fs.writeFileSync(CONFIG.flightPathsLuaOut, fpLua);
   const lua = emitFile('TransitGraph', graph, [
     'Transit travel graph. GENERATED by Transit/tools/build-data.js - do not edit by hand.',
-    'Inputs and licences: Transit/tools/SOURCES.md (includes GPL-3.0 AzerothTripview data).',
+    'Inputs: Blizzard DB2 + tools/data/*.json only (clean-room); see Transit/tools/SOURCES.md.',
     'Same content as tools/out/graph.json.',
   ]);
   fs.mkdirSync(path.dirname(CONFIG.luaOut), { recursive: true });
   fs.writeFileSync(CONFIG.luaOut, lua);
   report.counts = { hubs: hubs.length, fp: hubs.filter(h => h.kind === 'fp').length, docks: hubs.filter(h => h.kind === 'dock').length, portalsHubs: hubs.filter(h => h.kind === 'portal').length, flights: flights.length, transports: transports.length, portals: portals.length, teleports: teleports.length, regions: regions.length, inns: inns.length, zones: zonesOut.rows };
-  report.sizes = { graphJson: Buffer.byteLength(json), graphLua: Buffer.byteLength(lua), routesLua: Buffer.byteLength(routesLua),zonesLua: zonesOut.bytes, selfTestLua: Buffer.byteLength(st.lua) };
+  report.sizes = { graphJson: Buffer.byteLength(json), graphLua: Buffer.byteLength(lua), routesLua: Buffer.byteLength(routesLua), flightPathsLua: Buffer.byteLength(fpLua), zonesLua: zonesOut.bytes, selfTestLua: Buffer.byteLength(st.lua) };
   report.ms = Date.now() - t0;
   fs.writeFileSync(path.join(CONFIG.outDir, 'build-report.json'), JSON.stringify(report, null, 1) + '\n');
   return report;
 }
 
-// ------------------------------------------------------------------------------------------------ Data/Routes.lua
-// What Core/Clock.lua needs beyond TransitGraph.transports, from AzerothTripviewData.lua (GPL-3.0):
-// per route the ship's position every `step` (1) seconds, kept at full rate (the ride fit works on
-// 0.25-s samples against these), as tenths of a yard, delta-encoded in a comma string; `maps` runs
-// {first sample (0-based), continent}; `jumps` = 0-based samples after which the ship teleports;
-// a bounding box per map (so a route is only decoded when you are near it); dock places and the
-// raw dock spots (Tripview's "at the dock" test uses them, not the piers). `clock` = Tripview's
-// server-counter constants (AzerothTripview.lua, CLOCK).
-function routesData(tv) {
-  const routes = {};
-  for (const r of tv.routes) {
-    const enc = list => {
-      let prev = 0;
-      return list.map(v => { const t = Math.round(v * 10); const d = t - prev; prev = t; return d; }).join(',');
-    };
-    const n = r.x.length;
-    if (r.y.length !== n) throw new Error('x/y length differ on ' + r.key);
-    const runs = r.maps;
-    const m = new Array(n);
-    for (let i = 0; i < runs.length; i += 2) { const last = (i + 2 < runs.length ? runs[i + 2] : n) - 1; for (let s = runs[i]; s <= last; s++) m[s] = runs[i + 1]; }
-    const box = {};
-    for (let s = 0; s < n; s++) {
-      const x = Math.round(r.x[s] * 10) / 10, y = Math.round(r.y[s] * 10) / 10;
-      const b = box[m[s]];
-      if (!b) box[m[s]] = [x, x, y, y];
-      else { b[0] = Math.min(b[0], x); b[1] = Math.max(b[1], x); b[2] = Math.min(b[2], y); b[3] = Math.max(b[3], y); }
-    }
-    const jumps = Object.keys(r.jumps || {}).map(Number).sort((a, b) => a - b);
-    const out = { clockq: r.clockq || 2, step: r.step || 1, n, maps: runs, box, x: enc(r.x), y: enc(r.y),
-      places: r.docks.map(d => d.place), spots: r.docks.map(d => [d.map, r1(d.x), r1(d.y)]) };
-    if (jumps.length) out.jumps = jumps;
-    routes[r.key] = out;
-  }
-  return { format: 1, build: tv.build, clock: { wrap: 4294967.296, lag: 1, tol: 2.5 }, routes };
-}
-
-function writeRoutesLua(tv) {
-  const lua = emitFile('TransitRoutes', routesData(tv), [
-    'Transit transport traces for Core/Clock.lua. GENERATED by Transit/tools/build-data.js - do not edit by hand.',
-    'From AzerothTripviewData.lua (GPL-3.0, see Transit/tools/SOURCES.md). x/y: tenths of a yard, delta-encoded.',
-  ]);
-  fs.mkdirSync(path.dirname(CONFIG.routesLuaOut), { recursive: true });
-  fs.writeFileSync(CONFIG.routesLuaOut, lua);
-  return lua;
-}
-
-if (require.main === module && process.argv.includes('--routes')) {
-  const lua = writeRoutesLua(luaChunk(path.join(CONFIG.tripviewDir, 'AzerothTripviewData.lua')).ns);
-  console.log('Data/Routes.lua: ' + Buffer.byteLength(lua) + ' bytes');
-} else if (require.main === module) {
+if (require.main === module) {
   const rep = build();
-  console.log(JSON.stringify({ counts: rep.counts, sizes: rep.sizes, flights: { bySource: rep.flights.bySource, yards: rep.flights.yardsVsTripviewFlights }, multiHop: rep.multiHopCheck, walk: { pairs: rep.walk.pairs, how: rep.walk.how }, notes: rep.notes, ms: rep.ms }, null, 1));
+  console.log(JSON.stringify({ counts: rep.counts, sizes: rep.sizes, flights: rep.flights.bySource, walk: { pairs: rep.walk.pairs, how: rep.walk.how }, notes: rep.notes, ms: rep.ms }, null, 1));
 }
 
 module.exports = { build, CONFIG };

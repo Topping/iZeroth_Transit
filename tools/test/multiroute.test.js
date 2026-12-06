@@ -418,7 +418,7 @@ test('Chain on real TransitGraph propagates arrival times & transport epochs acr
       now = ${nowVal},
       origin = ${toLua(hub('fp23'))},
       speeds = { run = 7.0, mounted = 11.2 },
-      knownTaxi = "all",
+      knownTaxi = {}, -- no flight paths known (with them the DB2 flights beat the zeppelins)
       hearth = nil,
       teleports = {},
       epochs = {
@@ -460,10 +460,10 @@ test('Chain on real TransitGraph propagates arrival times & transport epochs acr
     assert.ok(Math.abs(r.legs[1].ctxNow - r.legs[0].arrive) < EPS);
     assert.ok(Math.abs(r.legs[2].depart - r.legs[1].arrive) < EPS);
     assert.ok(Math.abs(r.legs[2].ctxNow - r.legs[1].arrive) < EPS);
-    assert.ok(r.zepWaits.some(z => z.route === 'OG_UC'), 'should ride OG_UC zeppelin');
+    assert.ok(r.zepWaits.length >= 1, 'should ride a scheduled zeppelin (OG -> UC goes via Grom\'gol on the DB2 schedule) ' + JSON.stringify(r.zepWaits));
   }
-  const waitA = a.zepWaits.find(z => z.route === 'OG_UC').wait;
-  const waitB = b.zepWaits.find(z => z.route === 'OG_UC').wait;
+  const waitA = a.zepWaits[0].wait;
+  const waitB = b.zepWaits[0].wait;
   assert.ok(Math.abs(waitA - waitB) > 10, `expected different zeppelin waits for t=1000 (${waitA}) vs t=1150 (${waitB})`);
 });
 

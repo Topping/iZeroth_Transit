@@ -62,9 +62,6 @@ end
 function __json(v) local out = {} enc(v, out) return table.concat(out) end
 `;
 
-// Files removed by WP-1B that the (locked) TOC may still list.
-const RETIRED_FILES = new Set(['Data\\WalkNet.lua', 'Core\\WalkNet.lua']);
-
 function newState(extraPrelude) {
   const L = lauxlib.luaL_newstate();
   lualib.luaL_openlibs(L);
@@ -81,11 +78,6 @@ function newState(extraPrelude) {
       return out;
     },
     file(rel) {
-      // WP-1B: WalkNet is gone but iZeroth_Transit.toc is locked until WP-1/2-INT, so TOC loops skip the
-      // retired files, and Data\\Zones.lua (not yet in the TOC) is loaded right before Data\\Graph.lua.
-      if (RETIRED_FILES.has(rel)) return undefined;
-      if (rel === 'Data\\Graph.lua' && !h.zonesLoaded) { h.zonesLoaded = true; h.file('Data\\Zones.lua'); }
-      if (rel === 'Data\\Zones.lua') h.zonesLoaded = true;
       const p = path.join(ROOT, rel);
       return h.exec(fs.readFileSync(p, 'utf8'), '@' + rel.replace(/\\/g, '/'));
     },
@@ -99,4 +91,4 @@ function newState(extraPrelude) {
 // Data + planner files, in TOC order.
 const PLANNER_FILES = ['Data\\Zones.lua', 'Data\\Graph.lua', 'Data\\SelfTest.lua', 'Core\\Heap.lua', 'Core\\Ground.lua', 'Core\\Router.lua'];
 
-module.exports = { newState, PLANNER_FILES, RETIRED_FILES, ROOT };
+module.exports = { newState, PLANNER_FILES, ROOT };

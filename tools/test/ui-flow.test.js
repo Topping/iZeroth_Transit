@@ -12,17 +12,8 @@ const { newState, ROOT } = require('./lua-harness');
 
 const TOC = fs.readFileSync(path.join(ROOT, 'iZeroth_Transit.toc'), 'utf8').split(/\r?\n/).filter(l => l && !l.startsWith('#')).map(l => l.trim());
 
-// Load TOC files plus Core/POI.lua and Core/Adapters/QuestiePOI.lua if TOC does not list them yet.
 function loadAddon(h) {
-  const hasPoi = TOC.some(f => f.replace(/\\/g, '/') === 'Core/POI.lua');
-  const hasQuestie = TOC.some(f => f.replace(/\\/g, '/') === 'Core/Adapters/QuestiePOI.lua');
-  for (const f of TOC) {
-    h.file(f);
-    if (f.replace(/\\/g, '/') === 'Core/State.lua') {
-      if (!hasPoi) h.file('Core\\POI.lua');
-      if (!hasQuestie) h.file('Core\\Adapters\\QuestiePOI.lua');
-    }
-  }
+  for (const f of TOC) h.file(f);
 }
 
 test('palette -> route sheet -> follow -> pill -> arrival, without Lua errors', () => {

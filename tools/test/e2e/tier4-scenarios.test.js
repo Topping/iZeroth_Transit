@@ -222,8 +222,8 @@ describe('Tier 4 — Real-World Azeroth Journeys', () => {
     const s1 = s.json('Transit.Nav.Trip().stops[1]');
     s.arriveAtStop(s1);
     const tPause = s.now();
-    // Calibrate UC_GG Dock 1 (Grom'gol -> Undercity, depart=113.877) to depart in 10s (acc=5.5 misses at +5.5s)
-    s.setEpochs({ UC_GG: { e: tPause - 103.877, acc: 5.5 } });
+    // Calibrate UC_GG Dock 1 (Grom'gol -> Undercity, depart=60) to depart in 10s (acc=5.5 misses at +5.5s)
+    s.setEpochs({ UC_GG: { e: tPause - 50, acc: 5.5 } });
     s.exec(`
       local t = Transit.Nav.Trip()
       if t and t.multi and t.multi.legs[2] then
@@ -727,7 +727,7 @@ describe('Tier 4 — Real-World Azeroth Journeys', () => {
     s.assertExists('Transit.Pill.NextButton', 'M2 Pill.NextButton required');
 
     const t0 = s.now();
-    s.setEpochs({ MH_TH: { e: t0 - 94.307, acc: 5.5 } });
+    s.setEpochs({ MH_TH: { e: t0 - 40, acc: 5.5 } });
     s.exec(`
       __t406 = nil
       Transit.MultiRoute.PlanAsync(${luaVal([A.MH_DOCK, A.TH])}, { mode = "ordered" }, function(p) __t406 = p end)
@@ -737,7 +737,7 @@ describe('Tier 4 — Real-World Azeroth Journeys', () => {
     s.drainJobs();
     s.arriveAtStop(A.MH_DOCK, { dist: 0 });
     const tPause = s.now();
-    s.setEpochs({ MH_TH: { e: tPause - 94.307, acc: 5.5 } }); // nextDep = T_pause + 20s (acc=5.5 misses at +15.1s)
+    s.setEpochs({ MH_TH: { e: tPause - 40, acc: 5.5 } }); // nextDep = T_pause + 20s (acc=5.5 misses at +15.1s)
     s.exec(`
       local t = Transit.Nav.Trip()
       for _, l in ipairs(t.multi.legs[2].it.legs) do
