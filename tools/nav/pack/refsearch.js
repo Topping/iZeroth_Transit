@@ -1,15 +1,15 @@
 'use strict';
-// refsearch.js - reference Dijkstra over a packed grid (raster.js output) with Core/NavEngine.lua's
-// step-cost model. Ground truth for tests and benchmarks (not used by the packer itself).
+// refsearch.js - reference Dijkstra over a packed grid (raster.js output, mixed N) with Core/NavEngine.lua's
+// step-cost model (cost.js). Ground truth for tests and benchmarks (not used by the packer itself).
 
-const { MinHeap, stepCost } = require('./encode');
+const { MinHeap, linkH } = require('./encode');
+const { makeProfile, stepCost } = require('./cost');
+const G = require('./grid');
 
 // span nearest to world (x, y, z) in its own column (z omitted -> layer 0); -1 when the column is empty
 function spanAt(g, x, y, z) {
-  const gi = Math.floor((x - g.ox) / g.cs), gj = Math.floor((y - g.oy) / g.cs);
-  const i = gi - g.gi0, j = gj - g.gj0;
-  if (i < 0 || j < 0 || i >= g.W || j >= g.H) return -1;
-  const c = j * g.W + i;
+  const c = G.cellAt(g, x, y);
+  if (c < 0) return -1;
   let best = -1, bd = Infinity;
   for (let s = g.colStart[c]; s < g.colStart[c + 1]; s++) {
     if (z === undefined) return s;
@@ -19,24 +19,32 @@ function spanAt(g, x, y, z) {
   return best;
 }
 
-// Core/NavEngine.lua's snap: nearest walkable span by (cells^2 + (dz / cell)^2), rings out to `cells`
+// Core/NavEngine.lua's snap: rings of the query cluster's own grid, nearest by (cells^2 + (dz / cell)^2)
 function snap(g, x, y, z, cells = 6) {
-  const gi0 = Math.floor((x - g.ox) / g.cs), gj0 = Math.floor((y - g.oy) / g.cs);
+  const cx = Math.floor((x - g.ox) / g.clusterSize), cy = Math.floor((y - g.oy) / g.clusterSize);
+  const ciq = G.clusterIndex(g, cx, cy);
+  const n = ciq >= 0 ? g.cN[ciq] : g.defN, cs = g.clusterSize / n;
+  const gi0 = Math.floor((x - g.ox) / cs), gj0 = Math.floor((y - g.oy) / cs);
   let best = -1, bestD = Infinity;
   for (let rad = 0; rad <= cells; rad++) {
     for (let di = -rad; di <= rad; di++) {
       for (let dj = -rad; dj <= rad; dj++) {
         if (Math.abs(di) !== rad && Math.abs(dj) !== rad) continue;
-        const i = gi0 + di - g.gi0, j = gj0 + dj - g.gj0;
-        if (i < 0 || j < 0 || i >= g.W || j >= g.H) continue;
-        const c = j * g.W + i;
+        const gi = gi0 + di, gj = gj0 + dj;
+        const ccx = Math.floor(gi / n), ccy = Math.floor(gj / n);
+        const ci = G.clusterIndex(g, ccx, ccy);
+        if (ci < 0) continue;
+        const rn = g.cN[ci];
+        let i = gi - ccx * n, j = gj - ccy * n;
+        if (rn !== n) { i = G.crossAxis(i, n, rn); j = G.crossAxis(j, n, rn); }
+        const c = g.cBase[ci] + j * rn + i;
         if (g.colStart[c] === g.colStart[c + 1]) continue;
         let s = g.colStart[c];
         if (z !== undefined) {
           for (let t = s + 1; t < g.colStart[c + 1]; t++) if (Math.abs(g.zq[t] / 4 - z) < Math.abs(g.zq[s] / 4 - z)) s = t;
         }
         let d = di * di + dj * dj;
-        if (z !== undefined) { const dz = (g.zq[s] / 4 - z) / g.cs; d += dz * dz; }
+        if (z !== undefined) { const dz = (g.zq[s] / 4 - z) / cs; d += dz * dz; }
         if (d < bestD) { bestD = d; best = s; }
       }
     }
@@ -45,13 +53,26 @@ function snap(g, x, y, z, cells = 6) {
   return best;
 }
 
-// opts: { waterMul = 4, climbCost = 1, dryOnly = false, goal } -> { dist, yards, prev } (Float64Array / Int32Array)
-function dijkstra(g, src, opts = {}) {
-  const wm = opts.waterMul ?? 4, climb = opts.climbCost ?? 1;
+// pk: pack header ({ schema, waterCost, climbCost, roadDiscount, maxStepDown }; default schema 1, waterCost 4)
+// opts: engine Find opts (cost.js makeProfile) + { goal, offmesh: [{ sa, sb, cost, yards, bidir, kind }] };
+// legacy { waterMul, dryOnly } still accepted -> { dist, yards, prev } (Float64Array / Int32Array)
+function dijkstra(g, src, opts = {}, pk = null) {
+  const head = Object.assign({ schema: 1, waterCost: 4, climbCost: 1, roadDiscount: 0.9, maxStepDown: 6 }, pk || {});
+  if (opts.waterMul !== undefined) head.waterCost = opts.waterMul;
+  if (opts.climbCost !== undefined) head.climbCost = opts.climbCost;
+  const pf = makeProfile(head, opts);
+  const arcs = new Map();
+  for (const L of opts.offmesh || []) {
+    if (L.sa < 0 || L.sb < 0) continue;
+    const add = (f, t) => { if (!arcs.has(f)) arcs.set(f, []); arcs.get(f).push(L.kind === 2 ? Object.assign({ to: t }, L) : { to: t, cost: L.cost, yards: L.yards, kind: L.kind }); };
+    add(L.sa, L.sb);
+    if (L.bidir) add(L.sb, L.sa);
+  }
   const S = g.zq.length;
   const dist = new Float64Array(S).fill(Infinity), yards = new Float64Array(S), prev = new Int32Array(S).fill(-1);
   const done = new Uint8Array(S);
   const h = new MinHeap();
+  const tmp = { len: 0 };
   dist[src] = 0; h.push(0, src);
   while (h.size) {
     const s = h.pop();
@@ -61,8 +82,13 @@ function dijkstra(g, src, opts = {}) {
     for (let d = 0; d < 8; d++) {
       const t = g.link[s * 8 + d];
       if (t < 0 || done[t] || (opts.dryOnly && g.surf[t] === 2)) continue;
-      const { c, len } = stepCost(g, s, t, d, wm, climb);
-      if (dist[s] + c < dist[t]) { dist[t] = dist[s] + c; yards[t] = yards[s] + len; prev[t] = s; h.push(dist[t], t); }
+      const c = stepCost(pf, g, s, t, g.sci[s] === g.sci[t] ? (d & 1 ? g.clusterSize / g.cN[g.sci[s]] * Math.SQRT2 : g.clusterSize / g.cN[g.sci[s]]) : linkH(g, s, t, d), tmp);
+      if (c === Infinity) continue;
+      if (dist[s] + c < dist[t]) { dist[t] = dist[s] + c; yards[t] = yards[s] + tmp.len; prev[t] = s; h.push(dist[t], t); }
+    }
+    for (const A of arcs.get(s) || []) {
+      if (done[A.to] || (A.kind === 2 && pf.noDrops)) continue;
+      if (dist[s] + A.cost < dist[A.to]) { dist[A.to] = dist[s] + A.cost; yards[A.to] = yards[s] + A.yards; prev[A.to] = s; h.push(dist[A.to], A.to); }
     }
   }
   return { dist, yards, prev };
