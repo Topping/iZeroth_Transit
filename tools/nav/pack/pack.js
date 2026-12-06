@@ -16,7 +16,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { loadMap, buildAdjacency } = require('./mmtile');
+const { loadMap, listTiles, parseTile, buildAdjacency } = require('./mmtile');
 const { rasterize } = require('./raster');
 const { encodeRegion, buildCoarse, compress, clusterRange } = require('./encode');
 
@@ -35,7 +35,11 @@ function round(v, d = 5) { const f = 10 ** d; return Math.round(v * f) / f; }
 function packMap(opts) {
   const o = Object.assign({}, DEFAULTS, opts);
   const t0 = Date.now();
-  const tiles = loadMap(o.mmaps, o.map);
+  // optional o.tileFilter(basename) -> bool: restrict to a tile subset (spike tests) before parsing
+  const tiles = typeof o.tileFilter === 'function'
+    ? listTiles(o.mmaps, o.map).filter(f => o.tileFilter(path.basename(f)))
+        .map(f => parseTile(fs.readFileSync(f), path.basename(f)))
+    : loadMap(o.mmaps, o.map);
   if (!tiles.length) throw new Error(`no .mmtile files for map ${o.map} in ${o.mmaps}`);
   const adj = buildAdjacency(tiles);
   const t1 = Date.now();
