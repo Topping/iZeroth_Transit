@@ -104,3 +104,5 @@ jobs:
           tools/test/nav-bake-zep.test.js
           tools/test/taxi.test.js
           tools/test/transports.test.js
+          tools/test/nav-zones.test.js
+          tools/test/smart-nav-runtime.test.js
