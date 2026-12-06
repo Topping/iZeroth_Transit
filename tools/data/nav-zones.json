@@ -1,0 +1,411 @@
+{
+  "db2Build": "1.60.1.71309",
+  "sources": {
+    "hostileZones": "DB2 TaxiNodes.csv (Flags bit0 = Alliance-only, bit1 = Horde-only; both/neither excluded) + world-facts.json inns (capital footprints). Neutral hubs, transports, quest/legacy nodes excluded.",
+    "offmesh": "Endpoints picked from walkable .mmtile polygons (TrinityCore MMAP v16); each snapped to a walkable triangle within 0.5 yd and both ends lie on different connected components."
+  },
+  "hostileZones": {
+    "0": [
+      {
+        "name": "Stormwind (flight master)",
+        "x": -8832.8,
+        "y": 478.6,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Sentinel Hill",
+        "x": -10628.9,
+        "y": 1036.7,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Lakeshire",
+        "x": -9429.1,
+        "y": -2231.4,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Ironforge (flight master)",
+        "x": -4821.8,
+        "y": -1155.4,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Menethil Harbor",
+        "x": -3792.3,
+        "y": -783.3,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Thelsamar",
+        "x": -5421.9,
+        "y": -2930,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "The Sepulcher",
+        "x": 478.9,
+        "y": 1536.6,
+        "radius": 90,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Darkshire",
+        "x": -10515.5,
+        "y": -1261.7,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Tarren Mill",
+        "x": -0.1,
+        "y": -859.9,
+        "radius": 90,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Southshore",
+        "x": -711.5,
+        "y": -515.5,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Refuge Pointe",
+        "x": -1240.5,
+        "y": -2515.1,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Hammerfall",
+        "x": -916.3,
+        "y": -3496.9,
+        "radius": 90,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Grom'gol",
+        "x": -12414.2,
+        "y": 146.3,
+        "radius": 90,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Kargath",
+        "x": -6634,
+        "y": -2180.1,
+        "radius": 90,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Aerie Peak",
+        "x": 283.7,
+        "y": -2002.8,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Nethergarde Keep",
+        "x": -11112.3,
+        "y": -3435.7,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Stonard",
+        "x": -10457,
+        "y": -3279.3,
+        "radius": 90,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Chillwind Camp",
+        "x": 931.3,
+        "y": -1430.1,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Flame Crest",
+        "x": -7504,
+        "y": -2187.5,
+        "radius": 90,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Morgan's Vigil",
+        "x": -8364.6,
+        "y": -2738.4,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Revantusk Village",
+        "x": -635.3,
+        "y": -4720.5,
+        "radius": 90,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Stormwind",
+        "x": -8868.1,
+        "y": 673.5,
+        "radius": 200,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Ironforge",
+        "x": -4841,
+        "y": -859.9,
+        "radius": 200,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Undercity",
+        "x": 1633.4,
+        "y": 226.6,
+        "radius": 180,
+        "hostileTo": "Alliance"
+      }
+    ],
+    "1": [
+      {
+        "name": "Crossroads",
+        "x": -441.8,
+        "y": -2596.1,
+        "radius": 90,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Auberdine",
+        "x": 6341.4,
+        "y": 557.7,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Rut'theran Village",
+        "x": 8643.6,
+        "y": 841,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Astranaar",
+        "x": 2827.3,
+        "y": -289.2,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Sun Rock Retreat",
+        "x": 966.6,
+        "y": 1040.3,
+        "radius": 75,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Freewind Post",
+        "x": -5407.7,
+        "y": -2414.3,
+        "radius": 90,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Thalanaar",
+        "x": -4491.9,
+        "y": -775.9,
+        "radius": 75,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Theramore",
+        "x": -3825.4,
+        "y": -4516.6,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Stonetalon Peak",
+        "x": 2681.1,
+        "y": 1461.7,
+        "radius": 75,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Nijel's Point",
+        "x": 139.2,
+        "y": 1325.8,
+        "radius": 75,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Shadowprey Village",
+        "x": -1767.6,
+        "y": 3263.9,
+        "radius": 75,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Feathermoon",
+        "x": -4373.8,
+        "y": 3338.6,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Camp Mojache",
+        "x": -4419.9,
+        "y": 199.3,
+        "radius": 75,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Valormok",
+        "x": 3661.5,
+        "y": -4390.4,
+        "radius": 75,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Bloodvenom Post",
+        "x": 5068.4,
+        "y": -337.2,
+        "radius": 75,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Brackenwall Village",
+        "x": -3147.4,
+        "y": -2842.2,
+        "radius": 75,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Zoram'gar Outpost",
+        "x": 3374.7,
+        "y": 997,
+        "radius": 75,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Splintertree Post",
+        "x": 2302.4,
+        "y": -2524.6,
+        "radius": 90,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Talrendis Point",
+        "x": 2722,
+        "y": -3880.6,
+        "radius": 75,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Talonbranch Glade",
+        "x": 6205.9,
+        "y": -1949.6,
+        "radius": 75,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Camp Taurajo",
+        "x": -2380.7,
+        "y": -1882.7,
+        "radius": 90,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Darnassus",
+        "x": 10128.2,
+        "y": 2227.2,
+        "radius": 200,
+        "hostileTo": "Horde"
+      },
+      {
+        "name": "Orgrimmar",
+        "x": 1633.1,
+        "y": -4439.4,
+        "radius": 200,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Thunder Bluff",
+        "x": -1295.3,
+        "y": 39.7,
+        "radius": 170,
+        "hostileTo": "Alliance"
+      }
+    ],
+    "2991": []
+  },
+  "offmesh": {
+    "0": [
+      {
+        "id": "undercity-elevator",
+        "label": "Undercity Elevator (Ruins of Lordaeron to Undercity)",
+        "kind": "elevator",
+        "bidir": true,
+        "costSec": 25,
+        "yards": 116.9,
+        "from": {
+          "x": 1594.1,
+          "y": 258.5,
+          "z": -56.6
+        },
+        "to": {
+          "x": 1594.4,
+          "y": 258,
+          "z": 60.3
+        }
+      }
+    ],
+    "1": [
+      {
+        "id": "thunder-bluff-south-lift",
+        "label": "Thunder Bluff South Lift",
+        "kind": "elevator",
+        "bidir": true,
+        "costSec": 25,
+        "yards": 70.7,
+        "from": {
+          "x": -1309.2,
+          "y": 177.5,
+          "z": 59.8
+        },
+        "to": {
+          "x": -1309.1,
+          "y": 177.1,
+          "z": 130.5
+        }
+      },
+      {
+        "id": "thunder-bluff-west-lift",
+        "label": "Thunder Bluff West Lift",
+        "kind": "elevator",
+        "bidir": true,
+        "costSec": 25,
+        "yards": 98.1,
+        "from": {
+          "x": -1363.6,
+          "y": -22.6,
+          "z": 48.4
+        },
+        "to": {
+          "x": -1364.1,
+          "y": -22.8,
+          "z": 146.5
+        }
+      }
+    ],
+    "2991": []
+  }
+}
