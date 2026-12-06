@@ -1,0 +1,162 @@
+{
+  "db2Build": "1.60.1.71309",
+  "sources": {
+    "boats": "TaxiPath + TaxiPathNode (Delay > 0 stop nodes, NodeIndex order = loop order)",
+    "tram": "TransportAnimation (TransportID with period 143333 ms; dwell frames at each end)"
+  },
+  "unresolved": [
+    { "routeKey": "ZI_DA", "note": "pathId 11398 matches Zephyr Isle (cont 2991) stop at NodeIndex 31; the Eastern Kingdoms stop at NodeIndex 13 (544.8, 424.2, cont 0) has no TaxiNodes name within 150 yd. Confirm which Alliance dock this is." },
+    { "routeKey": "FM_FC", "note": "pathId 303 (TaxiPath 54 -> 24, generic world target) has Delay 30 at NodeIndex 1 and 20 (both at Feathermoon) and Delay 60 at NodeIndex 6 (-4347.8, 2444.4, cont 1). Dock 2 is taken as the NodeIndex 6 stop; the Feralas side is not confirmed by a TaxiNode name." }
+  ],
+  "tramCandidates": {
+    "note": "Other TransportAnimation IDs with period 143333 ms that were not mapped (no map/name link in DB2 CSVs available here). Not used by any route.",
+    "transportIds": [176082, 176083, 176084, 176085, 657020, 657021, 657022, 657023, 657024, 657025]
+  },
+  "routes": {
+    "MH_TH": {
+      "pathId": 292,
+      "kind": "boat",
+      "faction": 1,
+      "vessel": "The Lady Mehley",
+      "docks": [
+        { "hub": "dk:MH_TH:1", "place": "Menethil Harbor", "stopNodeIndex": 8 },
+        { "hub": "dk:MH_TH:2", "place": "Theramore", "stopNodeIndex": 21 }
+      ]
+    },
+    "MH_AU": {
+      "pathId": 11167,
+      "kind": "boat",
+      "faction": 1,
+      "vessel": "The Bravery",
+      "docks": [
+        { "hub": "dk:MH_AU:1", "place": "Menethil Harbor", "stopNodeIndex": 7 },
+        { "hub": "dk:MH_AU:2", "place": "Southshore (Hillsbrad) ferry", "stopNodeIndex": 20 },
+        { "hub": "dk:MH_AU:3", "place": "Auberdine", "stopNodeIndex": 34 }
+      ]
+    },
+    "RT_AU": {
+      "pathId": 293,
+      "kind": "boat",
+      "faction": 1,
+      "vessel": "The Moonspray",
+      "docks": [
+        { "hub": "dk:RT_AU:1", "place": "Rut'theran Village", "stopNodeIndex": 5 },
+        { "hub": "dk:RT_AU:2", "place": "Auberdine", "stopNodeIndex": 17 }
+      ]
+    },
+    "SW_AU": {
+      "pathId": 11616,
+      "kind": "boat",
+      "faction": 1,
+      "vessel": "Stormwind ship",
+      "docks": [
+        { "hub": "dk:SW_AU:1", "place": "Darkshore harbor (Auberdine side)", "stopNodeIndex": 6 },
+        { "hub": "dk:SW_AU:2", "place": "Stormwind harbor", "stopNodeIndex": 18 }
+      ]
+    },
+    "RG_TA": {
+      "pathId": 11391,
+      "kind": "boat",
+      "faction": 3,
+      "vessel": "Riverglades ship",
+      "docks": [
+        { "hub": "dk:RG_TA:1", "place": "Tanaris coast (unnamed TaxiNode)", "stopNodeIndex": 5 },
+        { "hub": "dk:RG_TA:2", "place": "Powderfuse Port, Riverglades", "stopNodeIndex": 23 }
+      ]
+    },
+    "RA_BB": {
+      "pathId": 241,
+      "kind": "boat",
+      "faction": 3,
+      "vessel": "The Maiden's Fancy",
+      "docks": [
+        { "hub": "dk:RA_BB:1", "place": "Ratchet, The Barrens", "stopNodeIndex": 11 },
+        { "hub": "dk:RA_BB:2", "place": "Booty Bay, Stranglethorn", "stopNodeIndex": 29 }
+      ]
+    },
+    "FM_FC": {
+      "pathId": 303,
+      "kind": "boat",
+      "faction": 1,
+      "vessel": "Feathermoon Ferry",
+      "docks": [
+        { "hub": "dk:FM_FC:1", "place": "Feathermoon, Feralas", "stopNodeIndex": 1 },
+        { "hub": "dk:FM_FC:2", "place": "Feralas (lake stop)", "stopNodeIndex": 6 }
+      ]
+    },
+    "OG_UC": {
+      "pathId": 302,
+      "kind": "zep",
+      "faction": 2,
+      "vessel": "The Thundercaller",
+      "docks": [
+        { "hub": "dk:OG_UC:1", "place": "Orgrimmar, Durotar", "stopNodeIndex": 7 },
+        { "hub": "dk:OG_UC:2", "place": "Undercity zeppelin tower", "stopNodeIndex": 28 }
+      ]
+    },
+    "OG_GG": {
+      "pathId": 285,
+      "kind": "zep",
+      "faction": 2,
+      "vessel": "The Iron Eagle",
+      "docks": [
+        { "hub": "dk:OG_GG:1", "place": "Grom'gol, Stranglethorn", "stopNodeIndex": 4 },
+        { "hub": "dk:OG_GG:2", "place": "Orgrimmar, Durotar", "stopNodeIndex": 20 }
+      ]
+    },
+    "UC_GG": {
+      "pathId": 301,
+      "kind": "zep",
+      "faction": 2,
+      "vessel": "The Purple Princess",
+      "docks": [
+        { "hub": "dk:UC_GG:1", "place": "Grom'gol, Stranglethorn", "stopNodeIndex": 5 },
+        { "hub": "dk:UC_GG:2", "place": "Undercity zeppelin tower", "stopNodeIndex": 21 }
+      ]
+    },
+    "ZI_MU": {
+      "pathId": 11457,
+      "kind": "zep",
+      "faction": 2,
+      "vessel": "Skycutter",
+      "docks": [
+        { "hub": "dk:ZI_MU:1", "place": "Mulgore (Thunder Bluff side, approx.)", "stopNodeIndex": 5 },
+        { "hub": "dk:ZI_MU:2", "place": "Zephyr Isle", "stopNodeIndex": 17 }
+      ]
+    },
+    "ZI_DA": {
+      "pathId": 11398,
+      "kind": "zep",
+      "faction": 1,
+      "vessel": "Skycutter",
+      "docks": [
+        { "hub": "dk:ZI_DA:1", "place": "Eastern Kingdoms dock (unnamed, see unresolved)", "stopNodeIndex": 13 },
+        { "hub": "dk:ZI_DA:2", "place": "Zephyr Isle", "stopNodeIndex": 31 }
+      ]
+    },
+    "TRAM_N": {
+      "transportId": 176081,
+      "kind": "tram",
+      "map": 369,
+      "faction": 1,
+      "vessel": "Deeprun Tram (north track)",
+      "twin": "TRAM_S",
+      "docks": [
+        { "hub": "dk:TRAM_N:1", "place": "Stormwind end", "timeIndex": 59067 },
+        { "hub": "dk:TRAM_N:2", "place": "Ironforge end", "timeIndex": 129800 }
+      ]
+    },
+    "TRAM_S": {
+      "transportId": 176080,
+      "kind": "tram",
+      "map": 369,
+      "faction": 1,
+      "vessel": "Deeprun Tram (south track)",
+      "twin": "TRAM_N",
+      "docks": [
+        { "hub": "dk:TRAM_S:1", "place": "Stormwind end", "timeIndex": 58633 },
+        { "hub": "dk:TRAM_S:2", "place": "Ironforge end", "timeIndex": 130300 }
+      ]
+    }
+  }
+}
