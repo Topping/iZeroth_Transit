@@ -1,0 +1,9 @@
+## Interface: 16001, 120100, 120105, 11509
+## Title: iZeroth: Transit — Nav (Zephras Isle)
+## Notes: Clean-room MIT navmesh data for iZeroth: Transit
+## Author: Topping
+## Dependencies: iZeroth_Transit
+## LoadOnDemand: 1
+
+Map2991.lua
+Regions_01.lua
