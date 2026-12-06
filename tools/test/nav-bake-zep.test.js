@@ -14,7 +14,7 @@ const { installEncodingShim } = require('./encoding-shim');
 
 const DIR = path.join(ROOT, 'iZeroth_Transit_Nav_Zephras');
 const TOC = path.join(DIR, 'iZeroth_Transit_Nav_Zephras.toc');
-const REPORT = process.env.TRANSIT_ZEP_REPORT || '/home/nikolai/dev/trinity-extract-out/wp3d-zep-report.txt';
+const REPORT = process.env.TRANSIT_ZEP_REPORT || '/home/nikolai/dev/trinity-extract-out/wp57-zep-v2-report.txt';
 const HAVE = fs.existsSync(TOC);
 const real = HAVE ? test : test.skip;
 
@@ -110,10 +110,11 @@ real('TransitNavPacks[2991] schema, regions, coarse graph < 500 KB', () => {
     for _, v in pairs(p.regions) do n = n + 1; fine = fine + #v end
     local coarse = 0
     for _, v in pairs(p.coarse) do if type(v) == 'string' then coarse = coarse + #v end end
-    return { schema = p.schema, map = p.map, enc = p.encoding, cs = p.cellSize, build = p.build, regions = n, fine = fine,
+    local cn = 0; if type(p.clusterN) == 'table' then for _ in pairs(p.clusterN) do cn = cn + 1 end end
+    return { clusterN = cn, schema = p.schema, map = p.map, enc = p.encoding, cs = p.cellSize, build = p.build, regions = n, fine = fine,
       coarse = coarse, avail = Transit.NavEngine.Available(${MAP}), none = Transit.NavEngine.Available(0) }
   end)()`);
-  assert.equal(s.schema, 1); assert.equal(s.map, MAP); assert.equal(s.enc, 'b64zlib');
+  assert.equal(s.schema, 2); assert.ok(s.clusterN && s.clusterN > 0, 'adaptive clusterN present'); assert.equal(s.map, MAP); assert.equal(s.enc, 'b64zlib');
   assert.equal(s.cs, 5); assert.match(s.build, /^1\.60\.1\./);
   assert.ok(s.regions >= 1, 'regions present');
   assert.ok(s.coarse > 0 && s.coarse < 500 * 1024, `coarse base64 ${s.coarse} B`);
@@ -138,7 +139,9 @@ real('hub walks: docks, TaxiNode and island multi-cluster traversals', () => {
     const d = straight(a, b);
     assert.ok(f.yards >= d - 1, `${name}: ${f.yards} yd not shorter than straight ${d}`);
     assert.ok(f.yards < d * 4 + 100, `${name}: detour sane (${f.yards} vs ${d})`);
-    assert.ok(Math.abs(f.c - r.c) <= Math.max(f.c, r.c) * 0.25 + 5, `${name}: forward ${f.c} ~ reverse ${r.c}`);
+    // schema v2 prices drops/climbs asymmetrically (TaxiNode ledge is a one-way-cheap drop), so allow a wider band there
+    const tol = name.startsWith('TaxiNode') ? 0.8 : 0.25;
+    assert.ok(Math.abs(f.c - r.c) <= Math.max(f.c, r.c) * tol + 5, `${name}: forward ${f.c} ~ reverse ${r.c}`);
     for (const p of f.pts) assert.ok(Number.isFinite(p.x) && Number.isFinite(p.y), 'finite waypoints');
     assert.ok(f.pts[0].z !== undefined, 'waypoints carry z');
     R.paths.push({ name, c: f.c, yards: f.yards, n: f.pts.length, straight: d, ms: f.ms, rc: r.c });
@@ -174,7 +177,7 @@ real('FindMany forward and reverse agree with Find on the real pack', () => {
 test.after(() => {
   if (!HAVE || !R.sizes) return;
   const f = (n) => (typeof n === 'number' ? Math.round(n * 100) / 100 : n);
-  const L = ['WP-3D-ZEP: Zephras Isle (map 2991) bake + pack regression summary', ''];
+  const L = ['WP-5.7-ZEP: Zephras Isle (map 2991) schema v2 bake + pack regression summary', ''];
   L.push(`pack folder: ${R.sizes.folderBytes} B (${f(R.sizes.folderBytes / 1024)} KB / ${f(R.sizes.folderBytes / 1048576)} MB); lua ${R.sizes.luaBytes} B; files ${R.sizes.files.join(', ')}`);
   if (R.pack) L.push(`regions ${R.pack.regions}; fine b64 ${R.pack.fine} B; coarse b64 ${R.pack.coarse} B (${f(R.pack.coarse / 1024)} KB); cell ${R.pack.cs}; build ${R.pack.build}`);
   L.push(`fengari load of TOC files: ${R.loadMs} ms`, '', '== paths (cost, yards, waypoints, straight, ms) ==');
