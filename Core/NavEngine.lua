@@ -471,8 +471,10 @@ local function snap(P, pt)
     local n, cs = P.n, P.cs
     local z = type(pt.z) == "number" and pt.z or nil
     local gi0, gj0 = floor((pt.x - P.ox) / cs), floor((pt.y - P.oy) / cs)
+    -- rings widen until no farther ring can beat the best score (ring rad + 1 scores >= (rad + 1)^2),
+    -- so a floor at the query's z one cell away wins over a roof or an underpass in the query's own cell
+    local best, bestD
     for rad = 0, cfg.snapCells do
-        local best, bestD
         for di = -rad, rad do
             for dj = -rad, rad do
                 if abs(di) == rad or abs(dj) == rad then
@@ -495,9 +497,9 @@ local function snap(P, pt)
                 end
             end
         end
-        if best then return best end
+        if best and bestD <= (rad + 1) * (rad + 1) then return best end
     end
-    return nil
+    return best
 end
 
 -------------------------------------------------------------------------------
