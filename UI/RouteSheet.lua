@@ -112,6 +112,9 @@ function S.Badge(l, t)
     elseif (l.mode == "hearth" or l.mode == "teleport") and (l.wait or 0) > 0.5 then
         local left = l.depart + l.wait - t
         if left > 0 then return "ready " .. K.Dur(left), C.teal end
+    elseif l.mode == "fly" and l.splitFlight and l.splitRebookAt and l.to and l.to.name == l.splitRebookAt then
+        -- a land-and-rebook split that beats the one-click flight (Core/Router.lua)
+        return "Land & re-book · saves " .. floor((l.savedSeconds or 0) + 0.5) .. "s", C.teal
     end
     return nil
 end
@@ -122,7 +125,14 @@ function S.ChipLabels(its)
     local out = {}
     for i, it in ipairs(its) do
         local f, label = firstVehicle(it), nil
-        if not f then label = (it.legs[1] and it.legs[1].mode == "ride") and "Ride" or "Walk"
+        if it.splitAlternative == "direct" then label = "Direct"
+        elseif it.splitAlternative == "split" then
+            for _, l in ipairs(it.legs) do
+                if l.splitFlight and l.splitRebookAt then label = "Split via " .. (string.match(l.splitRebookAt, "^[^,]+") or l.splitRebookAt); break end
+            end
+        end
+        if label then -- a split-ticket pair keeps its own wording
+        elseif not f then label = (it.legs[1] and it.legs[1].mode == "ride") and "Ride" or "Walk"
         else
             local unique = true
             for j, o in ipairs(its) do local g = j ~= i and firstVehicle(o); if g and g.mode == f.mode then unique = false end end
@@ -404,7 +414,7 @@ local function renderTimelineRow(rowIdx, y, l, prev, clockText, placeText, t, al
     s.dot:ClearAllPoints(); s.dot:SetPoint("CENTER", parent, "TOPLEFT", RAIL_X, y - 8)
     K.Tint(s.dot, C.teal, alpha or 1)
     s.place:ClearAllPoints(); s.place:SetPoint("TOPLEFT", parent, "TOPLEFT", PLACE_X, y)
-    s.place:SetWidth(W - PLACE_X - 20 - ((l and S.Badge(l, t)) and 96 or 0))
+    s.place:SetWidth(W - PLACE_X - 20 - ((l and S.Badge(l, t)) and ((l.mode == "fly") and 168 or 96) or 0))
     s.place:SetText(placeText)
     K.Color(s.place, C.text, alpha or 1)
     s.badgeFrame:ClearAllPoints(); s.badgeFrame:SetPoint("TOPRIGHT", parent, "TOPRIGHT", -20, y + 1)
@@ -789,6 +799,8 @@ local function buildPopover()
         K.Toggle(popover, "Use class teleports", function() return Nav.Settings().useTeleports end, function(v) Nav.Settings().useTeleports = v; settingsChanged() end, pw - 32),
         K.Toggle(popover, "Route on the minimap", function() return Nav.Settings().minimapRoute end, function(v) Nav.Settings().minimapRoute = v end, pw - 32),
         K.Toggle(popover, "Route to corpse when dead", function() return Nav.Settings().corpseRoute end, function(v) Nav.Settings().corpseRoute = v end, pw - 32),
+        K.Toggle(popover, "Suggest land & re-book flights", function() return Nav.Settings().allowSplitFlights end, function(v) Nav.Settings().allowSplitFlights = v; settingsChanged() end, pw - 32),
+        K.Toggle(popover, "Flight pill outside a trip", function() return Nav.Settings().adHocFlightPill end, function(v) Nav.Settings().adHocFlightPill = v end, pw - 32),
         K.Toggle(popover, "Phone (iZeroth)", function() return WS.Phone ~= nil and WS.Phone.ModeOn() end, function(v)
             popover:Hide()
             if WS.Phone then WS.Phone.SetMode(v) end

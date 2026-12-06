@@ -491,5 +491,8 @@ function S.BuildCtx(dest)
     ctx.hearth, info.hearth = S.Hearth(now)
     ctx.teleports, info.teleports = S.Teleports(now, cls)
     ctx.epochs, info.epochCount, info.epochs = S.Epochs(now)
+    ctx.flightTimes = WS.Flight and WS.Flight.LearnedTimes() or {}
+    local ui = S.DB().ui
+    ctx.allowSplitFlights = not (type(ui) == "table" and ui.allowSplitFlights == false)
     return ctx, info
 end

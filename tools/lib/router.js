@@ -13,11 +13,15 @@
 // Model (one state per place and situation; every edge's arrival time is a non-decreasing function of its
 // start time - FIFO - so Dijkstra on arrival time is exact):
 //   'O' start, 'D' destination, 'g:<hub>' on the ground at a hub, 'w:<hub>' the same but arrived mounted
-//   (no second mount-up), 'a:<fp>' airborne over a flight master, 'X:H' hearthstone landing,
+//   (no second mount-up), 'f:<fp>' landed from a flight with re-booking suppressed, 'X:H' hearthstone landing,
 //   'X:T<spell>' teleport landing.
 //   ground leg   t + [mountUp] + yards / speed          (mounted speed and mount-up only for legs > 60 yd)
-//   board        g:fp -> a:next   t + fmInteract + hop seconds
-//   next hop     a:fp -> a:next   t + flightStop + hop seconds;   land a:fp -> g:fp free
+//   flight       g:fp -> g:B      t + fmInteract + duration of Blizzard's single-click TaxiPathGraph route fp -> B
+//                (Dijkstra over known direct hops weighted by straightYards, tie-break cost, hop count). Every
+//                click lands (g:B): a second flight from there is a re-book (new fmInteract), never merged -
+//                'split ticket'. ctx.allowSplitFlights === false (or the 'nosplit' ban) lands in 'f:B', a ground
+//                state that cannot board a flight again ('v:' the same, arrived mounted); short walks keep that state,
+//                so stepping away and back does not count as a one-click flight.
 //   transport    dock -> dock     next departure (epoch, conservative on uncertainty) + loop time
 //   portal       hub -> hub       t + seconds (+ loading screen when the map changes)
 //   hearth/tele  any ground state max(t, readyAt) + cast (+ loading screen when the map changes)
@@ -35,6 +39,8 @@ const DEFAULT_PARAMS = {
   teleportCast: 10,
   detour: 1.3,          // straight line -> walked, where there is no walk net
   attachHubs: 15,       // nearest usable hubs joined to a start/landing point and to the destination
+  flightSplitMinSave: 20, // s: a land-and-rebook split must beat the one-click flight by this much to be offered
+  rebookWalkYards: 1200,  // yd: with re-booking suppressed, a walk this short from a landing still cannot board a flight
 };
 
 const NON_GROUND = ['fly', 'boat', 'zeppelin', 'tram', 'portal', 'hearth', 'teleport'];
@@ -97,6 +103,65 @@ function rideSeconds(route, i, j) {
   return r > 0 ? r : route.period;
 }
 
+// Blizzard's TaxiPathGraph: for a flight master `from`, the single-click route to every other known flight master.
+// Dijkstra over the known direct hops weighted by straightYards (3D distance of the two nodes; falls back to the path
+// yards, then the 2D hub distance, for graphs without it), tie-broken by copper cost, then hop count.
+// -> [{ to, hops: [flight], seconds }]  (seconds = flight time only, learned times first)
+function hopWeight(f, P) {
+  if (Number.isFinite(f.straightYards)) return f.straightYards;
+  if (Number.isFinite(f.yards)) return f.yards;
+  const a = P.hubById.get(f.from), b = P.hubById.get(f.to);
+  return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
+}
+function chainSeconds(hops, params, flightTimes) {
+  const key = hops.map((f, i) => (i ? '' : f.from + '>') + f.to).join('>');
+  const learned = flightTimes[key];
+  if (Number.isFinite(learned)) return learned;
+  let s = 0;
+  for (let i = 0; i < hops.length; i++) {
+    const v = flightTimes[hops[i].from + '>' + hops[i].to];
+    s += Number.isFinite(v) ? v : hops[i].seconds;
+    if (i) s += params.flightStop;
+  }
+  return s;
+}
+function makeClicks(P, side, cls, fpOk, params, flightTimes) {
+  const cache = new Map();
+  const edges = h => (P.flightsFrom.get(h) || []).filter(f => (f.faction & side) && !(f.class && f.class !== cls) && fpOk(P.hubById.get(f.to)));
+  return function clicksFrom(src) {
+    let out = cache.get(src);
+    if (out) return out;
+    const best = new Map([[src, { w: 0, c: 0, n: 0, prev: null, hop: null }]]);
+    const done = new Set();
+    for (;;) {
+      let u = null, ub = null;
+      for (const [id, b] of best) {
+        if (done.has(id)) continue;
+        if (!ub || b.w < ub.w - 1e-9 || (Math.abs(b.w - ub.w) < 1e-9 && (b.c < ub.c || (b.c === ub.c && (b.n < ub.n || (b.n === ub.n && id < u)))))) { u = id; ub = b; }
+      }
+      if (u === null) break;
+      done.add(u);
+      for (const f of edges(u)) {
+        if (done.has(f.to)) continue;
+        const w = ub.w + hopWeight(f, P), c = ub.c + (f.cost || 0), n = ub.n + 1;
+        const cur = best.get(f.to);
+        if (!cur || w < cur.w - 1e-9 || (Math.abs(w - cur.w) < 1e-9 && (c < cur.c || (c === cur.c && n < cur.n)))) best.set(f.to, { w, c, n, prev: u, hop: f });
+      }
+    }
+    out = [];
+    for (const [id, b] of best) {
+      if (id === src) continue;
+      const hops = [];
+      for (let x = b; x.prev !== null; x = best.get(x.prev)) hops.push(x.hop);
+      hops.reverse();
+      out.push({ to: id, hops, seconds: chainSeconds(hops, params, flightTimes) });
+    }
+    out.sort((a, b) => (a.to < b.to ? -1 : 1));
+    cache.set(src, out);
+    return out;
+  };
+}
+
 function search(graph, walknet, ctx, params, bans) {
   const P = prepare(graph);
   const side = sideOf(ctx.faction);
@@ -115,6 +180,10 @@ function search(graph, walknet, ctx, params, bans) {
   const fpOk = h => h && h.kind === 'fp' && usable(h) && (!known || known.has(h.taxiNode));
   const routeOk = r => r && (r.faction & side) !== 0 && !banMode.has(r.kind) && !banKey.has('route@' + r.key);
   const active = h => usable(h) && (h.kind === 'fp' ? fpOk(h) : h.kind === 'dock' ? routeOk(P.routeByKey.get(h.route)) : (P.portalsFrom.get(h.id) || []).some(p => p.faction & side));
+
+  const noSplit = ctx.allowSplitFlights === false || banKey.has('nosplit');
+  const flightTimes = ctx.flightTimes || {};
+  const clicks = makeClicks(P, side, cls, fpOk, params, flightTimes);
 
   const origin = Object.assign({ name: 'Start' }, ctx.origin);
   const dest = Object.assign({ name: 'Destination' }, ctx.dest);
@@ -189,7 +258,8 @@ function search(graph, walknet, ctx, params, bans) {
     const useMount = !!mountSpeed && (mountedNow || yards > params.mountUpMinYards);
     const extra = useMount && !mountedNow ? params.mountUp : 0;
     const arr = t + extra + yards / (useMount ? mountSpeed : run);
-    const target = to === 'D' ? 'D' : (useMount ? 'w:' : 'g:') + to;
+    const nofly = noSplit && (from[0] === 'f' || from[0] === 'v') && yards <= params.rebookWalkYards;
+    const target = to === 'D' ? 'D' : (nofly ? (useMount ? 'v:' : 'f:') : (useMount ? 'w:' : 'g:')) + to;
     relax(from, target, arr, { mode: useMount ? 'ride' : 'walk', from: fromPos, to: toPos, depart: t, arrive: arr, yards });
   }
 
@@ -202,35 +272,20 @@ function search(graph, walknet, ctx, params, bans) {
     const p = posOf(st);
     const kind = st[0];
 
-    if (kind === 'a') { // airborne over a flight master
-      const hid = st.slice(2), h = P.hubById.get(hid);
-      relax(st, 'g:' + hid, t, { mode: 'land', from: h, to: h, depart: t, arrive: t });
-      for (const f of P.flightsFrom.get(hid) || []) {
-        if (!(f.faction & side) || (f.class && f.class !== cls)) continue;
-        const to = P.hubById.get(f.to);
-        if (!fpOk(to)) continue;
-        const arr = t + params.flightStop + f.seconds;
-        relax(st, 'a:' + f.to, arr, { mode: 'fly', from: h, to, depart: t, arrive: arr, hop: f, board: false });
-      }
-      continue;
-    }
-
     // every other state is on the ground
-    const mountedNow = kind === 'w';
+    const mountedNow = kind === 'w' || kind === 'v';
     if (kind === 'O' || kind === 'X') {
       for (const a of attach(st)) groundLeg(st, p, mountedNow, a.to, a.to === 'D' ? dest : P.hubById.get(a.to), a.yards, t);
     } else {
       const hid = st.slice(2), h = P.hubById.get(hid);
       for (const w of hubWalks(h)) { const o = P.hubById.get(w.to); if (usable(o)) groundLeg(st, h, mountedNow, w.to, o, w.yards, t); }
       if (toDest.has(hid)) groundLeg(st, h, mountedNow, 'D', dest, toDest.get(hid), t);
-      // flights
-      if (fpOk(h) && !banMode.has('fly') && !banKey.has('fly@' + hid)) {
-        for (const f of P.flightsFrom.get(hid) || []) {
-          if (!(f.faction & side) || (f.class && f.class !== cls)) continue;
-          const to = P.hubById.get(f.to);
-          if (!fpOk(to)) continue;
-          const arr = t + params.fmInteract + f.seconds;
-          relax(st, 'a:' + f.to, arr, { mode: 'fly', from: h, to, depart: t, arrive: arr, hop: f, board: true, key: 'fly@' + hid });
+      // flights: one click = Blizzard's route to any known destination; landing ends the flight
+      if (kind !== 'f' && kind !== 'v' && fpOk(h) && !banMode.has('fly') && !banKey.has('fly@' + hid)) {
+        for (const c of clicks(hid)) {
+          const to = P.hubById.get(c.to);
+          const arr = t + params.fmInteract + c.seconds;
+          relax(st, (noSplit ? 'f:' : 'g:') + c.to, arr, { mode: 'fly', from: h, to, depart: t, arrive: arr, click: c, key: 'fly@' + hid });
         }
       }
       // boats, zeppelins, trams
@@ -281,7 +336,9 @@ function search(graph, walknet, ctx, params, bans) {
   const raw = [];
   for (let s = 'D'; s !== 'O';) { const pr = prev.get(s); raw.push(pr.leg); s = pr.from; }
   raw.reverse();
-  return { arrive: dist.get('D'), seconds: dist.get('D') - now, legs: finishLegs(raw), raw };
+  const res = { arrive: dist.get('D'), seconds: dist.get('D') - now, legs: finishLegs(raw, id => (P.hubById.get(id) || {}).name), raw };
+  Object.defineProperty(res, '_clicks', { value: clicks, enumerable: false });
+  return res;
 }
 
 const placeOf = p => {
@@ -290,19 +347,12 @@ const placeOf = p => {
   return o;
 };
 
-// Merge flight hops into one 'fly' leg (with via), drop landings and empty ground legs, merge ground legs.
-function finishLegs(raw) {
+// One 'fly' leg per click (via = Blizzard's intermediate stops, hops = TaxiPath ids), drop empty ground legs, merge ground legs.
+function finishLegs(raw, hubName) {
   const out = [];
   for (const l of raw) {
-    if (l.mode === 'land') { const last = out[out.length - 1]; if (last && last.mode === 'fly') last._landed = true; continue; }
     if ((l.mode === 'walk' || l.mode === 'ride') && l.yards < 0.5 && l.arrive - l.depart < 1e-9) continue;
     const last = out[out.length - 1];
-    if (l.mode === 'fly' && !l.board && last && last.mode === 'fly' && !last._landed) {
-      last.via.push(last.to.name);
-      last.to = placeOf(l.to); last.arrive = l.arrive;
-      if (l.hop.src === 'estimated') last.estimatedTime = true;
-      continue;
-    }
     if ((l.mode === 'walk' || l.mode === 'ride') && last && last.mode === l.mode) {
       (last.via || (last.via = [])).push(last.to.name);
       last.to = placeOf(l.to); last.arrive = l.arrive; last.yards += l.yards;
@@ -316,11 +366,17 @@ function finishLegs(raw) {
     if (l.docked) o.docked = true;
     if (l.route) { o.route = l.route; o.vessel = l.vessel; }
     if (l.spell) o.spell = l.spell;
-    if (l.mode === 'fly') { o.via = []; if (l.hop.src === 'estimated') o.estimatedTime = true; }
+    if (l.mode === 'fly') {
+      const hops = l.click.hops;
+      o.via = hops.slice(0, -1).map(f => hubName(f.to));
+      if (hops.every(f => Number.isFinite(f.pathId))) o.hops = hops.map(f => f.pathId);
+      if (hops.some(f => f.src === 'estimated')) o.estimatedTime = true;
+      Object.defineProperty(o, '_click', { value: l.click, enumerable: false, writable: true });
+    }
     Object.defineProperty(o, '_key', { value: l.key, enumerable: false, writable: true });
     out.push(o);
   }
-  for (const o of out) { delete o._landed; if (o.yards !== undefined) o.yards = Math.round(o.yards); }
+  for (const o of out) { if (o.yards !== undefined) o.yards = Math.round(o.yards); }
   return out;
 }
 
@@ -330,15 +386,72 @@ function modeSeq(legs) {
   return s.join('>');
 }
 
+// Runs of consecutive fly legs (land & re-book) with the time they save against the one-click flight.
+// -> [{ i, j, directSeconds, splitSeconds, saved }]  (only where the one-click route exists)
+function splitRuns(res, params) {
+  const runs = [];
+  const legs = res.legs;
+  for (let i = 0; i < legs.length; i++) {
+    if (legs[i].mode !== 'fly') continue;
+    let j = i;
+    while (j + 1 < legs.length && legs[j + 1].mode === 'fly') j++;
+    if (j > i) {
+      const a = legs[i].from.hub, b = legs[j].to.hub;
+      const c = a && b ? res._clicks(a).find(x => x.to === b) : null;
+      if (c) {
+        const splitSeconds = legs[j].arrive - legs[i].depart - params.fmInteract;
+        runs.push({ i, j, directSeconds: c.seconds, splitSeconds, saved: c.seconds - splitSeconds });
+      }
+    }
+    i = j;
+  }
+  return runs;
+}
+function tagSplits(res, params, runs) {
+  for (const r of runs) {
+    if (r.saved < params.flightSplitMinSave - 1e-9) continue;
+    for (let k = r.i; k <= r.j; k++) {
+      const l = res.legs[k];
+      l.splitFlight = true; l.splitRebookAt = res.legs[r.i].to.name;
+      l.directSeconds = r1(r.directSeconds); l.savedSeconds = r1(r.saved);
+    }
+  }
+}
+const r1 = v => Math.round(v * 10) / 10;
+// bans for "the same trip without the land-and-rebook": no consecutive flights, and no boarding at the rebook hubs
+// (otherwise a short walk away and back would count as a one-click flight)
+function directBans(res, runs) {
+  const keys = ['nosplit'];
+  for (const r of runs) for (let k = r.i; k < r.j; k++) { const h = res.legs[k].to.hub; if (h) keys.push('fly@' + h); }
+  return { modes: new Set(), keys: new Set(keys) };
+}
+const hasFly = res => res.legs.some(l => l.mode === 'fly');
+
 function plan(graph, walknet, ctx) {
   const params = Object.assign({}, DEFAULT_PARAMS, (ctx && ctx.params) || {});
   const o = ctx.origin, d = ctx.dest;
   const now = ctx.now || 0;
   if (o.map === d.map && Math.hypot(o.x - d.x, o.y - d.y) < 1) return { best: { arrive: now, seconds: 0, legs: [] }, alternatives: [] };
-  const best = search(graph, walknet, ctx, params, null);
+  let best = search(graph, walknet, ctx, params, null);
   if (!best) return { best: null, alternatives: [] };
   delete best.raw;
+  // split tickets: keep a land-and-rebook only where it beats the one-click flight by flightSplitMinSave
+  let directAlt = null;
+  if (ctx.allowSplitFlights !== false) {
+    let runs = splitRuns(best, params);
+    if (runs.some(r => r.saved < params.flightSplitMinSave - 1e-9)) {
+      const ns = search(graph, walknet, ctx, params, directBans(best, runs.filter(r => r.saved < params.flightSplitMinSave - 1e-9)));
+      if (ns && ns.arrive - best.arrive < params.flightSplitMinSave) { delete ns.raw; best = ns; runs = []; }
+    }
+    tagSplits(best, params, runs);
+    if (best.legs.some(l => l.splitFlight)) {
+      const bans = directBans(best, runs.filter(r => r.saved >= params.flightSplitMinSave - 1e-9));
+      const d = search(graph, walknet, ctx, params, bans);
+      if (d && hasFly(d)) { delete d.raw; d.banned = Array.from(bans.keys); d.splitAlternative = 'direct'; directAlt = d; best.splitAlternative = 'split'; }
+    }
+  }
   const alternatives = [];
+  if (directAlt) alternatives.push(directAlt);
   const seen = new Set([modeSeq(best.legs)]);
   const nonGround = best.legs.filter(l => NON_GROUND.includes(l.mode));
   const cands = [];
@@ -356,13 +469,16 @@ function plan(graph, walknet, ctx) {
     const alt = search(graph, walknet, ctx, params, b);
     if (!alt) continue;
     delete alt.raw;
+    if (ctx.allowSplitFlights !== false) tagSplits(alt, params, splitRuns(alt, params));
     const k = modeSeq(alt.legs);
     if (seen.has(k)) continue;
     seen.add(k);
     alt.banned = Array.from(b.modes).concat(Array.from(b.keys));
     alternatives.push(alt);
   }
+  if (directAlt) alternatives.shift();
   alternatives.sort((a, b) => a.arrive - b.arrive);
+  if (directAlt) alternatives.unshift(directAlt);
   return { best, alternatives };
 }
 
