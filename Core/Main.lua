@@ -1010,8 +1010,12 @@ local function command(msg)
     elseif cmd == "pin" then
         local d, why = pinDest()
         if d then go(d) else Print(why) end
-    elseif cmd == "rest" then ui("PlanNearest", "rest")
-    elseif cmd == "mail" or cmd == "mailbox" then ui("PlanNearest", "mail")
+    elseif cmd == "rest" then
+        if WS.POI and WS.POI.HasCategory and WS.POI.HasCategory("rest", State.Class()) then ui("PlanNearest", "rest")
+        else Print("nearest rest area is unavailable: no POI provider is loaded") end
+    elseif cmd == "mail" or cmd == "mailbox" then
+        if WS.POI and WS.POI.HasCategory and WS.POI.HasCategory("mail", State.Class()) then ui("PlanNearest", "mail")
+        else Print("nearest mailbox is unavailable: no POI provider is loaded") end
     elseif cmd == "friend" then ui("OpenFriends", arg)
     elseif string.match(msg, "^#%d+$") then
         local c = lastCands and lastCands[tonumber(string.sub(msg, 2))]

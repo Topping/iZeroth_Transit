@@ -2,8 +2,7 @@
 --  Transit UI/Catalog.lua - the places the search knows: flight masters,
 --  docks, portals and inns from the graph (the player's faction only), quick
 --  destinations (home, nearest flight master, map pin, capitals), recents, and
---  services from Questie's townsfolk lists when Questie is loaded (read only:
---  QuestieLoader._modules, never a write, everything under pcall).
+--  services from active POI providers via WS.POI (Core/POI.lua).
 --  Entry: { key, name, zone, kind, icon, map, x, y, rank }
 -------------------------------------------------------------------------------
 local WS = Transit or {}
@@ -200,43 +199,27 @@ function Cat.NearestFlightMasters(n)
     return out
 end
 
--- nearest faction-safe POIs on the player's continent (faction 3 = Neutral, or player's side)
-local function nearestFrom(source, kind, icon, keyPrefix, n)
+-- nearest faction-safe POIs via the optional POI provider layer (Core/POI.lua)
+local function poi()
+    local p = WS.POI
+    if p and p.SetZoneResolver then p.SetZoneResolver(Cat.ZoneName) end
+    return p
+end
+
+function Cat.NearestPOI(catKey, n)
+    local p = poi()
+    if not (p and p.FindNearest) then return {} end
     local map, x, y = State.PlayerPos()
-    if not (map and type(source) == "table") then return {} end
-    local s = side()
-    local l = {}
-    for i, p in ipairs(source) do
-        if p.map == map and (p.faction == 3 or (s and p.faction == s)) then
-            l[#l + 1] = { p = p, i = i, d = hyp(x, y, p.x, p.y) }
-        end
-    end
-    table.sort(l, function(a, b) return a.d < b.d end)
-    local out = {}
-    for i = 1, math.min(n or 5, #l) do
-        local p = l[i].p
-        out[i] = {
-            key = keyPrefix .. ":" .. l[i].i,
-            name = p.name,
-            zone = Cat.ZoneName(p.map, p.x, p.y),
-            kind = kind,
-            icon = icon,
-            map = p.map,
-            x = p.x,
-            y = p.y,
-            faction = p.faction,
-            transient = true,
-        }
-    end
-    return out
+    if not map then return {} end
+    return p.FindNearest(catKey, map, x, y, side(), State.Class(), n or 5)
 end
 
 function Cat.NearestRestAreas(n)
-    return nearestFrom(TransitGraph.restAreas, "Rest area", "inn", "rest", n)
+    return Cat.NearestPOI("rest", n or 5)
 end
 
 function Cat.NearestMailboxes(n)
-    return nearestFrom(TransitGraph.mailboxes, "Mailbox", "mail", "mail", n)
+    return Cat.NearestPOI("mail", n or 5)
 end
 
 -------------------------------------------------------------------------------
@@ -256,41 +239,13 @@ function Cat.PushRecent(e)
 end
 
 -------------------------------------------------------------------------------
---  Questie townsfolk (bank, auction house, class trainer, repair)
+--  POI categories & map corners (delegated to Core/POI.lua)
 -------------------------------------------------------------------------------
-Cat.SERVICES = {
-    { key = "bank", label = "Bank", short = "Bank", icon = "coins", list = "Banker" },
-    { key = "auction", label = "Auction house", short = "Auction", icon = "gavel", list = "Auctioneer" },
-    { key = "trainer", label = "Class trainer", short = "Trainer", icon = "book", class = true },
-    { key = "repair", label = "Repair", short = "Repair", icon = "anvil", list = "Repair" },
-}
-local function questie()
-    local L = QuestieLoader
-    local mods = type(L) == "table" and rawget(L, "_modules")
-    if type(mods) ~= "table" then return nil end
-    local T, DB, Z = mods.Townsfolk, mods.QuestieDB, mods.ZoneDB
-    if type(T) ~= "table" or type(DB) ~= "table" or type(Z) ~= "table" then return nil end
-    if type(DB.QueryNPCSingle) ~= "function" or type(Z.GetUiMapIdByAreaId) ~= "function" then return nil end
-    return T, DB, Z
-end
-local function serviceIds(svc)
-    local T = questie()
-    if not T then return nil end
-    local ids
-    if svc.class then
-        local c = type(T.classSpecificTownsfolk) == "table" and T.classSpecificTownsfolk[State.Class() or ""]
-        ids = type(c) == "table" and c["Class Trainer"]
-    else
-        ids = type(T.townsfolk) == "table" and T.townsfolk[svc.list]
-    end
-    if type(ids) == "table" and #ids > 0 then return ids end
-    return nil
-end
--- services that have data right now (empty when Questie is absent)
+-- active POI categories (empty when no provider is available)
 function Cat.Services()
-    local out = {}
-    for _, s in ipairs(Cat.SERVICES) do if serviceIds(s) then out[#out + 1] = s end end
-    return out
+    local p = poi()
+    if not (p and p.Categories) then return {} end
+    return p.Categories(State.Class())
 end
 
 local corners = {}
@@ -308,55 +263,11 @@ local function mapCorners(id)
 end
 Cat.MapCorners = mapCorners
 
--- the n nearest spawns (straight line, player's continent) of a service; yields inside a job
+-- the n nearest spawns (straight line, player's continent) of a POI category; yields inside a job
 function Cat.ServiceCandidates(svc, n)
-    local ids = serviceIds(svc)
-    local _, DB, Z = questie()
-    local map, px, py = State.PlayerPos()
-    if not (ids and DB and map) then return {} end
-    local s = side()
-    local list, uiOf = {}, {}
-    local t0 = HP.Clock()
-    for i, id in ipairs(ids) do
-        local okF, fr = pcall(DB.QueryNPCSingle, id, "friendlyToFaction")
-        fr = okF and fr or nil
-        if fr == nil or fr == "AH" or (fr == "A" and s == 1) or (fr == "H" and s == 2) then
-            local okS, spawns = pcall(DB.QueryNPCSingle, id, "spawns")
-            if okS and type(spawns) == "table" then
-                for area, pts in pairs(spawns) do
-                    local ui = uiOf[area]
-                    if ui == nil then
-                        local okU, u = pcall(Z.GetUiMapIdByAreaId, Z, area)
-                        ui = (okU and Num(u)) or false
-                        uiOf[area] = ui
-                    end
-                    local c = ui and mapCorners(ui)
-                    if c and c.cont == map and type(pts) == "table" then
-                        for _, p in ipairs(pts) do
-                            if type(p) == "table" and Num(p[1]) and Num(p[2]) then
-                                local wx, wy = c.x0 + p[2] / 100 * (c.x1 - c.x0), c.y0 + p[1] / 100 * (c.y1 - c.y0)
-                                list[#list + 1] = { id = id, x = wx, y = wy, d = hyp(px, py, wx, wy) }
-                            end
-                        end
-                    end
-                end
-            end
-        end
-        if i % 50 == 0 and HP.CanYield() then HP.Slice(t0) end
-    end
-    table.sort(list, function(a, b) return a.d < b.d end)
-    local out, seen = {}, {}
-    for _, c in ipairs(list) do
-        if #out >= (n or 3) then break end
-        if not seen[c.id] then
-            seen[c.id] = true
-            local okN, name = pcall(DB.QueryNPCSingle, c.id, "name")
-            local nm = (okN and type(name) == "string") and name or svc.label
-            out[#out + 1] = { key = "npc:" .. c.id, name = nm, zone = Cat.ZoneName(map, c.x, c.y), kind = svc.label, icon = svc.icon,
-                map = map, x = c.x, y = c.y, transient = true }
-        end
-    end
-    return out
+    local key = type(svc) == "table" and svc.key or svc
+    if type(key) ~= "string" then return {} end
+    return Cat.NearestPOI(key, n or 3)
 end
 
 -------------------------------------------------------------------------------
