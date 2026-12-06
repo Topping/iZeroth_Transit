@@ -24,3 +24,9 @@ Artifacts live OUTSIDE the repo: `/home/nikolai/dev/trinity-extract-out` (maps/,
 - TrinityCore expresses these as voxel counts of `BASE_UNIT_DIM` (0.2667 yd): height ceil(2.0/cs)=8 (2.13 yd), radius round(0.6/cs)=2 (0.53 yd), climb round(1.0/cs)=4 (1.07 yd). Voxel quantization is unavoidable; `--maxAngle 50` still works.
 - Re-run mmaps_generator after this patch: old tiles were built with 1.6/0.533/1.6 yd.
 - `probe.py` now skips 16-byte `dtLink` entries (was 12).
+
+## WP-5.2: WMO indoor area (`NAV_AREA_GROUND_INDOORS = 12`)
+- `iMogpFlags` is already stored in every `.vmo` `GroupModel` (0x8 outdoor, 0x2000 indoor), so existing `vmaps/` are reused; no vmap4extractor re-run.
+- `trinitycore-wowf.patch` (cumulative) adds `NAV_AREA_GROUND_INDOORS = 12` (`MMapDefines.h`), records indoor WMO triangle ranges (`indoorTriRanges`, group flag `0x2000 && !0x8`, non-M2) in `TerrainBuilder::loadVMapModel`, and `TileBuilder` promotes walkable non-steep (area 11) triangles of those groups to 12. Poly flag for area 12 is `NAV_GROUND`, so 11 and 12 polys share one query filter and connect at doorways. Steep (10), water (9) and terrain are unchanged.
+- Validate non-destructively: build into `trinity-extract-out/spike-indoors/` (symlinked `maps`, `vmaps`, `dbc`; own `mmaps/`), run `mmaps_generator 0 --tile X,Y` per tile (sequentially: parallel runs race on `0000.mmap`), then `python3 -I probe-indoors.py` (writes `wp52-indoors-report.txt`).
+- Spike result (Map 0, 16 tiles): ground 70,766, indoors 14,565, water 4,348; 1,285 same-tile 11<->12 doorway edges. Note an indoor poly can lie above/below an outdoor one at the same x,y (rooftops, upper floors). Full re-bake is Wave 5C.

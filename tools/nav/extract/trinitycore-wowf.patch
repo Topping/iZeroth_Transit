@@ -1,8 +1,67 @@
+diff --git a/src/common/mmaps_common/Generator/TerrainBuilder.cpp b/src/common/mmaps_common/Generator/TerrainBuilder.cpp
+index 449a5cb7..075325a1 100644
+--- a/src/common/mmaps_common/Generator/TerrainBuilder.cpp
++++ b/src/common/mmaps_common/Generator/TerrainBuilder.cpp
+@@ -617,8 +617,18 @@ namespace MMAP
+             // first handle collision mesh
+             int offset = meshData.solidVerts.size() / 3;
+             transformVertices(it->GetVertices(), meshData.solidVerts, scale, rotation, position);
++            std::size_t firstTri = meshData.solidTris.size() / 3;
+             copyIndices(it->GetTriangles(), meshData.solidTris, offset, isM2);
+ 
++            // WMO group flag: 0x2000 indoor, 0x8 outdoor. Indoor only if indoor set and outdoor clear.
++            uint32 mogpFlags = it->GetMogpFlags();
++            if (!isM2 && (mogpFlags & 0x2000) && !(mogpFlags & 0x8))
++            {
++                std::size_t lastTri = meshData.solidTris.size() / 3;
++                if (lastTri > firstTri)
++                    meshData.indoorTriRanges.emplace_back(uint32(firstTri), uint32(lastTri - firstTri));
++            }
++
+             // now handle liquid data
+             VMAP::WmoLiquid const* liquid = it->GetLiquid();
+             if (liquid && liquid->GetFlagsStorage())
+diff --git a/src/common/mmaps_common/Generator/TerrainBuilder.h b/src/common/mmaps_common/Generator/TerrainBuilder.h
+index a16d1669..681db7ec 100644
+--- a/src/common/mmaps_common/Generator/TerrainBuilder.h
++++ b/src/common/mmaps_common/Generator/TerrainBuilder.h
+@@ -66,6 +66,8 @@ namespace MMAP
+     {
+         std::vector<float> solidVerts;
+         std::vector<int> solidTris;
++        // [firstTriangle, triangleCount] ranges within solidTris belonging to indoor WMO groups
++        std::vector<std::pair<uint32, uint32>> indoorTriRanges;
+ 
+         std::vector<float> liquidVerts;
+         std::vector<int> liquidTris;
 diff --git a/src/common/mmaps_common/Generator/TileBuilder.cpp b/src/common/mmaps_common/Generator/TileBuilder.cpp
-index 31ec90a8..d441cc37 100644
+index 31ec90a8..ce4cc4b9 100644
 --- a/src/common/mmaps_common/Generator/TileBuilder.cpp
 +++ b/src/common/mmaps_common/Generator/TileBuilder.cpp
-@@ -529,13 +529,16 @@ namespace MMAP
+@@ -224,6 +224,11 @@ namespace MMAP
+                 memset(triFlags.get(), NAV_AREA_GROUND_STEEP, tTriCount * sizeof(unsigned char));
+                 rcClearUnwalkableTriangles(&m_rcContext, tileCfg.walkableSlopeAngle, tVerts, tVertCount, tTris, tTriCount, triFlags.get());
+                 rcMarkWalkableTriangles(&m_rcContext, tileCfg.walkableSlopeAngleNotSteep, tVerts, tVertCount, tTris, tTriCount, triFlags.get(), NAV_AREA_GROUND);
++                // promote walkable (non-steep) triangles of indoor WMO groups to NAV_AREA_GROUND_INDOORS
++                for (auto const& [firstTri, triCount] : meshData.indoorTriRanges)
++                    for (uint32 t = firstTri; t < firstTri + triCount && t < uint32(tTriCount); ++t)
++                        if (triFlags[t] == NAV_AREA_GROUND)
++                            triFlags[t] = NAV_AREA_GROUND_INDOORS;
+                 rcRasterizeTriangles(&m_rcContext, tVerts, tVertCount, tTris, triFlags.get(), tTriCount, *tile.solid, config.walkableClimb);
+ 
+                 rcFilterLowHangingWalkableObstacles(&m_rcContext, config.walkableClimb, *tile.solid);
+@@ -331,7 +336,9 @@ namespace MMAP
+         {
+             if (uint8 area = iv.polyMesh->areas[i] & NAV_AREA_ALL_MASK)
+             {
+-                if (area >= NAV_AREA_MIN_VALUE)
++                if (area == NAV_AREA_GROUND_INDOORS)
++                    iv.polyMesh->flags[i] = NAV_GROUND;
++                else if (area >= NAV_AREA_MIN_VALUE)
+                     iv.polyMesh->flags[i] = 1 << (NAV_AREA_MAX_VALUE - area);
+                 else
+                     iv.polyMesh->flags[i] = NAV_GROUND; // TODO: these will be dynamic in future
+@@ -529,13 +536,16 @@ namespace MMAP
          config.walkableSlopeAngle = m_maxWalkableAngle.value_or(55.0f);
          config.walkableSlopeAngleNotSteep = m_maxWalkableAngleNotSteep.value_or(55.0f);
          config.tileSize = tileConfig.VERTEX_PER_TILE;
@@ -22,6 +81,19 @@ index 31ec90a8..d441cc37 100644
          config.minRegionArea = rcSqr(60);
          config.mergeRegionArea = rcSqr(50);
          config.maxSimplificationError = 1.8f;           // eliminates most jagged edges (tiny polygons)
+diff --git a/src/common/mmaps_common/MMapDefines.h b/src/common/mmaps_common/MMapDefines.h
+index 522112eb..a240a185 100644
+--- a/src/common/mmaps_common/MMapDefines.h
++++ b/src/common/mmaps_common/MMapDefines.h
+@@ -58,6 +58,8 @@ enum NavArea
+     NAV_AREA_EMPTY          = 0,
+     // areas 1-60 will be used for destructible areas (currently skipped in vmaps, WMO with flag 1)
+     // ground is the highest value to make recast choose ground over water when merging surfaces very close to each other (shallow water would be walkable)
++    // WMO indoor ground (iZeroth): walkable like ground, tagged for WMO groups with MOGP indoor flag. Shares NAV_GROUND poly flag.
++    NAV_AREA_GROUND_INDOORS = 12,
+     NAV_AREA_GROUND         = 11,
+     NAV_AREA_GROUND_STEEP   = 10,
+     NAV_AREA_WATER          = 9,
 diff --git a/src/tools/extractor_common/ExtractorDB2LoadInfo.h b/src/tools/extractor_common/ExtractorDB2LoadInfo.h
 index 4aff83b9..ffcfcafe 100644
 --- a/src/tools/extractor_common/ExtractorDB2LoadInfo.h
