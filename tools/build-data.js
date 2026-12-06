@@ -225,6 +225,16 @@ function build() {
     }
     walkOut[mapKey] = Array.from(ent.values()).sort((p, q) => (p[0] < q[0] ? -1 : p[0] > q[0] ? 1 : p[1] < q[1] ? -1 : p[1] > q[1] ? 1 : 0));
   }
+  // Terrain-true matrix from tools/nav/hub-matrix.js (Contract 4D), when it has been generated.
+  const hubWalkPath = path.join(CONFIG.outDir, 'hub-walk.json');
+  let hubWalk = null;
+  if (fs.existsSync(hubWalkPath)) {
+    hubWalk = JSON.parse(fs.readFileSync(hubWalkPath, 'utf8'));
+    for (const [mapKey, rows] of Object.entries(hubWalk.walk || {})) walkOut[mapKey] = rows;
+    howCount.navpack = Object.values(hubWalk.walk || {}).reduce((n, r) => n + r.length, 0);
+  } else {
+    report.notes.push('tools/out/hub-walk.json missing: walk matrix is straight line x detour (run tools/nav/hub-matrix.js)');
+  }
   report.walk = { pairs: Object.fromEntries(Object.entries(walkOut).map(([k, v]) => [k, v.length])), how: howCount, hubsWithoutWalkLinks: [], hubJoinDistances: [] };
 
   // ---------------------------------------------------------------- assemble
@@ -233,7 +243,7 @@ function build() {
     meta: {
       frame: 'UnitPosition: x = north, y = west, yards; map = continent/instance id (0 Eastern Kingdoms, 1 Kalimdor, 369 Deeprun Tram own frame, 2991 Zephras Isle)',
       factions: '1 Alliance, 2 Horde, 3 both',
-      walk: 'walk[map] = {from, to, yardsAlliance, yardsHorde}; -1 = no way for that faction or longer than walkMaxYards. Only maps 0 and 1 are listed; hub-to-hub yards are straight line x detour until the Phase 3 navmesh bake; other maps use straight line x detour at run time.',
+      walk: 'walk[map] = {from, to, yardsAlliance, yardsHorde}; -1 = no way for that faction or longer than walkMaxYards. Maps 0, 1 and 2991 are listed with terrain-true yards from the baked nav packs (tools/nav/hub-matrix.js) when tools/out/hub-walk.json exists, else maps 0 and 1 use straight line x detour; other maps use straight line x detour at run time.',
       transports: 'docks in loop order; arrive/depart = seconds into the loop; depart < arrive: the stay wraps over the loop end. Cycle position = (now - epoch) mod period. hub.dock is the 1-based index into docks.',
       sources: 'see Transit/tools/SOURCES.md',
       db2Build: CONFIG.db2Build, walkMaxYards: CONFIG.walkMaxYards, walkDetour: CONFIG.detour,

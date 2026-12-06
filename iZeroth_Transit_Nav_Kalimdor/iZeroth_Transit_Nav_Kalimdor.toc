@@ -1,124 +1,23 @@
 ## Interface: 16001, 120100, 120105, 11509
-## Title: iZeroth: Transit Nav (Kalimdor)
-## Notes: Walking maps of Kalimdor, copied from Polestar_Nav_Kalimdor (Leffe's navigation maps). Loaded on demand.
-## Dependencies: iZeroth_Transit_Nav
-## Author: Polestar authors; Cillian Berragan (Shortest Path Forever); Leffe (navigation maps). Repackaged for iZeroth: Transit.
-## Version: 0.4.3.1
+## Title: iZeroth: Transit — Nav (Kalimdor)
+## Notes: Clean-room MIT navmesh data for iZeroth: Transit
+## Author: Topping
+## Dependencies: iZeroth_Transit
 ## LoadOnDemand: 1
-## X-License: GPL-3.0-or-later
-## X-Source: https://github.com/fitzforge/polestar (addon/Polestar_Nav_Kalimdor 0.4.3.1)
 
-Nav1_1.lua
-Nav1_2.lua
-Nav1_3.lua
-Nav1_4.lua
-Nav1_5.lua
-Nav1_6.lua
-Nav1_7.lua
-Nav1_8.lua
-Nav1_9.lua
-Nav1_10.lua
-Nav1_11.lua
-Nav1_12.lua
-Nav1_13.lua
-Nav1_14.lua
-Nav1_15.lua
-Nav1_16.lua
-Nav1_17.lua
-Nav1_18.lua
-Nav1_19.lua
-Nav1_20.lua
-Nav1_21.lua
-Nav1_22.lua
-Nav1_23.lua
-Nav1_24.lua
-Nav1_25.lua
-Nav1_26.lua
-Nav1_27.lua
-Nav1_28.lua
-Nav1_29.lua
-Nav1_30.lua
-Nav1_31.lua
-Nav1_32.lua
-Nav1_33.lua
-Nav1_34.lua
-Nav1_35.lua
-Nav1_36.lua
-Nav1_37.lua
-Nav1_38.lua
-Nav1_39.lua
-Nav1_40.lua
-Nav1_41.lua
-Nav1_42.lua
-Nav1_43.lua
-Nav1_44.lua
-Nav1_45.lua
-Nav1_46.lua
-Nav1_47.lua
-Nav1_48.lua
-Nav1_49.lua
-Nav1_50.lua
-Region1_0_0.lua
-Region1_10_10.lua
-Region1_10_6.lua
-Region1_10_7.lua
-Region1_10_8.lua
-Region1_10_9.lua
-Region1_11_10.lua
-Region1_11_6.lua
-Region1_11_7.lua
-Region1_11_8.lua
-Region1_11_9.lua
-Region1_12_10.lua
-Region1_12_6.lua
-Region1_12_7.lua
-Region1_12_8.lua
-Region1_12_9.lua
-Region1_13_10.lua
-Region1_13_6.lua
-Region1_13_7.lua
-Region1_13_8.lua
-Region1_13_9.lua
-Region1_1_0.lua
-Region1_2_10.lua
-Region1_2_6.lua
-Region1_2_7.lua
-Region1_2_8.lua
-Region1_2_9.lua
-Region1_3_10.lua
-Region1_3_6.lua
-Region1_3_7.lua
-Region1_3_8.lua
-Region1_3_9.lua
-Region1_4_10.lua
-Region1_4_11.lua
-Region1_4_7.lua
-Region1_4_8.lua
-Region1_4_9.lua
-Region1_5_10.lua
-Region1_5_11.lua
-Region1_5_7.lua
-Region1_5_8.lua
-Region1_5_9.lua
-Region1_6_10.lua
-Region1_6_11.lua
-Region1_6_6.lua
-Region1_6_7.lua
-Region1_6_8.lua
-Region1_6_9.lua
-Region1_7_10.lua
-Region1_7_11.lua
-Region1_7_6.lua
-Region1_7_7.lua
-Region1_7_8.lua
-Region1_7_9.lua
-Region1_8_10.lua
-Region1_8_6.lua
-Region1_8_7.lua
-Region1_8_8.lua
-Region1_8_9.lua
-Region1_9_10.lua
-Region1_9_6.lua
-Region1_9_7.lua
-Region1_9_8.lua
-Region1_9_9.lua
+Map1.lua
+Regions_01.lua
+Regions_02.lua
+Regions_03.lua
+Regions_04.lua
+Regions_05.lua
+Regions_06.lua
+Regions_07.lua
+Regions_08.lua
+Regions_09.lua
+Regions_10.lua
+Regions_11.lua
+Regions_12.lua
+Regions_13.lua
+Regions_14.lua
+Regions_15.lua
