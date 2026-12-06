@@ -11,7 +11,7 @@
 ## Requirements
 
 * **[iZeroth](https://github.com/Topping/iZeroth)** (smartphone shell, shared media, and UI kit)
-* Optional: **AzerothTripview** for live transport timings; **Questie** for quest destinations; **Polestar** (or the bundled LoadOnDemand `iZeroth_Transit_Nav*` addons) for terrain-true walking paths.
+* Optional: **AzerothTripview** for live transport timings; **Questie** for quest destinations; the bundled LoadOnDemand `iZeroth_Transit_Nav_*` continent packs for terrain-true walking paths.
 
 ## Commands
 
@@ -41,4 +41,4 @@ Inputs and data sources are documented in `tools/SOURCES.md`. `tools/route.js` p
 ## License
 
 * `iZeroth_Transit` code is released under the [MIT License](LICENSE).
-* Bundled LoadOnDemand terrain-routing addons (`iZeroth_Transit_Nav`, `iZeroth_Transit_Nav_EK`, `iZeroth_Transit_Nav_Kalimdor`) are repackaged from [Polestar](https://github.com/fitzforge/polestar) / Shortest Path Forever / Leffe's navigation maps and remain licensed under **GPL-3.0-or-later** (see `iZeroth_Transit_Nav/LICENSE` and `iZeroth_Transit_Nav/CREDITS.md`).
+* Bundled LoadOnDemand terrain packs (`iZeroth_Transit_Nav_EK`, `iZeroth_Transit_Nav_Kalimdor`, `iZeroth_Transit_Nav_Zephras`) are clean-room, MIT-licensed, and read by `Core/NavEngine.lua`.

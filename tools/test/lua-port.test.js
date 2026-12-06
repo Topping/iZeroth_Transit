@@ -143,6 +143,8 @@ function globalsOf(toks) {
 }
 
 const SCAN = TOC.slice();
+// TransitNavPacks is created by the LoadOnDemand iZeroth_Transit_Nav_* packs and only read by Core/NavEngine.lua
+const PACK_GLOBALS = new Set(['TransitNavPacks']);
 const FILES = SCAN.map(f => ({ f, src: fs.readFileSync(path.join(ROOT, f), 'utf8') }));
 
 test('every Lua file tokenizes and has balanced blocks and brackets (Lua 5.1 subset)', () => {
@@ -175,7 +177,7 @@ test('globals: only the allowed ones are written; every Transit* global read is 
     }
     for (const [g, line] of reads) if (!writes.has(g)) report.set(g, (report.get(g) || []).concat(f + ':' + line));
   }
-  for (const [g, where] of report) if (/^Transit|^SLASH_TRANSIT/.test(g)) assert.ok(written.has(g), `global ${g} read at ${where[0]} is never defined`);
+  for (const [g, where] of report) if (/^Transit|^SLASH_TRANSIT/.test(g)) assert.ok(written.has(g) || PACK_GLOBALS.has(g), `global ${g} read at ${where[0]} is never defined`);
   // the other globals read are the game's API and Lua's library (listed for the record)
   const others = Array.from(report.keys()).filter(g => !/^Transit/.test(g)).sort();
   assert.ok(others.length > 0);

@@ -182,7 +182,7 @@ local function startSpirit(res, side)
     local map, px, py = State.PlayerPos()
     local l = res.best.legs[1]
     if l and (l.mode == "walk" or l.mode == "ride") and l.from.map == map then
-        -- a terrain path (Polestar) to this leg's end that still fits is kept as it is
+        -- a terrain path to this leg's end that still fits is kept as it is
         if Terrain and Spirit.IsActive() and Terrain.Fits(map, l.to.x, l.to.y, Spirit.offPath) then return true end
         local pts = Router.LegPolyline(TransitGraph, side, l)
         local started = pts and #pts >= 2 and Spirit.Start(pts, map)
