@@ -1,0 +1,24 @@
+{
+  "db2Build": "1.60.1.71309",
+  "regions": [
+    { "id": 1002, "name": "Rut'theran Village (foot of Teldrassil)", "map": 1, "uiMap": 1438, "shoreSplit": 0.84, "side": "south" },
+    { "id": 1001, "name": "Teldrassil and Darnassus (top of the tree)", "map": 1, "uiMap": 1438, "shoreSplit": 0.84, "side": "north" },
+    { "id": 1003, "name": "Sardor Isle (Feathermoon Stronghold)", "map": 1, "x0": -5100.3, "x1": -4150.5, "y0": 3009.2, "y1": 3912.7, "faction": 1 }
+  ],
+  "portals": [
+    { "id": "pt:darnassus", "to": "pt:ruttheran", "name": "Darnassus portal (to Rut'theran Village)", "map": 1, "x": 9947.5, "y": 2630.0, "seconds": 2, "faction": 3, "areaTriggerId": 527 },
+    { "id": "pt:ruttheran", "to": "pt:darnassus", "name": "Rut'theran Village portal (to Darnassus)", "map": 1, "x": 8804.0, "y": 1004.0, "seconds": 2, "faction": 3, "areaTriggerId": null },
+    { "id": "pt:tram-sw",    "to": "pt:tram-sw-in", "name": "Deeprun Tram entrance, Stormwind (Dwarven District)", "map": 0, "x": -8346.5, "y": 514.0, "seconds": 0, "faction": 1, "areaTriggerId": 2173 },
+    { "id": "pt:tram-sw-in", "to": "pt:tram-sw",    "name": "Deeprun Tram, Stormwind end", "map": 369, "x": 80.2, "y": 2490.9, "seconds": 0, "faction": 1, "areaTriggerId": 2171 },
+    { "id": "pt:tram-if",    "to": "pt:tram-if-in", "name": "Deeprun Tram entrance, Ironforge (Tinker Town)", "map": 0, "x": -4840.3, "y": -1330.5, "seconds": 0, "faction": 1, "areaTriggerId": 2175 },
+    { "id": "pt:tram-if-in", "to": "pt:tram-if",    "name": "Deeprun Tram, Ironforge end", "map": 369, "x": -21.0, "y": 31.0, "seconds": 0, "faction": 1, "areaTriggerId": null }
+  ],
+  "inns": [
+    { "name": "Darnassus (Craftsmen's Terrace)", "map": 1, "x": 10128.2, "y": 2227.2, "uiMap": 1457 },
+    { "name": "Stormwind (Trade District)",      "map": 0, "x": -8868.1, "y": 673.5,  "uiMap": 1453 },
+    { "name": "Ironforge (The Commons)",         "map": 0, "x": -4841.0, "y": -859.9, "uiMap": 1455 },
+    { "name": "Orgrimmar (Valley of Strength)",  "map": 1, "x": 1633.1,  "y": -4439.4,"uiMap": 1454 },
+    { "name": "Thunder Bluff",                   "map": 1, "x": -1295.3, "y": 39.7,   "uiMap": 1456 },
+    { "name": "Undercity (Trade Quarter)",       "map": 0, "x": 1633.4,  "y": 226.6,  "uiMap": 1458 }
+  ]
+}
