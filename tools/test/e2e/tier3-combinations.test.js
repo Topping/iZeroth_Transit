@@ -139,7 +139,7 @@ describe('Tier 3 — Cross-Feature Combinations', () => {
     s.assertExists('Transit.MultiRoute.PlanAsync', 'M1 MultiRoute.PlanAsync required');
     s.assertExists('Transit.Nav.FollowMulti', 'M2 Nav.FollowMulti required');
     const t0 = s.now();
-    s.setEpochs({ MH_TH: { e: t0 - 104.307, acc: 5.5 } });
+    s.setEpochs({ MH_TH: { e: t0 - 50, acc: 5.5 } });
     s.exec(`
       __t304 = nil
       Transit.MultiRoute.PlanAsync(${luaVal([A.MH_DOCK, A.TH])}, { mode = "ordered" }, function(p) __t304 = p end)
@@ -161,7 +161,7 @@ describe('Tier 3 — Cross-Feature Combinations', () => {
     // Now pause at Menethil dock with nextDep = T_pause + 10s (acc=5.5 misses at +5.2s)
     s.arriveAtStop(A.MH_DOCK);
     const tPause = s.now();
-    s.setEpochs({ MH_TH: { e: tPause - 104.307, acc: 5.5 } });
+    s.setEpochs({ MH_TH: { e: tPause - 50, acc: 5.5 } });
     s.exec(`
       local t = Transit.Nav.Trip()
       for _, l in ipairs(t.multi.legs[2].it.legs) do

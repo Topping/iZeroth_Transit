@@ -12,11 +12,15 @@ const { newState, ROOT } = require('./lua-harness');
 
 const TOC = fs.readFileSync(path.join(ROOT, 'iZeroth_Transit.toc'), 'utf8').split(/\r?\n/).filter(l => l && !l.startsWith('#')).map(l => l.trim());
 
+function loadAddon(h) {
+  for (const f of TOC) h.file(f);
+}
+
 test('palette -> route sheet -> follow -> pill -> arrival, without Lua errors', () => {
   const h = newState();
   h.file('tools\\test\\wow-mock.lua');
   h.exec('__mock.knowGadgetzan = true');
-  for (const f of TOC) h.file(f);
+  loadAddon(h);
   h.exec(`
     __fire("ADDON_LOADED", "iZeroth_Transit")
     __fire("PLAYER_LOGIN")
@@ -69,6 +73,7 @@ test('palette -> route sheet -> follow -> pill -> arrival, without Lua errors', 
   console.log(`# pill: ${o.pill1.line1} / ${o.pill1.line2} / ring ${o.pill1.ringText} -> ${o.pill2.ringText}; arrive ${o.pill1.arrive}; then "${o.arrived.line1}"`);
   assert.ok(!/error/i.test(log), 'a Lua error was printed:\n' + log);
   assert.ok(o.opened.shown && o.opened.focus, '/transit opens the palette with the edit box focused');
+  assert.deepEqual(o.opened.nearby, ['Flight'], 'POI tiles stay hidden when no POI provider is loaded');
   assert.equal(o.typed.items[0].name, 'Gadgetzan', 'Gadgetzan ranks first');
   assert.ok(o.sheet.shown && !o.sheet.err, 'the route sheet shows a plan: ' + o.sheet.err);
   assert.equal(o.sheet.stops.length, o.sheet.legs.length + 1, 'one stop per leg plus the destination');
@@ -113,12 +118,69 @@ test('static: icon names used in UI Lua exist; every TGA has a valid header and 
   console.log(`# ${names.size} media names referenced, ${tgas.length} TGA files checked`);
 });
 
-test('nearest rest area and mailbox respect Alliance/Horde/Neutral and plan safely', () => {
+test('POI ACL: hides chips & degrades gracefully without provider, and respects faction with Questie adapter', () => {
+  const MOCK_QUESTIE_EK = `
+    -- Extend C_Map.GetWorldPosFromMapPos with an Eastern Kingdoms rect (uiMapID 1415, cont 0)
+    -- so Questie area coords map cleanly onto exact world coordinates.
+    local origWorldPos = C_Map.GetWorldPosFromMapPos
+    C_Map.GetWorldPosFromMapPos = function(id, v)
+      if id == 1415 then
+        return 0, CreateVector2D(4000 - v.y * 20000, 4000 - v.x * 8000)
+      end
+      return origWorldPos(id, v)
+    end
+    local function toPct(wx, wy)
+      return { (4000 - wy) / 8000 * 100, (4000 - wx) / 20000 * 100 }
+    end
+    local npcs = {
+      [1001] = { name = "Southshore Innkeeper", friendlyToFaction = "A",  spawns = { [267] = { toPct(-840, -560) } } },
+      [1002] = { name = "Tarren Mill Innkeeper", friendlyToFaction = "H", spawns = { [267] = { toPct(-10, -930) } } },
+      [1003] = { name = "Dalaran Innkeeper",    friendlyToFaction = "A",  spawns = { [267] = { toPct(260, 280) } } },
+      [1004] = { name = "Booty Bay",            friendlyToFaction = "AH", spawns = { [33]  = { toPct(-14450, 500) } } },
+      [2001] = { name = "Booty Bay Banker",     friendlyToFaction = "AH", spawns = { [33]  = { toPct(-14440, 510) } } },
+      [3001] = { name = "Booty Bay Auctioneer", friendlyToFaction = "AH", spawns = { [33]  = { toPct(-14430, 520) } } },
+      [4001] = { name = "Warrior Trainer",      friendlyToFaction = "AH", spawns = { [33]  = { toPct(-14420, 530) } } },
+      [5001] = { name = "Booty Bay Smith",      friendlyToFaction = "AH", spawns = { [33]  = { toPct(-14410, 540) } } },
+    }
+    local objs = {
+      [9001] = { name = "Southshore Mailbox",  friendlyToFaction = "A",  spawns = { [267] = { toPct(-835, -555) } } },
+      [9002] = { name = "Tarren Mill Mailbox", friendlyToFaction = "H",  spawns = { [267] = { toPct(-15, -925) } } },
+      [9003] = { name = "Dalaran Mailbox",     friendlyToFaction = "A",  spawns = { [267] = { toPct(255, 275) } } },
+      [9004] = { name = "Booty Bay Mailbox",   friendlyToFaction = "AH", spawns = { [33]  = { toPct(-14445, 505) } } },
+    }
+    QuestieLoader = {
+      _modules = {
+        Townsfolk = {
+          townsfolk = {
+            Innkeeper  = { 1001, 1002, 1003, 1004 },
+            Mailbox    = { 9001, 9002, 9003, 9004 },
+            Banker     = { 2001 },
+            Auctioneer = { 3001 },
+            Repair     = { 5001 },
+          },
+          classSpecificTownsfolk = {
+            WARRIOR = { ["Class Trainer"] = { 4001 } },
+          },
+        },
+        QuestieDB = {
+          QueryNPCSingle = function(id, field) return npcs[id] and npcs[id][field] end,
+          QueryObjectSingle = function(id, field) return objs[id] and objs[id][field] end,
+        },
+        ZoneDB = {
+          GetUiMapIdByAreaId = function(self, area)
+            if area == 267 or area == 33 then return 1415 end
+            return nil
+          end,
+        },
+      },
+    }
+  `;
+
   function runSession(faction, script) {
     const h = newState();
     h.file('tools\\test\\wow-mock.lua');
     h.exec(`__mock.faction = "${faction}"`);
-    for (const f of TOC) h.file(f);
+    loadAddon(h);
     h.exec(`
       __fire("ADDON_LOADED", "iZeroth_Transit")
       __fire("PLAYER_LOGIN")
@@ -142,9 +204,27 @@ test('nearest rest area and mailbox respect Alliance/Horde/Neutral and plan safe
     return o;
   }
 
+  // 0. No POI provider loaded: palette hides all 6 POI tiles; /transit rest & /transit mail print friendly notice
+  const noProvider = runSession('Horde', `
+    SlashCmdList.TRANSIT("")
+    __out.palette = Transit.Palette.State()
+    Transit.Palette.Close()
+    SlashCmdList.TRANSIT("rest")
+    SlashCmdList.TRANSIT("mail")
+    __out.sheet = Transit.RouteSheet.State()
+  `);
+  assert.deepEqual(noProvider.palette.nearby, ['Flight']);
+  assert.equal(noProvider.sheet.shown, false);
+  assert.ok(noProvider.log.some(l => /rest area/i.test(l) && /POI provider/i.test(l)), 'friendly notice for /transit rest');
+  assert.ok(noProvider.log.some(l => /mailbox/i.test(l) && /POI provider/i.test(l)), 'friendly notice for /transit mail');
+
   // 1. Horde player standing right inside Southshore (Alliance town): must route to Tarren Mill, NEVER Southshore
-  //    Also check WoW Forever Dalaran (Alliance city) and Booty Bay (Neutral).
+  //    Also check Dalaran (Alliance city), Booty Bay (Neutral), and dynamic 6-category palette chips.
   const horde = runSession('Horde', `
+    ${MOCK_QUESTIE_EK}
+    SlashCmdList.TRANSIT("")
+    __out.palette = Transit.Palette.State()
+    Transit.Palette.Close()
     __mock.inst, __mock.px, __mock.py = 0, -840, -560
     __out.nearSSRest = Transit.Catalog.NearestRestAreas(5)
     __out.nearSSMail = Transit.Catalog.NearestMailboxes(5)
@@ -157,6 +237,7 @@ test('nearest rest area and mailbox respect Alliance/Horde/Neutral and plan safe
     __out.bb = Transit.Catalog.NearestRestAreas(1)[1]
   `);
 
+  assert.deepEqual(horde.palette.nearby, ['Flight', 'Rest', 'Mail', 'Bank', 'Auction', 'Trainer', 'Repair']);
   for (const e of [...horde.nearSSRest, ...horde.nearSSMail]) {
     assert.ok(e.faction === 2 || e.faction === 3, 'Horde got Alliance POI: ' + e.name);
     assert.ok(!/Southshore/i.test(e.name), 'Horde should never get Southshore: ' + e.name);
@@ -173,6 +254,7 @@ test('nearest rest area and mailbox respect Alliance/Horde/Neutral and plan safe
 
   // 2. Alliance player standing right inside Tarren Mill (Horde town): must route to Southshore, NEVER Tarren Mill
   const ally = runSession('Alliance', `
+    ${MOCK_QUESTIE_EK}
     __mock.inst, __mock.px, __mock.py = 0, -10, -930
     __out.nearTMRest = Transit.Catalog.NearestRestAreas(5)
     __out.nearTMMail = Transit.Catalog.NearestMailboxes(5)
@@ -187,8 +269,8 @@ test('nearest rest area and mailbox respect Alliance/Horde/Neutral and plan safe
     assert.ok(!/Tarren Mill/i.test(e.name), 'Alliance should never get Tarren Mill: ' + e.name);
   }
   assert.ok(ally.restSheet.shown && !ally.restSheet.err, ally.restSheet.err);
-  assert.match(ally.restSheet.subtitle, /Southshore|Dalaran|Amisi/i);
+  assert.match(ally.restSheet.subtitle, /Southshore|Dalaran/i);
   assert.ok(ally.mailSheet.shown && !ally.mailSheet.err, ally.mailSheet.err);
-  assert.match(ally.mailSheet.subtitle, /Southshore|Dalaran|Amisi/i);
+  assert.match(ally.mailSheet.subtitle, /Southshore|Dalaran/i);
   assert.equal(ally.bb.name, 'Booty Bay');
 });

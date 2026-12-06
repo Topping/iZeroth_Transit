@@ -1,7 +1,7 @@
 -------------------------------------------------------------------------------
 --  Transit Core/State.lua - shared helpers and the live planner ctx:
 --  faction, class, origin, smooth server time, learned speeds, known flight
---  masters, hearthstone, class teleports and transport epochs (AzerothTripview).
+--  masters, hearthstone, class teleports and transport epochs (Core/Clock.lua).
 --  Every game API call that is not proven on this client goes through WS.Try
 --  (pcall, failure logged once per label).
 -------------------------------------------------------------------------------
@@ -76,8 +76,8 @@ function S.CharDB()
 end
 
 -------------------------------------------------------------------------------
---  Time: server seconds with GetTime's smoothness (as AzerothTripview keeps
---  its clock, so its epochs and our `now` share one time base)
+--  Time: server seconds with GetTime's smoothness (so transport epochs
+--  and our `now` share one time base)
 -------------------------------------------------------------------------------
 local clockOff, lastServer
 function S.TickClock()
@@ -445,7 +445,7 @@ function S.Teleports(now, cls)
 end
 
 -------------------------------------------------------------------------------
---  Transport epochs: Core/Clock.lua (a port of AzerothTripview's timing model)
+--  Transport epochs: Core/Clock.lua (DB2 trajectory timing model)
 --  keeps TransitDB.clock[realm][routeKey] = { e, q, at, src, by, carried? }:
 --    e   server time (S.Now's time base) at which the vessel was at the start
 --        of its loop; cycle = (now - e) % period
@@ -491,5 +491,8 @@ function S.BuildCtx(dest)
     ctx.hearth, info.hearth = S.Hearth(now)
     ctx.teleports, info.teleports = S.Teleports(now, cls)
     ctx.epochs, info.epochCount, info.epochs = S.Epochs(now)
+    ctx.flightTimes = WS.Flight and WS.Flight.LearnedTimes() or {}
+    local ui = S.DB().ui
+    ctx.allowSplitFlights = not (type(ui) == "table" and ui.allowSplitFlights == false)
     return ctx, info
 end

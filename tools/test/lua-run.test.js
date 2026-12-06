@@ -42,8 +42,6 @@ test('Lua planner reproduces every self-test case (within 1 s, same modes)', () 
     assert.equal(r.modes, r.expModes, r.id);
     assert.equal(r.alts, r.expAlts, r.id + ': number of alternatives');
   }
-  const t = h.json('{ last = Transit.WalkNet.last, stats = Transit.WalkNet.stats }');
-  console.log(`# fengari: last field ${t.last.ms.toFixed(0)} ms over ${t.last.nodes} nodes (map ${t.last.map}); ${t.stats.fields} fields, mean ${(t.stats.fieldMs / t.stats.fields).toFixed(0)} ms; parse ${JSON.stringify(t.stats.parseMs)}`);
 });
 
 // seeded PRNG (mulberry32)
@@ -132,8 +130,6 @@ test('all addon files load against a mock WoW API and a simulated session runs w
   assert.ok(/matches several places/.test(log), 'ambiguous names list candidates');
   assert.ok(/no position here/.test(log), 'instances are reported');
   assert.ok(m.db.chars && m.db.chars['Tester-Testrealm'].speeds.run.length > 0, 'run speed sampled');
-  assert.ok(/transport timings: 14 routes \(ride 1, seed 13\)/.test(log), 'clock: one imported ride, the rest seeded from the server clock');
-  assert.equal(m.db.clock.Testrealm.OG_UC.src, 'ride', 'the AzerothTripview ride was imported');
-  assert.notEqual(m.db.clock.Testrealm.OG_GG.by, undefined);
+  assert.ok(/transport timings: no observations yet/.test(log), 'clean-room clock: nothing is seeded, waits are estimated until a ride is observed');
   assert.ok(!m.failures['Clock.Tick'] && !m.failures['Clock.Sample'], 'clock heartbeat ran clean: ' + JSON.stringify(m.failures));
 });

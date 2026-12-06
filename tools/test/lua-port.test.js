@@ -14,7 +14,7 @@ const path = require('path');
 const ROOT = path.join(__dirname, '..', '..');
 const TOC = fs.readFileSync(path.join(ROOT, 'iZeroth_Transit.toc'), 'utf8').split(/\r?\n/).filter(l => l && !l.startsWith('#')).map(l => l.trim());
 const CORE = TOC.filter(f => f.startsWith('Core'));
-const ALLOWED_GLOBALS = new Set(['Transit', 'TransitDB', 'TransitGraph', 'TransitWalkNet', 'TransitSelfTest', 'TransitRoutes', 'SLASH_TRANSIT1', 'SlashCmdList', 'BINDING_HEADER_TRANSIT', 'BINDING_NAME_TRANSIT_OPEN']);
+const ALLOWED_GLOBALS = new Set(['Transit', 'TransitDB', 'TransitGraph', 'TransitZones', 'TransitSelfTest', 'TransitRoutes', 'TransitFlightPaths', 'SLASH_TRANSIT1', 'SlashCmdList', 'BINDING_HEADER_TRANSIT', 'BINDING_NAME_TRANSIT_OPEN']);
 const KEYWORDS = new Set(['and', 'break', 'do', 'else', 'elseif', 'end', 'false', 'for', 'function', 'if', 'in', 'local', 'nil', 'not', 'or', 'repeat', 'return', 'then', 'true', 'until', 'while', 'goto']);
 
 function tokenize(src, file) {
@@ -142,7 +142,8 @@ function globalsOf(toks) {
   return { reads, writes };
 }
 
-const FILES = TOC.map(f => ({ f, src: fs.readFileSync(path.join(ROOT, f), 'utf8') }));
+const SCAN = TOC.slice();
+const FILES = SCAN.map(f => ({ f, src: fs.readFileSync(path.join(ROOT, f), 'utf8') }));
 
 test('every Lua file tokenizes and has balanced blocks and brackets (Lua 5.1 subset)', () => {
   for (const { f, src } of FILES) {

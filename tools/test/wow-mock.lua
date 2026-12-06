@@ -120,7 +120,6 @@ C_Navigation = {
     GetDistance = function() return 28 end,
     GetTargetState = function() return 0 end,
 }
-AzerothTripviewDB = { sync = { Testrealm = { OG_UC = { e = 1700000000, q = 1.5, at = 1700000050, src = "ride" }, OG_GG = { e = 1699999000, q = 4, at = 1700000000, src = "seed", by = "the server clock" } } } }
 
 function __fire(event, ...)
     for _, f in ipairs(__mock.frames) do

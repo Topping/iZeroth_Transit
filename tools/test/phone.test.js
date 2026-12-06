@@ -98,7 +98,7 @@ test('phone mode: transit, departures, map, home, put away, without Lua errors',
   assert.ok(o.hosted && o.palette.shown && !o.palette.focus, 'the Transit app hosts the palette without stealing keyboard focus');
   assert.equal(o.phoneStrata, 'MEDIUM', 'phone uses MEDIUM strata so it sits behind the World Map and system dialogs');
   assert.equal(o.pillStrata, 'MEDIUM', 'collapsed pill uses MEDIUM strata so it sits behind the World Map and system dialogs');
-  assert.deepEqual(o.palette.nearby, ['Flight', 'Rest', 'Mail'], 'Nearby shows icon tiles without capitals or Find a friend');
+  assert.deepEqual(o.palette.nearby, ['Flight'], 'Nearby shows only the flight tile (POI categories stay hidden without a provider such as Questie), no capitals or Find a friend');
   assert.ok(o.palette.shortcuts.some(s => /^Home/.test(s)), 'Home shortcut stays visible');
   assert.ok(!o.palette.chips.some(c => /Thunder Bluff|Undercity|Find a friend/.test(c)), 'no capitals or Find a friend in quick chips');
   assert.equal(o.friendsFromBtn.shown, true, 'tapping header Find a friend icon opens FriendsUI');

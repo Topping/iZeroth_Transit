@@ -1,0 +1,5 @@
+{
+  "db2Build": "1.60.1.71309",
+  "note": "Own flight-time measurements (seconds), keyed 'fp<from>>fp<to>' per direct TaxiPath hop. Empty = every hop uses the DB2 baseline yards / 30 + node delays.",
+  "overrides": {}
+}

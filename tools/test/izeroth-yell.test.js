@@ -8,7 +8,9 @@ const fs = require('fs');
 const path = require('path');
 const { newState, ROOT } = require('./lua-harness');
 
-test('iZeroth + Yell: chat becomes a feed', () => {
+const YELL = path.join(ROOT, '..', 'iZeroth_Yell', 'Yell.lua');
+// The Yell app lives in its own sibling repo; skip when it is not checked out next to this one.
+test('iZeroth + Yell: chat becomes a feed', { skip: !fs.existsSync(YELL) && 'sibling repo ../iZeroth_Yell not present' }, () => {
   const h = newState();
   h.file('tools\\test\\wow-mock.lua');
   for (const f of ['Base.lua', 'Kit.lua', 'Phone.lua', 'Apps.lua']) h.file('..\\iZeroth\\' + f);

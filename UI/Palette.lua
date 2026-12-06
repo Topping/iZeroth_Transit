@@ -148,12 +148,17 @@ end
 local function nearbyActions()
     local out = {
         { label = "Flight", full = "Nearest flight master", icon = "feather", fastest = function() return Cat.NearestFlightMasters(3) end },
-        { label = "Rest", full = "Nearest rest area", icon = "inn", fastest = function() return Cat.NearestRestAreas(5) end },
-        { label = "Mail", full = "Nearest mailbox", icon = "mail", fastest = function() return Cat.NearestMailboxes(5) end },
     }
-    for _, s in ipairs(Cat.Services()) do
-        local svc = s
-        out[#out + 1] = { label = s.short or s.label, full = s.label, icon = s.icon, fastest = function() return Cat.ServiceCandidates(svc, 3) end }
+    local cats = (WS.POI and WS.POI.Categories) and WS.POI.Categories(State.Class()) or Cat.Services()
+    for _, s in ipairs(cats) do
+        local key = s.key
+        local limit = (key == "rest" or key == "mail") and 5 or 3
+        out[#out + 1] = {
+            label = s.short or s.label,
+            full = "Nearest " .. string.lower(s.label),
+            icon = s.icon,
+            fastest = function() return Cat.NearestPOI(key, limit) end,
+        }
     end
     return out
 end
@@ -567,11 +572,10 @@ WS.UI.PlanNearest = function(kind)
     sync()
     local at = P.Anchor()
     P.Close()
-    if kind == "rest" then
-        WS.RouteSheet.PlanFastest("Nearest rest area", function() return Cat.NearestRestAreas(5) end, at)
-    elseif kind == "mail" then
-        WS.RouteSheet.PlanFastest("Nearest mailbox", function() return Cat.NearestMailboxes(5) end, at)
-    end
+    local cat = WS.POI and WS.POI.Category and WS.POI.Category(kind)
+    if not cat then return end
+    local limit = (kind == "rest" or kind == "mail") and 5 or 3
+    WS.RouteSheet.PlanFastest("Nearest " .. string.lower(cat.label), function() return Cat.NearestPOI(kind, limit) end, at)
 end
 
 activate = function(e)

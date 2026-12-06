@@ -89,6 +89,6 @@ function newState(extraPrelude) {
 }
 
 // Data + planner files, in TOC order.
-const PLANNER_FILES = ['Data\\Graph.lua', 'Data\\WalkNet.lua', 'Data\\SelfTest.lua', 'Core\\Heap.lua', 'Core\\WalkNet.lua', 'Core\\Ground.lua', 'Core\\Router.lua'];
+const PLANNER_FILES = ['Data\\Zones.lua', 'Data\\Graph.lua', 'Data\\SelfTest.lua', 'Core\\Heap.lua', 'Core\\Ground.lua', 'Core\\Router.lua'];
 
 module.exports = { newState, PLANNER_FILES, ROOT };

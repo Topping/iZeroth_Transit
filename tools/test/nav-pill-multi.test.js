@@ -157,7 +157,6 @@ function createVM(opts = {}) {
       return list
     end
     Transit.State.RefreshTaxi()
-    AzerothTripviewDB = { sync = { Testrealm = {} } }
     Transit.State.Epochs(Transit.State.Now())
 
     function __drain()
@@ -469,7 +468,7 @@ test('7. Quiet auto-refresh while paused (all 3 triggers + no spam + Mode 2 & fi
   const hA = createVM({ faction: 'Alliance', map: 0, x: A.IF.x, y: A.IF.y });
   hA.exec(`
     local t0 = Transit.State.Now()
-    AzerothTripviewDB = { sync = { Testrealm = { MH_TH = { e = t0 - 104.307, q = 5.5, at = t0, src = "seed" } } } }
+    Transit.Clock.Calibrate("MH_TH", t0 - 50, 5.5, "ride", nil, t0)
     Transit.State.Epochs(t0)
     __f7p = nil
     Transit.MultiRoute.PlanAsync(${luaVal([A.MH_DOCK, A.TH])}, { mode = "ordered" }, function(p) __f7p = p end)
@@ -477,7 +476,7 @@ test('7. Quiet auto-refresh while paused (all 3 triggers + no spam + Mode 2 & fi
     Transit.Nav.FollowMulti(__f7p)
     __arriveAt(${luaVal(A.MH_DOCK)}, 0)
     local tPause = Transit.State.Now()
-    AzerothTripviewDB = { sync = { Testrealm = { MH_TH = { e = tPause - 104.307, q = 5.5, at = tPause, src = "seed" } } } }
+    Transit.Clock.Calibrate("MH_TH", tPause - 50, 5.5, "ride", nil, tPause)
     Transit.State.Epochs(tPause)
     local t = Transit.Nav.Trip()
     for _, l in ipairs(t.multi.legs[2].it.legs) do

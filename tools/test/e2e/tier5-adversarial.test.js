@@ -1117,8 +1117,14 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
     s.drainJobs();
     s.exec(`
-      Transit.Jobs.sliceMs = 0.2
-      Transit.Jobs.askedMs = 0.2
+      -- A single-destination search has no slice checks (no walk net) and finishes inside one resume, so make the
+      -- plan job yield once, like a long search would, to keep it mid-flight.
+      __p1cOrigPlan = Transit.Router.Plan
+      Transit.Router.Plan = function(...)
+        Transit.Router.Plan = __p1cOrigPlan
+        if coroutine.running() then coroutine.yield() end
+        return __p1cOrigPlan(...)
+      end
       Transit.RouteSheet.PlanTo(${luaVal(H.UC)})
       __tick(0.05)
       __p1cMid = { fgBusy = Transit.Jobs.ForegroundBusy(), loading = Transit.RouteSheet.State().loading }
@@ -1126,7 +1132,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       Transit.Jobs.askedMs = 250
     `);
     const p1cMid = s.json('__p1cMid');
-    assert.equal(p1cMid.fgBusy, true, 'P1C PlanTo must be mid-flight before background arrival');
+    assert.equal(p1cMid.fgBusy, true, 'P1C PlanTo must be mid-flight before background arrival ' + JSON.stringify(p1cMid));
     assert.equal(p1cMid.loading, true);
     s.arriveAtStop(H.XR);
     s.drainJobs();

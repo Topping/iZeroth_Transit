@@ -2,11 +2,11 @@
 --  Transit Core/Jobs.lua - time-sliced coroutines, one per frame.
 --  One foreground job (a plan the user asked for, a trip's re-plan) and a queue
 --  of background jobs (travel-time estimates, map polylines). Each frame one
---  coroutine runs for at most sliceMs (the walk-net searches yield through
+--  coroutine runs for at most sliceMs (long searches yield through
 --  Heap.Slice). A background job never runs while a foreground job exists, and
 --  a new foreground job sends a background job in flight back to the start of
 --  the queue (it restarts from scratch later): two searches never interleave,
---  since a map's first-use parse in WalkNet is not re-entrant.
+--  since the planner's per-map state is not re-entrant.
 -------------------------------------------------------------------------------
 local WS = Transit or {}
 Transit = WS

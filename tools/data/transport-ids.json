@@ -2,15 +2,12 @@
   "db2Build": "1.60.1.71309",
   "sources": {
     "boats": "TaxiPath + TaxiPathNode (Delay > 0 stop nodes, NodeIndex order = loop order)",
-    "tram": "TransportAnimation (TransportID with period 143333 ms; dwell frames at each end)"
+    "tram": "TransportAnimation (TimeIndex ms, Pos_* = offsets from the car's spawn point; period = last TimeIndex 143333 ms; dwell = stationary keyframes). Track ends placed in the map-369 frame via AreaTrigger (origin.areaTriggerId, facing 0).",
+    "kinematics": "moveSpeed 30 yd/s, accelRate 1 yd/s^2 (classic moving-object defaults; not in client DB2). Override per route with moveSpeed / accelRate."
   },
-  "unresolved": [
-    { "routeKey": "ZI_DA", "note": "pathId 11398 matches Zephyr Isle (cont 2991) stop at NodeIndex 31; the Eastern Kingdoms stop at NodeIndex 13 (544.8, 424.2, cont 0) has no TaxiNodes name within 150 yd. Confirm which Alliance dock this is." },
-    { "routeKey": "FM_FC", "note": "pathId 303 (TaxiPath 54 -> 24, generic world target) has Delay 30 at NodeIndex 1 and 20 (both at Feathermoon) and Delay 60 at NodeIndex 6 (-4347.8, 2444.4, cont 1). Dock 2 is taken as the NodeIndex 6 stop; the Feralas side is not confirmed by a TaxiNode name." }
-  ],
   "tramCandidates": {
-    "note": "Other TransportAnimation IDs with period 143333 ms that were not mapped (no map/name link in DB2 CSVs available here). Not used by any route.",
-    "transportIds": [176082, 176083, 176084, 176085, 657020, 657021, 657022, 657023, 657024, 657025]
+    "note": "Other TransportAnimation IDs with period 143333 ms. 176080/176085 and 176084/176083 are the lead/rear cars of the TRAM_N / TRAM_S trains; 6570xx repeat the same keyframes (no map/name link in the DB2 CSVs here). Not used by any route.",
+    "transportIds": [176080, 176083, 176084, 176085, 657020, 657021, 657022, 657023, 657024, 657025]
   },
   "routes": {
     "MH_TH": {
@@ -80,8 +77,8 @@
       "faction": 1,
       "vessel": "Feathermoon Ferry",
       "docks": [
-        { "hub": "dk:FM_FC:1", "place": "Feathermoon, Feralas", "stopNodeIndex": 1 },
-        { "hub": "dk:FM_FC:2", "place": "Feralas (lake stop)", "stopNodeIndex": 6 }
+        { "hub": "dk:FM_FC:1", "place": "Feathermoon Stronghold, Sardor Isle", "stopNodeIndex": [20, 1] },
+        { "hub": "dk:FM_FC:2", "place": "Feralas mainland ferry dock", "stopNodeIndex": 6 }
       ]
     },
     "OG_UC": {
@@ -130,7 +127,7 @@
       "faction": 1,
       "vessel": "Skycutter",
       "docks": [
-        { "hub": "dk:ZI_DA:1", "place": "Eastern Kingdoms dock (unnamed, see unresolved)", "stopNodeIndex": 13 },
+        { "hub": "dk:ZI_DA:1", "place": "Dalaran, Alterac Mountains", "stopNodeIndex": 13 },
         { "hub": "dk:ZI_DA:2", "place": "Zephyr Isle", "stopNodeIndex": 31 }
       ]
     },
@@ -138,25 +135,33 @@
       "transportId": 176081,
       "kind": "tram",
       "map": 369,
+      "origin": { "areaTriggerId": 2171, "facing": 0 },
       "faction": 1,
       "vessel": "Deeprun Tram (north track)",
       "twin": "TRAM_S",
       "docks": [
-        { "hub": "dk:TRAM_N:1", "place": "Stormwind end", "timeIndex": 59067 },
-        { "hub": "dk:TRAM_N:2", "place": "Ironforge end", "timeIndex": 129800 }
+        { "hub": "dk:TRAM_N:1", "place": "Ironforge end", "timeIndex": 59067 },
+        { "hub": "dk:TRAM_N:2", "place": "Stormwind end", "timeIndex": 129800 }
       ]
     },
     "TRAM_S": {
-      "transportId": 176080,
+      "transportId": 176082,
       "kind": "tram",
       "map": 369,
+      "origin": { "areaTriggerId": 2166, "facing": 0 },
       "faction": 1,
       "vessel": "Deeprun Tram (south track)",
       "twin": "TRAM_N",
       "docks": [
-        { "hub": "dk:TRAM_S:1", "place": "Stormwind end", "timeIndex": 58633 },
-        { "hub": "dk:TRAM_S:2", "place": "Ironforge end", "timeIndex": 130300 }
+        { "hub": "dk:TRAM_S:1", "place": "Stormwind end", "timeIndex": 59067 },
+        { "hub": "dk:TRAM_S:2", "place": "Ironforge end", "timeIndex": 129800 }
       ]
     }
-  }
+  },
+  "audit": [
+    { "routeKey": "ZI_DA", "note": "Resolved: the NodeIndex 13 stop (544.8, 424.2, map 0) lies in UiMap 1416 Alterac Mountains, 512 yd from TaxiNodes 'Quest Path 11512: 1.60.0 - Dalaran Translocation Path' -> Dalaran (Alterac Mountains)." },
+    { "routeKey": "FM_FC", "note": "Resolved: stop nodes 20 and 1 are the same point (-4197.3, 3286.6, Feathermoon, 7 yd from TaxiNodes 'Transport, Feathermoon - Feralas'); the path ends at node 20 and restarts at node 1, so Delay 30 + 30 is one 60 s dwell spanning the loop wrap (stopNodeIndex [20, 1]). Node 6 (-4347.8, 2444.4) is in UiMap 1444 Feralas on the mainland: the mainland ferry dock." },
+    { "routeKey": "MH_AU", "note": "Verified: exactly 3 stop nodes (Flags & 2, Delay 60) at NodeIndex 7, 20, 34 = Menethil Harbor, Southshore Ferry (116 yd from TaxiNodes 'Southshore Ferry, Hillsbrad'), Auberdine - matches the 3 docks." },
+    { "routeKey": "TRAM_N/TRAM_S", "note": "TransportAnimation 176080/176081/176085 are the three cars of one train (offsets 0 -> -2482 y, starts 0/0.433/0.867 s); 176084/176082/176083 are the three cars of the other train (0 -> +2483 y). The old pair 176081/176080 were two cars of the same train. Each route now uses its train's middle car: TRAM_N = 176081, TRAM_S = 176082. Sign-mirrored offsets imply both trains share facing 0 and spawn at opposite ends: the -y train at the Stormwind end (AreaTrigger 2171, y 2490.9), the +y train at the Ironforge end (AreaTrigger 2166, y 10.5). Track x is approximate (AreaTrigger x, not the rail) until an in-game reading sets origin.x." }
+  ]
 }

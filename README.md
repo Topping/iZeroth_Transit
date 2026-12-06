@@ -33,7 +33,7 @@ Tests run in Node against sibling checkouts of `../iZeroth` (and `../iZeroth_Yel
 
 ```bash
 npm test                 # data checks, JS router tests, Lua static checks, Lua runs in fengari
-npm run build:data       # rebuild Data/Graph.lua, Data/WalkNet.lua, Data/SelfTest.lua
+npm run build:data       # rebuild Data/Graph.lua, Data/Zones.lua, Data/SelfTest.lua
 ```
 
 Inputs and data sources are documented in `tools/SOURCES.md`. `tools/route.js` prints an itinerary from the command line.
