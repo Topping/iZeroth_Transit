@@ -28,5 +28,5 @@ jobs:
               fi
             done < "$toc_file"
           done
-          find Core Data UI iZeroth_Transit_Nav iZeroth_Transit_Nav_EK iZeroth_Transit_Nav_Kalimdor -name '*.lua' -print0 | xargs -0 -n1 luac5.1 -p
+          find Core Data UI iZeroth_Transit_Nav_EK iZeroth_Transit_Nav_Kalimdor iZeroth_Transit_Nav_Zephras -name '*.lua' -print0 | xargs -0 -n1 luac5.1 -p
           echo "All TOC entries and Lua 5.1 chunks verified."

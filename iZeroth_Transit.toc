@@ -24,6 +24,7 @@ Core\ClockSync.lua
 Core\Clock.lua
 Core\Adapters\TripviewClockSync.lua
 Core\Spirit.lua
+Core\NavEngine.lua
 Core\Terrain.lua
 Core\Jobs.lua
 Core\MultiRoute.lua

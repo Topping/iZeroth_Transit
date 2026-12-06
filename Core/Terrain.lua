@@ -1,20 +1,19 @@
 -------------------------------------------------------------------------------
---  Transit Core/Terrain.lua - terrain-true ground paths from Polestar.
---  Polestar_Nav (github.com/fitzforge/polestar, GPL-3.0-or-later; router
---  started from Shortest Path Forever) carries the client's navigation grid
---  and a walking router, published as the global Polestar_NavEngine:
+--  Transit Core/Terrain.lua - terrain-true ground paths from WS.NavEngine.
+--  Core/NavEngine.lua (our clean-room HPA* router over the iZeroth_Transit_Nav_*
+--  continent packs) is called through:
 --    Find(map, {x,y,z}, {x,y,z}, callback(points|nil, cost|reason, job), opts)
+--    FindMany(map, point, targets, callback(costs|nil, reason, job), opts, reverse)
 --    Available(map), Cancel(job)
---  with points in UnitPosition's frame, as ours are. When it is installed the
---  spirit walks its path (round cliffs and water); without it the walk net's.
---  Nothing of Polestar is copied here: it is only called.
+--  with points in UnitPosition's frame, as ours are. Where a pack covers the
+--  map the spirit walks its path (round cliffs and water); elsewhere the walk net's.
 -------------------------------------------------------------------------------
 local WS = Transit or {}
 Transit = WS
 local T = {}
 WS.Terrain = T
 
-local engine, tried
+local engine
 local job, token           -- the search in flight and its validity token
 local led                  -- { map, tx, ty, pts } the path the spirit was last given
 local pending              -- { map, tx, ty } the target being searched
@@ -23,38 +22,15 @@ T.lastYards = nil
 
 local function Engine()
     if engine then return engine end
-    if type(Polestar_NavEngine) ~= "table" and not tried then
-        tried = true
-        -- With Polestar itself running, its own Polestar_Nav is used. Otherwise
-        -- iZeroth_Transit_Nav: the same router and maps, repackaged to load alone.
-        -- Never both: they share global names.
-        local load = (C_AddOns and C_AddOns.LoadAddOn) or LoadAddOn
-        local loaded = (C_AddOns and C_AddOns.IsAddOnLoaded) or IsAddOnLoaded
-        local hasPolestar = false
-        if loaded then
-            local ok, r = pcall(loaded, "Polestar")
-            hasPolestar = ok and r and true or false
-        end
-        if load then
-            if hasPolestar then
-                pcall(load, "Polestar_Nav")
-            else
-                pcall(load, "iZeroth_Transit_Nav")
-            end
-        end
-    end
-    if type(Polestar_NavEngine) == "table" and type(Polestar_NavEngine.Find) == "function" then
-        engine = Polestar_NavEngine
-    end
+    local ne = WS.NavEngine
+    if type(ne) == "table" and type(ne.Find) == "function" then engine = ne end
     return engine
 end
 
 function T.Available(map)
     local e = Engine()
     if not e then return false end
-    local has = e.Available or e.HasData
-    if not has then return true end
-    local ok, r = pcall(has, map)
+    local ok, r = pcall(e.Available, map)
     return ok and r and true or false
 end
 
