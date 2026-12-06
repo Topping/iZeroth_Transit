@@ -19,6 +19,7 @@ SP.offPath = 0                        -- yards from the player to the path
 SP.remaining = nil                    -- yards left along the path
 SP.along = 0                          -- yards walked along the path
 SP.segment = 1                        -- index of the segment the player is on
+SP.hint = nil                         -- "Take <lift>" near an elevator waypoint
 SP.serial = 0                         -- goes up each time the path changes
 
 local function hyp(ax, ay, bx, by) local dx, dy = ax - bx, ay - by; return sqrt(dx * dx + dy * dy) end
@@ -54,7 +55,7 @@ end
 
 function SP.Stop()
     active, poly, cum = false, nil, nil
-    SP.offPath, SP.remaining, SP.along, SP.segment = 0, nil, 0, 1
+    SP.offPath, SP.remaining, SP.along, SP.segment, SP.hint = 0, nil, 0, 1, nil
     SP.serial = SP.serial + 1
 end
 
@@ -67,6 +68,20 @@ function SP.Path()
     return poly, polyMap, cum
 end
 
+-- "Take <label>" while the player is within 40 yards (along the path) of an off-mesh elevator
+-- waypoint, else nil. Waypoints carry kind = "elevator" and label from Core/NavEngine.lua.
+local HINT_YARDS = 40
+function SP.Hint()
+    if not active or not poly then return nil end
+    for i = 1, #poly do
+        local p = poly[i]
+        if p.kind == "elevator" and p.label and cum[i] >= SP.along - 5 and cum[i] - SP.along <= HINT_YARDS then
+            return "Take " .. p.label, i
+        end
+    end
+    return nil
+end
+
 -- called every frame by Main
 function SP.OnUpdate(now)
     if not active or not poly then return end
@@ -77,4 +92,5 @@ function SP.OnUpdate(now)
     local along, off, seg = projectOnPath(pa, pb)
     SP.along, SP.offPath, SP.segment = along, off, seg
     SP.remaining = total - along
+    SP.hint = SP.Hint()
 end
