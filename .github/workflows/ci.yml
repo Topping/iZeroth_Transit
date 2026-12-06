@@ -7,6 +7,7 @@ on:
 
 jobs:
   lint-lua:
+    name: Lua 5.1 syntax and TOC check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,7 +16,10 @@ jobs:
       - name: Verify TOC files and Lua 5.1 syntax
         run: |
           set -euo pipefail
-          for toc_file in *.toc iZeroth_Transit_Nav*/*.toc; do
+          shopt -s nullglob
+          tocs=(iZeroth_Transit.toc iZeroth_Transit_Nav_EK/*.toc iZeroth_Transit_Nav_Kalimdor/*.toc iZeroth_Transit_Nav_Zephras/*.toc)
+          [ "${#tocs[@]}" -eq 4 ] || { echo "Expected 4 TOCs, found ${#tocs[@]}"; exit 1; }
+          for toc_file in "${tocs[@]}"; do
             dir=$(dirname "$toc_file")
             echo "Checking $toc_file..."
             while IFS= read -r line || [ -n "$line" ]; do
@@ -26,7 +30,77 @@ jobs:
                 echo "Missing file referenced in $toc_file: $path"
                 exit 1
               fi
+              case "$path" in
+                *.lua) luac5.1 -p "$path" ;;
+              esac
             done < "$toc_file"
           done
-          find Core Data UI iZeroth_Transit_Nav_EK iZeroth_Transit_Nav_Kalimdor iZeroth_Transit_Nav_Zephras -name '*.lua' -print0 | xargs -0 -n1 luac5.1 -p
+          find Core Core/Adapters Data UI iZeroth_Transit_Nav_EK iZeroth_Transit_Nav_Kalimdor iZeroth_Transit_Nav_Zephras -name '*.lua' -print0 | xargs -0 -n1 luac5.1 -p
           echo "All TOC entries and Lua 5.1 chunks verified."
+
+  clean-room:
+    name: Clean-room hygiene gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enforce clean-room rules
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+          scope=(Core UI Data iZeroth_Transit.toc iZeroth_Transit_Nav_EK iZeroth_Transit_Nav_Kalimdor iZeroth_Transit_Nav_Zephras)
+          [ -f README.md ] && scope+=(README.md)
+          fail=0
+          check() { # description, then grep output (non-empty = violation)
+            if [ -n "$2" ]; then echo "::error::$1"; echo "$2"; fail=1; fi
+          }
+
+          check "Third-party names must not appear in runtime code, TOCs or README" \
+            "$(grep -rnE 'AzerothTripview|Polestar|RXPGuides|ForeverDungeonJournal|WhatsTraining|Shortest Path Forever' "${scope[@]}" || true)"
+
+          check "QuestieDB must only appear in Core/Adapters/QuestiePOI.lua" \
+            "$(grep -rn 'QuestieDB' "${scope[@]}" | grep -v '^Core/Adapters/QuestiePOI.lua:' || true)"
+
+          check "QuestieLoader must only appear in Core/Adapters/QuestiePOI.lua" \
+            "$(grep -rn 'QuestieLoader' "${scope[@]}" | grep -v '^Core/Adapters/QuestiePOI.lua:' || true)"
+
+          check "AzTripview must only appear in Core/Adapters/TripviewClockSync.lua" \
+            "$(grep -rn 'AzTripview' "${scope[@]}" | grep -v '^Core/Adapters/TripviewClockSync.lua:' || true)"
+
+          check "SendAddonMessage is forbidden in Core/Adapters/TripviewClockSync.lua (read-only adapter)" \
+            "$(grep -n 'SendAddonMessage' Core/Adapters/TripviewClockSync.lua || true)"
+
+          check "OptionalDeps is forbidden in TOCs" \
+            "$(grep -rn 'OptionalDeps' ./*.toc iZeroth_Transit_Nav_*/*.toc || true)"
+
+          check "Third-party attribution files must not exist" \
+            "$(find . -path ./.git -prune -o -path ./tools/node_modules -prune -o \( -name 'CREDITS.md' -o -name 'NOTICE-Wayspirit.md' \) -print)"
+
+          if [ "$fail" -ne 0 ]; then exit 1; fi
+          echo "Clean-room hygiene OK."
+
+  node-tests:
+    name: Node tests (standalone)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install tools dependencies
+        run: npm ci --prefix tools
+      - name: Run standalone tests
+        # Excludes suites that need gitignored local inputs (tools/data/db2, tools/out, ../iZeroth):
+        # router, graph, lua-run, multiroute, maps-multi, phone, friends, ui-flow, nav-pill-multi,
+        # routesheet-palette-multi, izeroth-yell, e2e/tier1..5. Those run via `npm run build:data && npm test` locally.
+        run: >
+          node --test
+          tools/test/clock.test.js
+          tools/test/lua-port.test.js
+          tools/test/poi.test.js
+          tools/test/nav-engine.test.js
+          tools/test/nav-pack.test.js
+          tools/test/nav-bake-ek.test.js
+          tools/test/nav-bake-kal.test.js
+          tools/test/nav-bake-zep.test.js
+          tools/test/taxi.test.js
+          tools/test/transports.test.js
