@@ -75,13 +75,24 @@ real('TOC completeness, no Polestar remnants, schema + size budgets', () => {
   assert.ok(/LoadOnDemand:\s*1/.test(toc) && !/GPL/i.test(toc));
   const h = engine();
   const s = h.json(`(function() local p = TransitNavPacks[1]; local n = 0; for _ in pairs(p.regions) do n = n + 1 end
-    return { schema = p.schema, map = p.map, enc = p.encoding, cs = p.cellSize, n = n, coarse = #p.coarse.portals + #p.coarse.edges,
+    local cn = 0; for _ in pairs(p.clusterN or {}) do cn = cn + 1 end
+    local om = {}; for _, o in ipairs(p.offmesh or {}) do om[#om + 1] = o[#o] end
+    return { clusterN = cn, offmesh = om, schema = p.schema, map = p.map, enc = p.encoding, cs = p.cellSize, n = n, coarse = #p.coarse.portals + #p.coarse.edges,
              avail = Transit.NavEngine.Available(1) } end)()`);
-  assert.equal(s.schema, 1); assert.equal(s.map, 1); assert.equal(s.enc, 'b64zlib');
+  assert.equal(s.schema, 2); assert.equal(s.map, 1); assert.equal(s.enc, 'b64zlib');
   assert.ok(s.n > 100, 'regions ' + s.n);
   assert.ok(s.coarse < 500 * 1024, `coarse b64 ${s.coarse} bytes`);
   assert.equal(s.avail, true);
+  assert.ok(s.clusterN > 100, 'adaptive clusterN entries ' + s.clusterN);
+  const om = s.offmesh.map(n => n.toLowerCase().replace(/[^a-z]+/g, '-'));
+  for (const k of ['thunder-bluff-south-lift', 'thunder-bluff-west-lift', 'great-lift']) {
+    assert.ok(om.some(n => n.includes(k)), 'offmesh lift missing: ' + k + ' in ' + om);
+  }
+  const lint = require('child_process').spawnSync('/usr/bin/luac5.1', ['-p', ...files.filter(f => f.endsWith('.lua')).map(f => path.join(DIR, f))]);
+  // luac is only reachable when node runs inside WSL/Linux (a Windows node.exe cannot spawn /usr/bin/luac5.1)
+  if (!lint.error) assert.equal(lint.status, 0, 'luac5.1 -p: ' + lint.stderr);
   let total = 0; for (const f of fs.readdirSync(DIR)) total += fs.statSync(path.join(DIR, f)).size;
+  R.size = { regions: s.n, coarseKB: s.coarse / 1024, packMB: total / 1048576 };
   R.lines.push(`regions=${s.n} coarse_b64_bytes=${s.coarse} cellSize=${s.cs} pack_bytes=${total} (${(total / 1048576).toFixed(2)} MB)`);
 });
 
@@ -124,12 +135,28 @@ real('FindMany from Crossroads reaches every hub and agrees with Find', () => {
   R.lines.push('PASS FindMany forward + reverse from Crossroads to 9 hubs');
 });
 
-real('Thunder Bluff mesa is an elevator-only island (documented navmesh gap)', () => {
-  const r = find(engine(), P.tb, P.bloodhoof);
-  assert.equal(r.n, undefined, 'mesa unexpectedly connected by ground: update the choke-point list');
-  R.lines.push('NOTE Thunder Bluff mesa <-> Mulgore plain: no ground link (elevators are transports, not navmesh)');
+real('Thunder Bluff mesa <-> Bloodhoof Village is connected both ways via the Thunder Bluff Lift', () => {
+  const h = engine();
+  const fw = find(h, P.tb, P.bloodhoof), rv = find(h, P.bloodhoof, P.tb);
+  assert.ok(fw.n >= 2 && fw.c > 0, 'mesa -> Bloodhoof not connected: ' + JSON.stringify(fw));
+  assert.ok(rv.n >= 2 && rv.c > 0, 'Bloodhoof -> mesa not connected: ' + JSON.stringify(rv));
+  R.pass++;
+  R.lines.push(`PASS Thunder Bluff mesa <-> Bloodhoof via lift: ${fw.yards.toFixed(0)} / ${rv.yards.toFixed(0)} yd`);
+});
+
+real('Crossroads faction safety: Alliance avoids / pays for it, Horde and Alliance ghost go straight through', () => {
+  const h = engine();
+  const a = { x: -441 - 330, y: -2596 }, b = { x: -441 + 330, y: -2596 + 20 };
+  const run = (o) => find(h, a, b, o);
+  const horde = run('{profile="Horde"}'), ally = run('{profile="Alliance"}'), ghost = run('{profile="Alliance", ghost=true}');
+  for (const [k, r] of Object.entries({ horde, ally, ghost })) assert.ok(r.n >= 2 && r.c > 0, k + ' no route');
+  assert.ok(ally.c > horde.c * 1.05 || ally.yards > horde.yards * 1.05, `Alliance not penalised: ally ${ally.c}/${ally.yards} horde ${horde.c}/${horde.yards}`);
+  assert.ok(Math.abs(ghost.c - horde.c) <= horde.c * 0.02 + 1, `ghost should ignore hostility: ghost ${ghost.c} horde ${horde.c}`);
+  assert.ok(ghost.c < ally.c || ghost.yards < ally.yards, 'ghost not cheaper than living Alliance');
+  R.pass++;
+  R.lines.push(`PASS Crossroads faction safety: Horde ${horde.yards.toFixed(0)} yd/${horde.c.toFixed(0)}, Alliance ${ally.yards.toFixed(0)} yd/${ally.c.toFixed(0)}, Alliance ghost ${ghost.yards.toFixed(0)} yd/${ghost.c.toFixed(0)}`);
 });
 
 test('write report', { skip: !HAVE || !REPORT }, () => {
-  fs.writeFileSync(REPORT, `WP-3D-KAL Kalimdor bake report\nchoke-point/FindMany passes: ${R.pass}\n` + R.lines.join('\n') + '\n');
+  fs.writeFileSync(REPORT, `WP-5.7-KAL Kalimdor schema-2 bake report\nchoke-point/FindMany passes: ${R.pass}\n` + R.lines.join('\n') + '\n');
 });

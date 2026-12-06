@@ -2,7 +2,7 @@
 // meshindex.js - spatial index over the raw Detour surface triangles (walkable ground + water), in world
 // coordinates. Ground truth for tests/benchmarks: "is there navmesh within r yards of (x, y) at about z?"
 
-const { forEachTri, AREA } = require('./mmtile');
+const { forEachTri, AREA, isNavArea } = require('./mmtile');
 
 class MeshIndex {
   constructor(tiles, bucket = 16) {
@@ -11,7 +11,7 @@ class MeshIndex {
     this.tris = [];
     tiles.forEach((t) => {
       t.polys.forEach((P, pi) => {
-        if (!P.flags || (P.area !== AREA.GROUND && P.area !== AREA.GROUND_STEEP && P.area !== AREA.WATER)) return;
+        if (!P.flags || !isNavArea(P.area)) return;
         const water = P.area === AREA.WATER;
         forEachTri(t, pi, (ax, ay, az, bx, by, bz, cx, cy, cz) => {
           const k = this.tris.length;

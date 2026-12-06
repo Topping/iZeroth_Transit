@@ -545,3 +545,588 @@ test('Lua 5.1 syntax: NavEngine parses and uses no 5.2+ operators', () => {
   const L = lauxlib.luaL_newstate();
   assert.equal(lauxlib.luaL_loadstring(L, to_luastring(src)), lua.LUA_OK, 'loads');
 });
+
+// ===========================================================================
+//  Schema 2: span flags, travel-time profiles, off-mesh links, per-cluster N
+// ===========================================================================
+// World2 is a multi-resolution reference packer for the schema-2 layout documented at the top of
+// Core/NavEngine.lua: each cluster has its own N, terrain is a function of world (x, y) sampled at
+// cell centres, border links follow the CrossCell rule, coarse edges are version 2 (reference
+// FOOT / MOUNTED / WATERWALK columns, flags, variant edges), and off-mesh links ride in `offmesh`.
+const F2 = { ROAD: 1, INDOORS: 2, HOSTILE_A: 4, HOSTILE_H: 8, OFFMESH: 16, DROP_LAND: 32 };
+const EF2 = { INTER: 1, HA: 2, HH: 4, IN: 8, ROAD: 16, ELEV: 32, DROP: 64 };
+
+function crossAxis(c, n, nb) {
+  if (c < 0) return nb - 1;
+  if (c >= n) return 0;
+  if (n === nb) return c;
+  return Math.min(nb - 1, Math.max(0, Math.floor((c + 0.5) * nb / n)));
+}
+
+// travel-time profile, mirrors profileOf() in Core/NavEngine.lua for schema 2
+function prof2(w, opts = {}) {
+  const m = opts.mountSpeed > 0 ? opts.mountSpeed : 1, f = opts.footSpeed > 0 ? opts.footSpeed : 1;
+  const ww = !!opts.waterWalking, roads = opts.preferRoads !== false, drops = opts.allowDrops !== false;
+  const hostBit = opts.ghost ? 0 : opts.profile === 'Alliance' ? F2.HOSTILE_A : opts.profile === 'Horde' ? F2.HOSTILE_H : 0;
+  const hp = opts.hostilePenalty > 0 ? opts.hostilePenalty : 6;
+  const dp = m > f ? (opts.dismountPenalty ?? 10.5) : 0;
+  const swimMul = opts.swimSpeed > 0 ? w.waterCost / opts.swimSpeed : w.waterCost / 0.67;
+  const indoor = (s) => s.surf !== 2 && (s.fl & F2.INDOORS) !== 0;
+  const mul = (s) => {
+    let b;
+    if (s.surf === 2) b = ww ? 1 / m : swimMul;
+    else { b = indoor(s) ? 1 / f : 1 / m; if (roads && !indoor(s) && (s.fl & F2.ROAD)) b *= 0.9; }
+    if (hostBit && (s.fl & hostBit)) b *= hp;
+    return b;
+  };
+  const cmul = (s) => w.climbCost * (indoor(s) ? 1 / f : 1 / m);
+  return { drops, dp, indoor, mul, cmul };
+}
+function isDrop(w, B, dz) { return dz < -w.maxStepDown || ((B.fl & F2.DROP_LAND) !== 0 && dz < -1.1); }
+function step2(w, pf, A, B, hz) {
+  if (!B || B.surf === 0) return null;
+  const dz = B.z - A.z;
+  const drop = isDrop(w, B, dz);
+  if (!pf.drops && drop) return null;
+  const len = Math.sqrt(hz * hz + dz * dz);
+  let c = len * pf.mul(B);
+  if (dz > 0) c += dz * pf.cmul(B);
+  if (pf.dp > 0 && pf.indoor(B) && !pf.indoor(A)) c += pf.dp;
+  return { c, len, drop };
+}
+
+class World2 {
+  constructor({ CX, CY, size = 32, N = 8, terrain = () => [{ z: 0 }], ox = 0, oy = 0, maxStep = 2,
+                waterCost = 1, climbCost = 1, maxStepDown = 6, refMountSpeed = 2 }) {
+    Object.assign(this, { CX, CY, size, ox, oy, maxStep, waterCost, climbCost, maxStepDown, refMountSpeed });
+    const Nf = typeof N === 'function' ? N : () => N;
+    this.cl = [];
+    for (let cy = 0; cy < CY; cy++) for (let cx = 0; cx < CX; cx++) {
+      const n = Nf(cx, cy), cs = size / n, cols = [];
+      for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+        const x = ox + (cx * n + i + 0.5) * cs, y = oy + (cy * n + j + 0.5) * cs;
+        cols.push(terrain(x, y).map(s => ({ z: Math.round(s.z * 4) / 4, surf: s.surf ?? 1, fl: s.fl ?? 0, links: new Array(8).fill(-1) })));
+      }
+      this.cl[cy * CX + cx] = { cx, cy, n, cs, cols };
+    }
+    this.links = [];
+    this.arcs = [];
+  }
+  enc(c, i, j, l) { return ((c * 65536) + (j * this.cl[c].n + i)) * 16 + l; }
+  dec(k) { const l = k % 16, r = (k - l) / 16, c = Math.floor(r / 65536), cell = r % 65536, n = this.cl[c].n; return { c, i: cell % n, j: Math.floor(cell / n), l }; }
+  span(k) { const { c, i, j, l } = this.dec(k); const C = this.cl[c]; return C.cols[j * C.n + i][l]; }
+  cidx(cx, cy) { return (cx < 0 || cy < 0 || cx >= this.CX || cy >= this.CY) ? -1 : cy * this.CX + cx; }
+  neighbor(c, i, j, d) {
+    const C = this.cl[c], n = C.n;
+    const ui = i + DX[d], uj = j + DY[d];
+    if (ui >= 0 && uj >= 0 && ui < n && uj < n) return { c, i: ui, j: uj };
+    const c2 = this.cidx(C.cx + (ui < 0 ? -1 : ui >= n ? 1 : 0), C.cy + (uj < 0 ? -1 : uj >= n ? 1 : 0));
+    if (c2 < 0) return null;
+    const n2 = this.cl[c2].n;
+    return { c: c2, i: crossAxis(ui, n, n2), j: crossAxis(uj, n, n2) };
+  }
+  hz(c, i, j, nb, d) {
+    const A = this.cl[c], B = this.cl[nb.c];
+    if (A.n === B.n) return d % 2 ? A.cs * SQRT2 : A.cs;
+    const dx = ((B.cx * B.n + nb.i) + 0.5) * B.cs - ((A.cx * A.n + i) + 0.5) * A.cs;
+    const dy = ((B.cy * B.n + nb.j) + 0.5) * B.cs - ((A.cy * A.n + j) + 0.5) * A.cs;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+  cand(sp, nb) {
+    if (!nb) return -1;
+    const C = this.cl[nb.c];
+    let best = -1, bd = Infinity;
+    C.cols[nb.j * C.n + nb.i].forEach((t, l) => { const d = Math.abs(t.z - sp.z); if (t.surf !== 0 && d <= this.maxStep && d < bd) { bd = d; best = l; } });
+    return best;
+  }
+  autoLink() {
+    this.cl.forEach((C, c) => {
+      for (let j = 0; j < C.n; j++) for (let i = 0; i < C.n; i++) for (const sp of C.cols[j * C.n + i]) {
+        sp.links.fill(-1);
+        if (sp.surf === 0) continue;
+        for (let d = 0; d < 8; d++) {
+          const t = this.cand(sp, this.neighbor(c, i, j, d));
+          if (t < 0) continue;
+          if (d % 2 === 1 && (this.cand(sp, this.neighbor(c, i, j, (d + 7) % 8)) < 0 || this.cand(sp, this.neighbor(c, i, j, (d + 1) % 8)) < 0)) continue;
+          sp.links[d] = t;
+        }
+      }
+    });
+    return this;
+  }
+  // world point -> { c, i, j } of the cell containing it
+  cellAt(x, y) {
+    const cx = Math.floor((x - this.ox) / this.size), cy = Math.floor((y - this.oy) / this.size);
+    const c = this.cidx(cx, cy), C = this.cl[c];
+    return { c, i: Math.floor((x - this.ox - cx * this.size) / C.cs), j: Math.floor((y - this.oy - cy * this.size) / C.cs) };
+  }
+  keyAt(x, y, l = 0) { const p = this.cellAt(x, y); return this.enc(p.c, p.i, p.j, l); }
+  centre(k) { const { c, i, j } = this.dec(k); const C = this.cl[c]; return { x: this.ox + (C.cx * C.n + i + 0.5) * C.cs, y: this.oy + (C.cy * C.n + j + 0.5) * C.cs }; }
+  // uniform-grid helpers (cs = 4, N = 8 worlds)
+  g(gi, gj) { const C0 = this.cl[0]; return { x: this.ox + (gi + 0.5) * C0.cs, y: this.oy + (gj + 0.5) * C0.cs }; }
+  at(gi, gj, z) { const p = this.g(gi, gj); if (z !== undefined) p.z = z; return p; }
+  key(gi, gj, l = 0) { const p = this.g(gi, gj); return this.keyAt(p.x, p.y, l); }
+  linkStep(k, d, tl) { const { c, i, j, l } = this.dec(k); const C = this.cl[c]; C.cols[j * C.n + i][l].links[d] = tl; return this; }
+  offmesh(ka, kb, { cost, yards, bidir = true, kind = 1, label }) {
+    const pa = Object.assign(this.centre(ka), { z: this.span(ka).z }), pb = Object.assign(this.centre(kb), { z: this.span(kb).z });
+    this.links.push({ ka, kb, pa, pb, cost, yards, bidir, kind, label });
+    this.arcs.push({ from: ka, to: kb, cost, yards, kind });
+    if (bidir) this.arcs.push({ from: kb, to: ka, cost, yards, kind });
+    return this;
+  }
+  edgesOut(k, pf) {
+    const { c, i, j, l } = this.dec(k);
+    const C = this.cl[c], A = C.cols[j * C.n + i][l];
+    const out = [];
+    if (!A || A.surf === 0) return out;
+    for (let d = 0; d < 8; d++) {
+      const tl = A.links[d];
+      if (tl < 0) continue;
+      const nb = this.neighbor(c, i, j, d);
+      if (!nb) continue;
+      const C2 = this.cl[nb.c], B = C2.cols[nb.j * C2.n + nb.i][tl];
+      const st = step2(this, pf, A, B, this.hz(c, i, j, nb, d));
+      if (!st) continue;
+      out.push({ to: this.enc(nb.c, nb.i, nb.j, tl), c: st.c, len: st.len, B, drop: st.drop, cl2: nb.c, link: true });
+    }
+    for (const a of this.arcs) {
+      if (a.from !== k || (a.kind === 2 && !pf.drops)) continue;
+      out.push({ to: a.to, c: a.cost, len: a.yards, cl2: this.dec(a.to).c, drop: a.kind === 2, elev: a.kind === 1 });
+    }
+    return out;
+  }
+  nodes() { const out = []; this.cl.forEach((C, c) => { for (let j = 0; j < C.n; j++) for (let i = 0; i < C.n; i++) C.cols[j * C.n + i].forEach((sp, l) => { if (sp.surf) out.push(this.enc(c, i, j, l)); }); }); return out; }
+  // Dijkstra over spans with a profile; reverse follows edges backwards; cluster restricts; avoid(e) skips edges
+  dijkstra(seeds, opts = {}, { reverse = false, cluster = -1, avoid = null } = {}) {
+    const pf = prof2(this, opts);
+    let adj = (k) => this.edgesOut(k, pf);
+    if (reverse) {
+      const inE = new Map();
+      for (const k of this.nodes()) for (const e of this.edgesOut(k, pf)) {
+        if (!inE.has(e.to)) inE.set(e.to, []);
+        inE.get(e.to).push(Object.assign({}, e, { to: k, cl2: this.dec(k).c }));
+      }
+      adj = (k) => inE.get(k) || [];
+    }
+    const dist = new Map(), yards = new Map(), par = new Map();
+    const heap = [];
+    const push = (c, k) => { heap.push([c, k]); let i = heap.length - 1; while (i > 0) { const p = (i - 1) >> 1; if (heap[p][0] <= heap[i][0]) break; [heap[p], heap[i]] = [heap[i], heap[p]]; i = p; } };
+    const pop = () => { const top = heap[0]; const last = heap.pop(); if (heap.length) { heap[0] = last; let i = 0; for (;;) { const l = 2 * i + 1, r = l + 1; let m = i; if (l < heap.length && heap[l][0] < heap[m][0]) m = l; if (r < heap.length && heap[r][0] < heap[m][0]) m = r; if (m === i) break; [heap[m], heap[i]] = [heap[i], heap[m]]; i = m; } } return top; };
+    const done = new Set();
+    for (const k of seeds) { dist.set(k, 0); yards.set(k, 0); push(0, k); }
+    while (heap.length) {
+      const [g, k] = pop();
+      if (done.has(k)) continue;
+      done.add(k);
+      for (const e of adj(k)) {
+        if (cluster >= 0 && e.cl2 !== cluster) continue;
+        if (avoid && avoid(e)) continue;
+        const ng = g + e.c;
+        if (!dist.has(e.to) || ng < dist.get(e.to)) { dist.set(e.to, ng); yards.set(e.to, yards.get(k) + e.len); par.set(e.to, { from: k, e }); push(ng, e.to); }
+      }
+    }
+    return { dist, yards, par };
+  }
+  pathFlags(R, p, q) {
+    let fl = 0, road = 0, tot = 0, host = 0;
+    for (let k = q; k !== p;) {
+      const { from, e } = R.par.get(k);
+      if (e.B) {
+        if (e.B.fl & F2.HOSTILE_A) fl |= EF2.HA;
+        if (e.B.fl & F2.HOSTILE_H) fl |= EF2.HH;
+        if (e.B.fl & (F2.HOSTILE_A | F2.HOSTILE_H)) host += e.c;
+        if (e.B.surf !== 2 && (e.B.fl & F2.INDOORS)) fl |= EF2.IN;
+        if (e.B.surf !== 2 && !(e.B.fl & F2.INDOORS) && (e.B.fl & F2.ROAD)) road += e.len;
+      }
+      if (e.elev) fl |= EF2.ELEV;
+      if (e.drop) fl |= EF2.DROP;
+      tot += e.len;
+      k = from;
+    }
+    if (tot > 0 && road * 2 >= tot) fl |= EF2.ROAD;
+    return { fl, host };
+  }
+  encode2(map, { hint = true, defaultN = 8, encoding = 'b64zlib', edgesVersion = 2 } = {}) {
+    const enc = (buf) => encoding === 'raw' ? buf : zlib.deflateSync(buf).toString('base64');
+    const REF = [{}, { mountSpeed: this.refMountSpeed }, { waterWalking: true }];
+    const pfs = REF.map(o => prof2(this, o));
+    const cl = (k) => this.dec(k).c;
+    const portalIdx = new Map(), portals = [];
+    const addP = (k) => { if (!portalIdx.has(k)) { portalIdx.set(k, portals.length); portals.push(k); } };
+    for (const k of this.nodes()) for (const e of this.edgesOut(k, pfs[0])) if (e.link && e.cl2 !== cl(k)) { addP(k); addP(e.to); }
+    for (const a of this.arcs) { addP(a.from); addP(a.to); }
+    const edges = [];
+    for (const p of portals) {
+      // inter: one link step across a border
+      const outs = pfs.map(pf => this.edgesOut(p, pf).filter(e => e.link && e.cl2 !== cl(p)));
+      outs[0].forEach((e, x) => {
+        let fl = EF2.INTER;
+        if (e.B.fl & F2.HOSTILE_A) fl |= EF2.HA;
+        if (e.B.fl & F2.HOSTILE_H) fl |= EF2.HH;
+        if (e.B.surf !== 2 && (e.B.fl & F2.INDOORS)) fl |= EF2.IN;
+        if (e.B.surf !== 2 && !(e.B.fl & F2.INDOORS) && (e.B.fl & F2.ROAD)) fl |= EF2.ROAD;
+        if (e.drop) fl |= EF2.DROP;
+        edges.push([portalIdx.get(p), portalIdx.get(e.to), outs[0][x].c, outs[1][x].c, outs[2][x].c, e.len, e.len, e.len,
+          (e.B.fl & (F2.HOSTILE_A | F2.HOSTILE_H)) ? outs[0][x].c : 0, fl]);
+      });
+      // intra: cheapest in-cluster paths per reference profile, plus hostile / drop avoiding variants
+      const home = cl(p);
+      const variants = [[0, null], [EF2.HA, (e) => e.B && (e.B.fl & F2.HOSTILE_A)], [EF2.HH, (e) => e.B && (e.B.fl & F2.HOSTILE_H)], [EF2.DROP, (e) => e.drop]];
+      let baseFl = null;
+      for (const [bit, avoid] of variants) {
+        const R = REF.map(o => this.dijkstra([p], o, { cluster: home, avoid }));
+        const flOf = new Map();
+        for (const q of portals) {
+          if (q === p || cl(q) !== home || !R[0].dist.has(q)) continue;
+          const fl = R.reduce((acc, r) => acc | this.pathFlags(r, p, q).fl, 0);
+          const host = this.pathFlags(R[0], p, q).host;
+          flOf.set(q, fl);
+          if (bit && !((baseFl.get(q) || 0) & bit)) continue;
+          if (bit && (fl & bit)) continue;
+          edges.push([portalIdx.get(p), portalIdx.get(q), R[0].dist.get(q), R[1].dist.get(q), R[2].dist.get(q),
+            R[0].yards.get(q), R[1].yards.get(q), R[2].yards.get(q), host, fl]);
+        }
+        if (!bit) baseFl = flOf;
+      }
+    }
+    const q4 = (v) => Math.round(v * 4);
+    const pb = Buffer.alloc(4 + portals.length * 9);
+    pb.writeUInt8(1, 0); pb.writeUIntLE(portals.length, 1, 3);
+    portals.forEach((k, x) => {
+      const { c, i, j, l } = this.dec(k), C = this.cl[c], o = 4 + x * 9;
+      pb.writeInt16LE(C.cx, o); pb.writeInt16LE(C.cy, o + 2); pb.writeUInt16LE(i, o + 4); pb.writeUInt16LE(j, o + 6); pb.writeUInt8(l, o + 8);
+    });
+    let eb;
+    if (edgesVersion === 2) {
+      eb = Buffer.alloc(4 + edges.length * 28);
+      eb.writeUInt8(2, 0); eb.writeUIntLE(edges.length, 1, 3);
+      edges.forEach((e, x) => {
+        const o = 4 + x * 28;
+        eb.writeUIntLE(e[0], o, 3); eb.writeUIntLE(e[1], o + 3, 3);
+        for (let t = 0; t < 7; t++) eb.writeUIntLE(q4(e[2 + t]), o + 6 + t * 3, 3);
+        eb.writeUInt8(e[9], o + 27);
+      });
+    } else {
+      eb = Buffer.alloc(4 + edges.length * 19);
+      eb.writeUInt8(1, 0); eb.writeUIntLE(edges.length, 1, 3);
+      edges.forEach((e, x) => {
+        const o = 4 + x * 19;
+        eb.writeUIntLE(e[0], o, 3); eb.writeUIntLE(e[1], o + 3, 3);
+        eb.writeUIntLE(q4(e[2]), o + 6, 3); eb.writeUIntLE(q4(e[4]), o + 9, 3);
+        eb.writeUIntLE(q4(e[5]), o + 12, 3); eb.writeUIntLE(q4(e[7]), o + 15, 3);
+        eb.writeUInt8(e[9] & 1, o + 18);
+      });
+    }
+    const omEnds = new Set();
+    for (const a of this.arcs) { omEnds.add(a.from); omEnds.add(a.to); }
+    const regions = {}, clusterN = {};
+    this.cl.forEach((C, c) => {
+      const N = C.n;
+      clusterN[C.cx + ':' + C.cy] = N;
+      const spans = [], colTab = Buffer.alloc(N * N * 4);
+      let maxL = 0;
+      for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+        const list = C.cols[j * N + i];
+        colTab.writeUIntLE(spans.length, (j * N + i) * 4, 3);
+        colTab.writeUInt8(list.length, (j * N + i) * 4 + 3);
+        maxL = Math.max(maxL, list.length);
+        list.forEach((sp, l) => spans.push({ sp, om: omEnds.has(this.enc(c, i, j, l)) }));
+      }
+      if (!spans.length) return;
+      const hdr = Buffer.alloc(8);
+      hdr.writeUInt8(1, 0); hdr.writeUInt16LE(N, 1); hdr.writeUInt8(maxL, 3); hdr.writeUIntLE(spans.length, 4, 3);
+      const sb = Buffer.alloc(spans.length * 8);
+      spans.forEach(({ sp, om }, k) => {
+        const o = k * 8;
+        sb.writeInt16LE(Math.round(sp.z * 4), o); sb.writeUInt8(sp.surf, o + 2); sb.writeUInt8(sp.fl | (om ? F2.OFFMESH : 0), o + 3);
+        for (let d = 0; d < 8; d++) {
+          const nib = sp.links[d] + 1, bo = o + 4 + (d >> 1);
+          sb[bo] = d % 2 ? (sb[bo] | (nib << 4)) : (sb[bo] | nib);
+        }
+      });
+      regions[C.cx + ':' + C.cy] = enc(Buffer.concat([hdr, colTab, sb]));
+    });
+    const offmesh = this.links.map(L => {
+      const a = this.dec(L.ka), b = this.dec(L.kb), A = this.cl[a.c], B = this.cl[b.c];
+      return [A.cx, A.cy, a.i, a.j, a.l, L.pa.x, L.pa.y, L.pa.z, B.cx, B.cy, b.i, b.j, b.l, L.pb.x, L.pb.y, L.pb.z,
+        L.cost, L.yards, L.bidir, L.kind, L.label];
+    });
+    const pack = { schema: 2, build: 'synthetic', map, encoding, clusterSize: this.size, cellSize: this.size / defaultN,
+      originX: this.ox, originY: this.oy, waterCost: this.waterCost, climbCost: this.climbCost, maxStepDown: this.maxStepDown,
+      refMountSpeed: this.refMountSpeed, coarse: { portals: enc(pb), edges: enc(eb) }, regions };
+    if (hint) pack.clusterN = clusterN;
+    if (offmesh.length) pack.offmesh = offmesh;
+    return pack;
+  }
+}
+
+const ref2 = (w, a, b, opts = {}, reverse = false) => {
+  const r = w.dijkstra([a], opts, { reverse });
+  return { c: r.dist.get(b), y: r.yards.get(b) };
+};
+const inRect = (s, x0, x1, y0, y1) => s.x > x0 && s.x < x1 && s.y > y0 && s.y < y1;
+
+// --- worlds (cs = 4 yd, N = 8 unless stated; gi / gj are 4-yd cell indices) ---
+function roadWorld() {
+  return new World2({ CX: 8, CY: 2, terrain: (x, y) => {
+    const gi = Math.floor(x / 4), gj = Math.floor(y / 4);
+    if ((gi <= 2 || gi >= 61) && gj >= 6 && gj <= 10) return [{ z: 0 }];       // start / goal pads
+    if (gj === 6 && gi >= 3 && gi <= 60) return [{ z: 0 }];                     // grass lane (shorter)
+    if (gj === 10 && gi >= 3 && gi <= 60) return [{ z: 0, fl: F2.ROAD }];       // road lane (longer)
+    return [];
+  } }).autoLink();
+}
+function indoorWorld() {
+  return new World2({ CX: 4, CY: 2, terrain: (x, y) => {
+    const gi = Math.floor(x / 4), gj = Math.floor(y / 4);
+    if (gi >= 13 && gi <= 18 && gj >= 6 && gj <= 9) return [{ z: 0, fl: F2.INDOORS }];   // building through the wall
+    if ((gi === 15 || gi === 16) && gj <= 13) return [];                                    // wall, outdoor gap at gj 14..15
+    return [{ z: 0 }];
+  } }).autoLink();
+}
+function hostileWorld() {
+  return new World2({ CX: 5, CY: 3, terrain: (x, y) => {
+    const gi = Math.floor(x / 4), gj = Math.floor(y / 4);
+    return [{ z: 0, fl: (gi >= 14 && gi <= 25 && gj >= 6 && gj <= 17) ? F2.HOSTILE_A : 0 }];
+  } }).autoLink();
+}
+function liftWorld(same) {
+  const w = new World2({ CX: 4, CY: 2, terrain: (x) => (Math.floor(x / 4) >= 16 ? [{ z: 0 }, { z: 80 }] : [{ z: 0 }]) }).autoLink();
+  if (same) w.offmesh(w.key(20, 8, 0), w.key(20, 8, 1), { cost: 30, yards: 80, bidir: true, kind: 1, label: 'Lift' });
+  else w.offmesh(w.key(15, 8, 0), w.key(16, 8, 1), { cost: 30, yards: 80, bidir: true, kind: 1, label: 'Lift' });
+  return w;
+}
+function dropWorld(kind) {
+  const w = new World2({ CX: 4, CY: 2, terrain: (x, y) => {
+    const gi = Math.floor(x / 4), gj = Math.floor(y / 4);
+    if (gi >= 8 && gi <= 23 && gj >= 4 && gj <= 11) return [{ z: 12 }];                    // plateau
+    if (gi >= 3 && gi <= 7 && (gj === 7 || gj === 8)) return [{ z: 2 * (gi - 2) }];        // west ramp
+    if (kind === 'link' && gi === 24 && gj === 7) return [{ z: 0, fl: F2.DROP_LAND }];
+    return [{ z: 0 }];
+  } }).autoLink();
+  if (kind === 'link') w.linkStep(w.key(23, 7), 0, 0);                                      // one-way drop east, across a border
+  else w.offmesh(w.key(23, 7), w.key(25, 7), { cost: 6, yards: 13, bidir: false, kind: 2, label: 'Ledge' });
+  return w;
+}
+function mixedWorld() {
+  // clusters alternate N = 16 (2 yd cells) and N = 8 (4 yd cells); a wall at x 40..44, y < 40
+  return new World2({ CX: 3, CY: 2, N: (cx, cy) => ((cx + cy) % 2 === 0 ? 16 : 8),
+    terrain: (x, y) => (x >= 40 && x < 44 && y < 40 ? [] : [{ z: 0 }]) }).autoLink();
+}
+
+test('schema 2 road preference: takes the road lane, switches to the shorter grass lane without preferRoads', () => {
+  const w = roadWorld();
+  const h = engine({ 600: w.encode2(600) });
+  const a = w.at(1, 7), b = w.at(62, 7);
+  const onLane = (pts, gj) => samples(pts).filter(s => s.x > 4 * 4 && s.x < 60 * 4).every(s => Math.abs(s.y - (gj + 0.5) * 4) < 2.1);
+  const road = find(h, 600, a, b, {});
+  const expR = ref2(w, w.key(1, 7), w.key(62, 7), {});
+  assert.ok(road.pts, String(road.c));
+  near(road.c, expR.c, 1 + expR.c * 0.01, 'road cost = global optimum');
+  assert.ok(onLane(road.pts, 10), 'rides the road lane');
+  assert.ok(road.yards >= expR.y * 0.98 && road.yards <= expR.y + 0.5, `road yards ${road.yards} vs grid ${expR.y}`);
+  assert.ok(road.c < road.yards * 0.98, `road discount lowers cost below yards (${road.c} vs ${road.yards})`);
+  const grass = find(h, 600, a, b, { preferRoads: false });
+  const expG = ref2(w, w.key(1, 7), w.key(62, 7), { preferRoads: false });
+  near(grass.c, expG.c, 1 + expG.c * 0.01, 'grass cost = global optimum');
+  assert.ok(onLane(grass.pts, 6), 'takes the shorter grass lane');
+  assert.ok(grass.yards < road.yards - 10, `${grass.yards} vs ${road.yards}`);
+  const fm = findMany(h, 600, a, [b], {}, false);
+  near(fm.costs[0], expR.c, 1 + expR.c * 0.01, 'FindMany road cost');
+  const fm2 = findMany(h, 600, a, [b], { preferRoads: false }, true);
+  near(fm2.costs[0], ref2(w, w.key(1, 7), w.key(62, 7), { preferRoads: false }, true).c, 1 + expG.c * 0.01, 'FindMany reverse grass cost');
+});
+
+test('schema 2 mounted vs indoors: on foot cuts through the building, mounted rides round outdoors', () => {
+  const w = indoorWorld();
+  const h = engine({ 610: w.encode2(610) });
+  const a = w.at(4, 7), b = w.at(27, 7);
+  const throughHouse = (pts) => samples(pts).some(s => inRect(s, 15 * 4, 17 * 4, 6 * 4, 10 * 4));
+  const foot = find(h, 610, a, b, { mountSpeed: 1 });
+  const expF = ref2(w, w.key(4, 7), w.key(27, 7), {});
+  near(foot.c, expF.c, 1 + expF.c * 0.01, 'foot cost');
+  assert.ok(throughHouse(foot.pts), 'foot path goes through the building');
+  near(foot.yards, 92, 1, 'straight through: 23 cells');
+  const ride = find(h, 610, a, b, { mountSpeed: 2 });
+  const expM = ref2(w, w.key(4, 7), w.key(27, 7), { mountSpeed: 2 });
+  near(ride.c, expM.c, 1 + expM.c * 0.01, 'mounted cost');
+  assert.ok(!throughHouse(ride.pts), 'mounted path avoids the building');
+  assert.ok(ride.pts.some(p => p.y >= 14 * 4), 'rides round through the outdoor gap');
+  assert.ok(ride.yards > foot.yards + 15, `mounted walks farther (${ride.yards}) but faster`);
+  assert.ok(ride.c < foot.c * 0.7, `travel-time cost: ${ride.c} vs ${foot.c}`);
+  // without the remount penalty and with a slow mount the building wins again
+  const slow = find(h, 610, a, b, { mountSpeed: 1.1, dismountPenalty: 0 });
+  assert.ok(throughHouse(slow.pts), 'slow mount, no dismount penalty: through the building');
+});
+
+test('schema 2 faction-safe routing: Alliance skirts a hostile town, Horde and an Alliance ghost walk through', () => {
+  const w = hostileWorld();
+  const h = engine({ 620: w.encode2(620) });
+  const a = w.at(4, 12), b = w.at(35, 12);
+  const inTown = (pts) => samples(pts).some(s => inRect(s, 14 * 4 + 0.5, 26 * 4 - 0.5, 6 * 4 + 0.5, 18 * 4 - 0.5));
+  const ally = find(h, 620, a, b, { profile: 'Alliance' });
+  const expA = ref2(w, w.key(4, 12), w.key(35, 12), { profile: 'Alliance' });
+  assert.ok(ally.pts, String(ally.c));
+  near(ally.c, expA.c, 1 + expA.c * 0.02, 'Alliance cost');
+  assert.ok(!inTown(ally.pts), 'Alliance never enters the hostile town');
+  const horde = find(h, 620, a, b, { profile: 'Horde' });
+  assert.equal(horde.pts.length, 2, 'Horde walks straight through');
+  near(horde.c, 124, 0.5, 'Horde cost = straight yards');
+  const ghost = find(h, 620, a, b, { profile: 'Alliance', ghost: true });
+  assert.equal(ghost.pts.length, 2, 'ghost corpse run ignores hostility');
+  near(ghost.yards, 124, 0.01, 'ghost yards');
+  assert.ok(ally.yards > ghost.yards + 8, `skirts round: ${ally.yards} vs ${ghost.yards}`);
+  // starting inside the town still routes out
+  const out = find(h, 620, w.at(20, 12), b, { profile: 'Alliance' });
+  const expO = ref2(w, w.key(20, 12), w.key(35, 12), { profile: 'Alliance' });
+  assert.ok(out.pts, String(out.c));
+  assert.ok(out.c >= expO.c - 0.5 && out.c <= expO.c * 1.05 + 1, `routes out: ${out.c} vs ${expO.c}`);
+  // FindMany: hostile penalty applies forward and reverse
+  const fm = findMany(h, 620, a, [b, w.at(20, 12)], { profile: 'Alliance' }, false);
+  near(fm.costs[0], expA.c, 1 + expA.c * 0.02, 'FindMany Alliance');
+  const fh = findMany(h, 620, a, [b], { profile: 'Horde' }, true);
+  near(fh.costs[0], 124, 0.5, 'FindMany reverse Horde');
+  // the profile-aware search keeps the <= 2 ms slicing
+  h.exec(`__fakeMs = 0
+    function debugprofilestop() __fakeMs = __fakeMs + 0.01; return __fakeMs end
+    Transit.NavEngine.Configure({ sliceMs = 0.1 })`);
+  const sliced = find(h, 620, a, b, { profile: 'Alliance', mountSpeed: 1.6 });
+  assert.ok(sliced.pts && sliced.frames > 1 && sliced.maxSliceMs <= 0.2, `frames ${sliced.frames}, slice ${sliced.maxSliceMs}`);
+});
+
+for (const same of [false, true]) {
+  test(`schema 2 off-mesh elevator (${same ? 'inside one cluster' : 'across clusters'}): up and down, Find and FindMany`, () => {
+    const w = liftWorld(same);
+    const h = engine({ 630: w.encode2(630) });
+    const lo = w.at(2, 2, 0), hi = w.at(29, 13, 80);
+    const bot = same ? w.at(20, 8) : w.at(15, 8), top = same ? w.at(20, 8) : w.at(16, 8);
+    const kLo = w.key(2, 2, 0), kHi = w.key(29, 13, 1);
+    for (const [from, to, kf, kt, dir] of [[lo, hi, kLo, kHi, 'up'], [hi, lo, kHi, kLo, 'down']]) {
+      const r = find(h, 630, from, to, {});
+      assert.ok(r.pts, `${dir}: ${r.c}`);
+      const exp = ref2(w, kf, kt, {});
+      near(r.c, exp.c, 1 + exp.c * 0.01, `${dir} cost`);
+      const k = r.pts.findIndex(p => p.kind === 'elevator' && !p.arrive);
+      assert.ok(k >= 0 && r.pts[k + 1] && r.pts[k + 1].arrive && r.pts[k + 1].kind === 'elevator', `${dir}: elevator waypoints ${JSON.stringify(r.pts)}`);
+      assert.equal(r.pts[k].label, 'Lift');
+      const [b0, b1] = dir === 'up' ? [bot, top] : [top, bot];
+      assert.deepEqual([r.pts[k].x, r.pts[k].y, r.pts[k].z], [b0.x, b0.y, dir === 'up' ? 0 : 80], `${dir}: boards at the lift`);
+      assert.deepEqual([r.pts[k + 1].x, r.pts[k + 1].y, r.pts[k + 1].z], [b1.x, b1.y, dir === 'up' ? 80 : 0], `${dir}: arrives at the lift`);
+      for (let q = 1; q < r.pts.length; q++) if (!r.pts[q].arrive) noTeleport([r.pts[q - 1], r.pts[q]], 0.5, dir);
+      assert.ok(r.yards >= exp.y * 0.93 && r.yards <= exp.y + 0.5 && r.yards > 80 + Math.hypot(to.x - from.x, to.y - from.y) * 0.9, `${dir} yards ${r.yards} vs grid ${exp.y} (incl. the 80-yd ride)`);
+    }
+    const T = [hi, w.at(29, 13, 0), w.at(18, 3, 80)];
+    const keys = [kHi, w.key(29, 13, 0), w.key(18, 3, 1)];
+    for (const rev of [false, true]) {
+      const fm = findMany(h, 630, lo, T, {}, rev);
+      const r = w.dijkstra([kLo], {}, { reverse: rev });
+      keys.forEach((k, i) => {
+        near(fm.costs[i], r.dist.get(k), 1 + r.dist.get(k) * 0.01, `FindMany ${rev ? 'rev' : 'fwd'} cost ${i}`);
+        near(fm.yards[i], r.yards.get(k), 1 + r.yards.get(k) * 0.01, `FindMany ${rev ? 'rev' : 'fwd'} yards ${i}`);
+      });
+    }
+  });
+}
+
+for (const kind of ['link', 'offmesh']) {
+  test(`schema 2 one-way safe drop (${kind}): forward hops down, reverse and allowDrops = false take the ramp`, () => {
+    const w = dropWorld(kind);
+    const h = engine({ 640: w.encode2(640) });
+    const P = w.at(14, 7, 12), T = w.at(28, 7, 0);
+    const kP = w.key(14, 7), kT = w.key(28, 7);
+    const fwd = find(h, 640, P, T, {});
+    const expF = ref2(w, kP, kT, {});
+    near(fwd.c, expF.c, 1 + expF.c * 0.01, 'forward cost');
+    assert.ok(fwd.yards < 75, `hops down the drop (${fwd.yards} yd)`);
+    if (kind === 'offmesh') assert.ok(fwd.pts.some(p => p.kind === 'drop' && p.label === 'Ledge'), 'drop waypoint tagged');
+    const back = find(h, 640, T, P, {});
+    const expB = ref2(w, kT, kP, {});
+    near(back.c, expB.c, 1 + expB.c * 0.01, 'reverse cost');
+    assert.ok(back.yards > 100, `walks back round by the ramp (${back.yards} yd)`);
+    noTeleport(back.pts, 0.6, 'back');
+    const safe = find(h, 640, P, T, { allowDrops: false });
+    const expS = ref2(w, kP, kT, { allowDrops: false });
+    near(safe.c, expS.c, 1 + expS.c * 0.01, 'no-drop cost');
+    assert.ok(safe.yards > 100, `allowDrops = false takes the ramp (${safe.yards} yd)`);
+    assert.ok(!safe.pts.some(p => p.kind === 'drop'), 'no drop waypoint');
+    noTeleport(safe.pts, 0.6, 'safe');
+    const fm = findMany(h, 640, P, [T], {}, false);
+    const rm = findMany(h, 640, P, [T], {}, true);
+    const nm = findMany(h, 640, P, [T], { allowDrops: false }, false);
+    near(fm.costs[0], expF.c, 1 + expF.c * 0.01, 'FindMany forward');
+    near(rm.costs[0], ref2(w, kP, kT, {}, true).c, 1 + expB.c * 0.01, 'FindMany reverse');
+    near(nm.costs[0], expS.c, 1 + expS.c * 0.01, 'FindMany without drops');
+    assert.ok(rm.costs[0] > fm.costs[0] + 20 && nm.costs[0] > fm.costs[0] + 20, JSON.stringify([fm, rm, nm]));
+  });
+}
+
+for (const hint of [true, false]) {
+  test(`schema 2 adaptive per-cluster N (16 / 8 mixed${hint ? ', clusterN hint' : ', self-healed without hint'}): Find and FindMany cross mismatched borders`, () => {
+    const w = mixedWorld();
+    assert.deepEqual(h0CrossCell(), [[0, 2], [15, 7], [7, 7], [0, 0]], 'CrossCell mapping');
+    const h = engine({ 650: w.encode2(650, { hint, defaultN: 8 }) });
+    const A = { x: 6, y: 10 }, B = { x: 90, y: 20 };
+    const kA = w.keyAt(A.x, A.y), kB = w.keyAt(B.x, B.y);
+    for (const [p, q, kp, kq, dir] of [[A, B, kA, kB, 'east'], [B, A, kB, kA, 'west']]) {
+      const r = find(h, 650, p, q, {});
+      assert.ok(r.pts, `${dir}: ${r.c}`);
+      const exp = ref2(w, kp, kq, {});
+      near(r.c, exp.c, 1 + exp.c * 0.01, `${dir} cost`);
+      assert.ok(r.yards >= exp.y * 0.9 && r.yards <= exp.y + 1, `${dir} yards ${r.yards} vs grid ${exp.y}`);
+      near(r.yards, pathLen(r.pts), 0.5, `${dir} yards = polyline length`);
+      assert.ok(r.pts.some(pt => pt.y >= 40 - 1), `${dir}: goes round the wall`);
+      for (const s of samples(r.pts)) if (s.y < 39.5) assert.ok(s.x <= 40.5 || s.x >= 43.5, `${dir}: crosses the wall at ${s.x},${s.y}`);
+    }
+    // open ground across three mismatched borders: nearly straight
+    const C = { x: 5, y: 50 }, D = { x: 90, y: 58 };
+    const open = find(h, 650, C, D, {});
+    const straight = Math.hypot(D.x - C.x, D.y - C.y);
+    assert.ok(open.yards >= straight - 0.01 && open.yards <= straight * 1.03, `open yards ${open.yards} vs ${straight}`);
+    assert.ok(open.pts.length <= 6, `smoothed across the borders (${open.pts.length} points)`);
+    const T = [B, { x: 50, y: 50 }, { x: 20, y: 60 }, { x: 60, y: 10 }];
+    const keys = T.map(t => w.keyAt(t.x, t.y));
+    for (const rev of [false, true]) {
+      const fm = findMany(h, 650, A, T, {}, rev);
+      const r = w.dijkstra([kA], {}, { reverse: rev });
+      keys.forEach((k, i) => {
+        near(fm.costs[i], r.dist.get(k), 1 + r.dist.get(k) * 0.01, `FindMany ${rev ? 'rev' : 'fwd'} cost ${i}`);
+        near(fm.yards[i], r.yards.get(k), 1 + r.yards.get(k) * 0.01, `FindMany ${rev ? 'rev' : 'fwd'} yards ${i}`);
+      });
+    }
+  });
+}
+function h0CrossCell() {
+  const h = engine({});
+  return h.json('{ { Transit.NavEngine.CrossCell(16, 8, 16, 5) }, { Transit.NavEngine.CrossCell(8, 16, -1, 3) }, { Transit.NavEngine.CrossCell(16, 8, 15, -1) }, { Transit.NavEngine.CrossCell(8, 8, 8, 0) } }');
+}
+
+test('schema 1 backward compatibility: schema-2 opts are inert, speeds scale, schema 2 default = schema 1 cost', () => {
+  const w = wallsWorld();
+  const h = engine({ 100: w.encode(100) });
+  const a = w.at(3, 3), b = w.at(28, 3);
+  const base = find(h, 100, a, b);
+  const inert = find(h, 100, a, b, { profile: 'Alliance', ghost: false, preferRoads: true, allowDrops: true, footSpeed: 1, hostilePenalty: 6, dismountPenalty: 10.5 });
+  assert.deepEqual(inert.pts, base.pts, 'same points');
+  assert.equal(inert.c, base.c, 'same cost');
+  assert.equal(inert.yards, base.yards, 'same yards');
+  const fast = find(h, 100, a, b, { mountSpeed: 2 });
+  near(fast.c, base.c / 2, 0.01, 'mountSpeed 2 halves the dry travel cost');
+  near(fast.yards, base.yards, 0.01, 'yards stay physical');
+  const T = [w.at(28, 3), w.at(2, 22), w.at(26, 10)];
+  assert.deepEqual(findMany(h, 100, a, T, { profile: 'Horde', preferRoads: false }, false), findMany(h, 100, a, T, {}, false));
+  // the same terrain packed as schema 2 (no flags, v2 edges, and v1 edges) gives the same answers
+  const w2 = new World2({ CX: 4, CY: 3, terrain: (x, y) => {
+    const gi = Math.floor(x / 4), gj = Math.floor(y / 4);
+    if (gi === 15 && gj <= 19) return [];
+    if (gi >= 24 && gi <= 28 && gj >= 8 && gj <= 12 && (gi === 24 || gi === 28 || gj === 8 || gj === 12)) return [];
+    return [{ z: 0 }];
+  } }).autoLink();
+  const h2 = engine({ 101: w2.encode2(101), 102: w2.encode2(102, { edgesVersion: 1, hint: false }) });
+  for (const map of [101, 102]) {
+    const r = find(h2, map, a, b);
+    near(r.c, base.c, 0.5, `schema 2 pack ${map}: cost`);
+    near(r.yards, base.yards, 0.5, `schema 2 pack ${map}: yards`);
+    const sealed = find(h2, map, a, w.at(26, 10));
+    assert.equal(sealed.pts, null, 'sealed box still unreachable');
+  }
+});

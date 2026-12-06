@@ -476,6 +476,44 @@ function S.Class()
     return nil
 end
 
+-- Live options for WS.NavEngine.Find / FindMany (schema 1 and 2 packs): the player's faction, ghost
+-- state, outdoor pace (x the 7 yd/s base run), swim pace and the road / ledge settings.
+-- overrides (e.g. { waterWalking = true } or { ghost = true }) win over the live values.
+local BASE_RUN = 7.0
+function S.NavOpts(overrides)
+    local ghost = flag("UnitIsGhost", UnitIsGhost, "player") and true or false
+    local mount = 1.0
+    local cur = WS.Num(flag("GetUnitSpeed", GetUnitSpeed, "player"))
+    local mounted = flag("IsMounted", IsMounted) and true or false
+    local form = flag("GetShapeshiftForm", GetShapeshiftForm)
+    local formed = type(form) == "number" and form > 0
+    if mounted or formed or ghost then
+        local sp = S.Speeds()
+        local v = (mounted and sp.mounted) or (formed and sp.form) or sp.run
+        if cur and cur > v then v = cur end
+        mount = v / BASE_RUN
+    elseif cur and cur > BASE_RUN + 0.5 then
+        mount = cur / BASE_RUN
+    end
+    if mount < 1.0 then mount = 1.0 end
+    local swim = 0.67
+    if flag("IsSwimming", IsSwimming) and cur and cur > 0 then
+        local v = cur / BASE_RUN
+        if v > swim then swim = v end
+    end
+    local ui = S.DB().ui
+    if type(ui) ~= "table" then ui = {} end
+    local o = {
+        profile = S.Faction(), ghost = ghost,
+        mountSpeed = mount, footSpeed = 1.0, swimSpeed = swim,
+        waterWalking = false,
+        preferRoads = ui.preferRoads ~= false,
+        allowDrops = ui.allowDropShortcuts ~= false,
+    }
+    if type(overrides) == "table" then for k, v in pairs(overrides) do o[k] = v end end
+    return o
+end
+
 -- -> ctx, info  (nil, reason when there is no position)
 function S.BuildCtx(dest)
     local map, x, y = S.PlayerPos()

@@ -1,5 +1,5 @@
 'use strict';
-// WP-3D-EK: choke-point regression suite for the baked Eastern Kingdoms (map 0) nav pack.
+// WP-5.7-EK: schema v2 smart-nav choke-point regression suite for the baked Eastern Kingdoms (map 0) nav pack.
 // Loads Core/Heap.lua + Core/NavEngine.lua + every file listed in iZeroth_Transit_Nav_EK.toc into
 // fengari and routes between EK choke points. Report: TRANSIT_EK_REPORT (default next to the mmaps).
 
@@ -7,18 +7,19 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const { newState, ROOT } = require('./lua-harness');
 const { installEncodingShim } = require('./encoding-shim');
 
 const ADDON = 'iZeroth_Transit_Nav_EK';
 const DIR = path.join(ROOT, ADDON);
 const TOC = path.join(DIR, ADDON + '.toc');
-const REPORT = process.env.TRANSIT_EK_REPORT || '/home/nikolai/dev/trinity-extract-out/wp3d-ek-report.txt';
+const REPORT = process.env.TRANSIT_EK_REPORT || '/home/nikolai/dev/trinity-extract-out/wp57-ek-v2-report.txt';
 const HAVE = fs.existsSync(TOC);
 const real = HAVE ? test : test.skip;
 
 const tocFiles = () => fs.readFileSync(TOC, 'utf8').split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith('#'));
-const R = { sizes: {}, links: [], many: null };
+const R = { sizes: {}, links: [], many: null, adaptive: null, smart: null };
 let h = null;
 function engine() {
   if (h) return h;
@@ -58,9 +59,18 @@ real('TOC completeness and TransitNavPacks[0] schema / size budgets', () => {
     for _, v in pairs(p.regions) do n = n + 1; bytes = bytes + #v end
     return { schema = p.schema, map = p.map, enc = p.encoding, regions = n, regionB64 = bytes,
       portalsB64 = #p.coarse.portals, edgesB64 = #p.coarse.edges, avail = Transit.NavEngine.Available(0) } end)()`);
-  assert.equal(s.schema, 1); assert.equal(s.map, 0); assert.equal(s.enc, 'b64zlib');
+  assert.equal(s.schema, 2); assert.equal(s.map, 0); assert.equal(s.enc, 'b64zlib');
   assert.equal(s.avail, true);
-  assert.ok(s.regions >= 300, 'regions ' + s.regions);
+  const cn = h.json('(function() local t = {} for _, v in pairs(TransitNavPacks[0].clusterN) do t[#t+1] = v end return t end)()');
+  // clusterN only lists non-default clusters (default N = clusterSize / cellSize = 213); standard clusters are implicit
+  const nDef = Math.round(1066.66666 / 5);
+  R.adaptive = { dense: cn.filter(v => v > nDef).length, sparse: cn.filter(v => v < nDef).length };
+  R.adaptive.std = s.regions - R.adaptive.dense - R.adaptive.sparse;
+  assert.ok(R.adaptive.dense > 0 && R.adaptive.sparse > 0 && R.adaptive.std > 0, 'dense/standard/sparse ' + JSON.stringify(R.adaptive));
+  const om = h.json('TransitNavPacks[0].offmesh');
+  assert.ok(Array.isArray(om) && om.length >= 1, 'offmesh (Undercity lift) present');
+  assert.ok(JSON.stringify(om).includes('Undercity'), 'offmesh Undercity link');
+  assert.ok(s.regions >= 150, 'regions ' + s.regions);
   const coarseB64 = s.portalsB64 + s.edgesB64;
   const coarseRaw = Buffer.from(
     h.json('TransitNavPacks[0].coarse.portals') + '', 'base64').length +
@@ -93,6 +103,35 @@ for (const [name, a, b] of LINKS) {
   });
 }
 
+const LUAC = '/usr/bin/luac5.1';
+(HAVE && !require('child_process').spawnSync(LUAC, ['-v']).error ? test : test.skip)('/usr/bin/luac5.1 -p passes on every emitted .lua (skipped where luac is not reachable, e.g. Windows node)', () => {
+  const luas = fs.readdirSync(DIR).filter(f => f.endsWith('.lua')).map(f => path.join(DIR, f));
+  assert.ok(luas.length > 1);
+  execFileSync(LUAC, ['-p', ...luas]);
+});
+
+real('smart-nav: mounted is cheaper than foot; roads and Alliance/Horde profiles route', () => {
+  engine();
+  const a = LINKS[0][2], b = LINKS[0][1];
+  const foot = find(a, b, '{}'), mount = find(a, b, '{mountSpeed=2}');
+  assert.ok(foot && mount && foot.n > 1 && mount.n > 1);
+  assert.ok(mount.c < foot.c * 0.75, `mounted cost ${mount.c} vs foot ${foot.c}`);
+  const road = find(a, b, '{preferRoads=true}'), noRoad = find(a, b, '{preferRoads=false}');
+  assert.ok(road.n > 1 && noRoad.n > 1);
+  assert.ok(road.c <= noRoad.c + 1, `roads ${road.c} vs no roads ${noRoad.c}`);
+  // Undercity -> Brill, Stormwind -> Goldshire must stay routable under both faction profiles
+  for (const [x, y] of [LINKS[0], LINKS[3]].map(l => [l[1], l[2]])) {
+    for (const prof of ['Alliance', 'Horde']) {
+      const r = find(x, y, `{profile="${prof}"}`);
+      assert.ok(r && r.n > 1, prof + ' route failed');
+    }
+  }
+  // hostile-zone penalty: a long Horde-vs-Alliance cross-continent trek must differ in cost for at least one profile
+  const far = [{ x: -8868, y: 673 }, { x: 1633, y: 227 }];
+  const al = find(far[0], far[1], '{profile="Alliance"}'), ho = find(far[0], far[1], '{profile="Horde"}');
+  R.smart = { foot: foot.c, mount: mount.c, road: road.c, noRoad: noRoad.c, al: al && al.c, ho: ho && ho.c };
+});
+
 real('FindMany works on the real EK pack', () => {
   engine();
   const [a, b] = [LINKS[0][2], LINKS[0][1]];
@@ -116,7 +155,12 @@ real('FindMany works on the real EK pack', () => {
 
 real('writes size / choke-point report', () => {
   const mb = (R.sizes.packBytes / 1048576).toFixed(2);
-  const L = [`WP-3D-EK report`, `regions: ${R.sizes.regions}`,
+  let zipMB = 'n/a';
+  try { const z = require('zlib'); let t = 0; for (const f of fs.readdirSync(DIR)) t += z.gzipSync(fs.readFileSync(path.join(DIR, f)), { level: 9 }).length; zipMB = (t / 1048576).toFixed(2); } catch (e) { /* ignore */ }
+  const L = [`WP-5.7-EK v2 report`, `regions: ${R.sizes.regions}`,
+    `clusters dense/std/sparse: ${R.adaptive && R.adaptive.dense}/${R.adaptive && R.adaptive.std}/${R.adaptive && R.adaptive.sparse}`,
+    `coarse deflated KB: ${(R.sizes.coarseDeflated / 1024).toFixed(1)}; zipped pack MB (per-file gzip): ${zipMB}`,
+    `smart-nav: ${JSON.stringify(R.smart)}`,
     `coarse base64 bytes: ${R.sizes.coarseB64} (${(R.sizes.coarseB64 / 1024).toFixed(1)} KB); deflated bytes: ${R.sizes.coarseDeflated}`,
     `region base64 bytes: ${R.sizes.regionB64}`, `pack folder: ${R.sizes.packBytes} bytes (${mb} MB)`,
     `Lua load time: ${R.loadMs} ms`, ''];

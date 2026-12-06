@@ -130,6 +130,8 @@ function Nav.Settings()
     if s.allowFriendLoc == nil then s.allowFriendLoc = true end
     if s.allowSplitFlights == nil then s.allowSplitFlights = true end   -- highlight faster land-and-rebook flights
     if s.adHocFlightPill == nil then s.adHocFlightPill = true end       -- pill on flights that are not part of a trip
+    if s.preferRoads == nil then s.preferRoads = true end               -- ground paths favour roads
+    if s.allowDropShortcuts == nil then s.allowDropShortcuts = true end -- ground paths may take safe ledge drops
     return s
 end
 -- the settings as router bans (nil when nothing is switched off); a ghost only walks
@@ -193,7 +195,7 @@ local function startSpirit(res, side)
                     Spirit.Start(tpts, map)
                     if trip.polys then trip.polys[1] = tpts; notify("polys", trip) end
                 end
-            end)
+            end, { ghost = (cur and cur.dest and cur.dest.corpse) and true or nil })
         end
         if started then return true end
     end

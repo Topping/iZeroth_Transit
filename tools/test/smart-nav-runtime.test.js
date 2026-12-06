@@ -1,0 +1,141 @@
+'use strict';
+// WP-5.6: live smart-nav options (State.NavOpts), their forwarding by Terrain into WS.NavEngine,
+// the Spirit elevator hint and the two RouteSheet settings toggles. Fengari + wow-mock.lua.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { newState, ROOT } = require('./lua-harness');
+
+const TOC = fs.readFileSync(path.join(ROOT, 'iZeroth_Transit.toc'), 'utf8').split(/\r?\n/).filter(l => l && !l.startsWith('#')).map(l => l.trim());
+
+function boot() {
+  const h = newState();
+  h.file('tools\\test\\wow-mock.lua');
+  for (const f of TOC) h.file(f);
+  h.exec(`
+    __fire("ADDON_LOADED", "iZeroth_Transit")
+    __fire("PLAYER_LOGIN")
+    __fire("PLAYER_ENTERING_WORLD")
+    for i = 1, 40 do __tick(0.05) end
+  `);
+  return h;
+}
+
+test('State.NavOpts: faction, ghost, pace, swim and settings', () => {
+  const h = boot();
+  const o = h.json(`(function()
+    local S, out = Transit.State, {}
+    __mock.speed = 0
+    __mock.faction = "Alliance"
+    out.ally = S.NavOpts()
+    __mock.faction = "Horde"
+    out.horde = S.NavOpts()
+    IsMounted = function() return true end
+    __mock.speed = 14
+    out.mounted = S.NavOpts()
+    IsMounted = function() return false end
+    __mock.speed = 7
+    out.foot = S.NavOpts()
+    UnitIsGhost = function() return true end
+    out.ghost = S.NavOpts()
+    UnitIsGhost = nil
+    TransitDB.ui.preferRoads = false
+    TransitDB.ui.allowDropShortcuts = false
+    out.off = S.NavOpts()
+    out.over = S.NavOpts({ waterWalking = true, ghost = true })
+    return out
+  end)()`);
+  assert.equal(o.ally.profile, 'Alliance');
+  assert.equal(o.horde.profile, 'Horde');
+  assert.equal(o.ally.ghost, false);
+  assert.equal(o.ally.mountSpeed, 1);
+  assert.equal(o.ally.footSpeed, 1);
+  assert.equal(o.ally.swimSpeed, 0.67);
+  assert.equal(o.ally.preferRoads, true);
+  assert.equal(o.ally.allowDrops, true);
+  assert.equal(o.ally.waterWalking, false);
+  assert.ok(Math.abs(o.mounted.mountSpeed - 2) < 1e-9, 'mounted at 14 yd/s = 2.0');
+  assert.equal(o.foot.mountSpeed, 1);
+  assert.equal(o.ghost.ghost, true);
+  assert.ok(o.ghost.mountSpeed >= 1);
+  assert.equal(o.off.preferRoads, false);
+  assert.equal(o.off.allowDrops, false);
+  assert.equal(o.over.waterWalking, true);
+  assert.equal(o.over.ghost, true);
+});
+
+test('Terrain forwards live opts to NavEngine.Find / FindMany; a changed setting is not served from cache', () => {
+  const h = boot();
+  const o = h.json(`(function()
+    local out = { find = {}, many = {} }
+    local ne = Transit.NavEngine
+    ne.Available = function() return true end
+    ne.Find = function(map, a, b, cb, opts) out.find[#out.find + 1] = opts; return {} end
+    ne.FindMany = function(map, p, t, cb, opts, rev) out.many[#out.many + 1] = opts; return {} end
+    ne.Cancel = function() end
+    local T = Transit.Terrain
+    __mock.faction = "Alliance"
+    T.Lead(0, 1, 1, 50, 50, function() end)
+    T.Lead(0, 1, 1, 50, 50, function() end, { ghost = true })
+    T.PathAsync(0, 1, 1, 90, 90, function() end)
+    TransitDB.ui.preferRoads = false
+    T.PathAsync(0, 1, 1, 90, 90, function() end)
+    T.Costs({ hubs = { { map = 0, x = 10, y = 10 } } }, { origin = { map = 0, x = 1, y = 1 }, dest = { map = 0, x = 80, y = 80 } })
+    return out
+  end)()`);
+  assert.equal(o.find[0].profile, 'Alliance');
+  assert.equal(o.find[0].ghost, false);
+  assert.equal(o.find[0].allowDrops, true);
+  assert.equal(o.find[1].ghost, true, 'corpse run override');
+  assert.equal(o.find[2].preferRoads, true);
+  assert.equal(o.find.length, 4, 'PathAsync re-searches after preferRoads changed');
+  assert.equal(o.find[3].preferRoads, false);
+  assert.ok(o.many.length >= 1);
+  assert.equal(o.many[0].preferRoads, false);
+  assert.equal(o.many[0].profile, 'Alliance');
+});
+
+test('Spirit surfaces "Take <label>" near an elevator waypoint', () => {
+  const h = boot();
+  const o = h.json(`(function()
+    local SP = Transit.Spirit
+    __mock.inst, __mock.px, __mock.py = 1, 0, 0
+    SP.Start({ { x = 0, y = 0 }, { x = 10, y = 0 }, { x = 10, y = 0, kind = "elevator", label = "Thunder Bluff Lift" }, { x = 10, y = 30 } }, 1)
+    local out = { start = SP.Hint() }
+    SP.OnUpdate(100)
+    out.hint = SP.hint
+    SP.Start({ { x = 0, y = 0 }, { x = 200, y = 0 }, { x = 200, y = 0, kind = "elevator", label = "Far Lift" }, { x = 200, y = 30 } }, 1)
+    SP.OnUpdate(200)
+    out.far = SP.hint
+    SP.Stop()
+    out.stopped = SP.hint
+    return out
+  end)()`);
+  assert.equal(o.hint, 'Take Thunder Bluff Lift');
+  assert.ok(o.far == null);
+  assert.ok(o.stopped == null);
+});
+
+test('RouteSheet toggles persist preferRoads / allowDropShortcuts', () => {
+  const h = boot();
+  const o = h.json(`(function()
+    local out = { defaults = { Transit.Nav.Settings().preferRoads, Transit.Nav.Settings().allowDropShortcuts } }
+    Transit.RouteSheet.ToggleSettings()
+    local pop = Transit.RouteSheet.Popover()
+    out.found = pop ~= nil
+    local labels = {}
+    for _, t in ipairs(pop.toggles) do
+      local txt = t.text:GetText()
+      labels[#labels + 1] = txt
+      if txt == "Prefer roads" or txt == "Safe ledge shortcuts" then __script(t, "OnClick") end
+    end
+    out.labels = labels
+    out.after = { TransitDB.ui.preferRoads, TransitDB.ui.allowDropShortcuts }
+    return out
+  end)()`);
+  assert.deepEqual(o.defaults, [true, true]);
+  assert.ok(o.labels.includes('Prefer roads') && o.labels.includes('Safe ledge shortcuts'));
+  assert.deepEqual(o.after, [false, false]);
+});
