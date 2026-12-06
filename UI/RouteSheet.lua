@@ -800,6 +800,8 @@ local function buildPopover()
         K.Toggle(popover, "Route on the minimap", function() return Nav.Settings().minimapRoute end, function(v) Nav.Settings().minimapRoute = v end, pw - 32),
         K.Toggle(popover, "Route to corpse when dead", function() return Nav.Settings().corpseRoute end, function(v) Nav.Settings().corpseRoute = v end, pw - 32),
         K.Toggle(popover, "Suggest land & re-book flights", function() return Nav.Settings().allowSplitFlights end, function(v) Nav.Settings().allowSplitFlights = v; settingsChanged() end, pw - 32),
+        K.Toggle(popover, "Prefer roads", function() return Nav.Settings().preferRoads end, function(v) Nav.Settings().preferRoads = v; settingsChanged() end, pw - 32),
+        K.Toggle(popover, "Safe ledge shortcuts", function() return Nav.Settings().allowDropShortcuts end, function(v) Nav.Settings().allowDropShortcuts = v; settingsChanged() end, pw - 32),
         K.Toggle(popover, "Flight pill outside a trip", function() return Nav.Settings().adHocFlightPill end, function(v) Nav.Settings().adHocFlightPill = v end, pw - 32),
         K.Toggle(popover, "Phone (iZeroth)", function() return WS.Phone ~= nil and WS.Phone.ModeOn() end, function(v)
             popover:Hide()
@@ -820,6 +822,7 @@ function S.RefreshPopover()
     popover.stop:SetShown(active)
     popover:SetHeight(-(popover.baseY - (active and 32 + 16 or 0)) + 8)
 end
+function S.Popover() return popover end      -- the settings popover (tests)
 function S.ToggleSettings()
     if not popover then buildPopover() end
     if popover:IsShown() then popover:Hide(); return end

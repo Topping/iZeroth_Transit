@@ -67,10 +67,24 @@ function T.LedPath(map, tx, ty)
     return nil
 end
 
-local function side()
+-- the live movement / settings options for the router (Core/State.lua NavOpts)
+local function navOpts(extra)
+    local S = WS.State
+    if S and S.NavOpts then
+        local ok, o = pcall(S.NavOpts, extra)
+        if ok and type(o) == "table" then return o end
+    end
     local s = UnitFactionGroup and UnitFactionGroup("player") or nil
-    if s == "Alliance" or s == "Horde" then return s end
-    return nil
+    if s ~= "Alliance" and s ~= "Horde" then s = nil end
+    local o = { waterWalking = false, profile = s }
+    if type(extra) == "table" then for k, v in pairs(extra) do o[k] = v end end
+    return o
+end
+
+-- cache signature of the options that change a path
+local function sig(o)
+    return table.concat({ tostring(o.profile), o.ghost and "g" or "l", string.format("%.2f", o.mountSpeed or 1),
+        string.format("%.2f", o.swimSpeed or 0), o.preferRoads and "r" or "n", o.allowDrops and "d" or "n" }, ",")
 end
 
 local function toPoints(points)
@@ -78,7 +92,7 @@ local function toPoints(points)
     for i = 1, #points do
         local p = points[i]
         if type(p) == "table" and type(p.x) == "number" and type(p.y) == "number" then
-            pts[#pts + 1] = { x = p.x, y = p.y }
+            pts[#pts + 1] = { x = p.x, y = p.y, kind = p.kind, label = p.label }
         end
     end
     return pts
@@ -94,7 +108,8 @@ local function r4(v) return floor(v / 4 + 0.5) end
 -- cb(points) now when cached, later when found; nothing when there is no walk.
 function T.PathAsync(map, fx, fy, tx, ty, cb)
     if not T.Available(map) then return false end
-    local key = map .. "|" .. r4(fx) .. "|" .. r4(fy) .. "|" .. r4(tx) .. "|" .. r4(ty)
+    local o = navOpts()
+    local key = sig(o) .. "|" .. map .. "|" .. r4(fx) .. "|" .. r4(fy) .. "|" .. r4(tx) .. "|" .. r4(ty)
     local c = pathCache[key]
     if c then
         if c.pts then cb(c.pts) elseif c.waiting then c.waiting[#c.waiting + 1] = cb end
@@ -112,7 +127,7 @@ function T.PathAsync(map, fx, fy, tx, ty, cb)
         if #pts < 2 then return end
         c.pts = pts
         for _, fn in ipairs(waiting or {}) do pcall(fn, pts) end
-    end, { waterWalking = false, profile = side() })
+    end, o)
     if not ok then pathCache[key] = nil end
     return ok
 end
@@ -154,7 +169,8 @@ end
 local function tkey(p) return r4(p.x) .. ":" .. r4(p.y) end
 
 local function batch(map, point, targets, reverse)
-    local key = map .. "|" .. r15(point.x) .. "|" .. r15(point.y) .. (reverse and "|to" or "|from")
+    local o = navOpts()
+    local key = sig(o) .. "|" .. map .. "|" .. r15(point.x) .. "|" .. r15(point.y) .. (reverse and "|to" or "|from")
     local b = batches[key]
     if b then
         -- targets this batch never asked for (the destination changes) go in a second one
@@ -186,7 +202,7 @@ local function batch(map, point, targets, reverse)
             local y = type(yards) == "table" and yards[i] or nil
             if costs[i] and type(y) == "number" and y >= 0 then b.yards[tkey(t)] = y end
         end
-    end, { waterWalking = false, profile = side() }, reverse and true or false)
+    end, o, reverse and true or false)
     if not ok then b.open = b.open - 1
     elseif type(started) == "table" then b.jobs[#b.jobs + 1] = started end
     return b
@@ -240,14 +256,12 @@ end
 
 -- Ask for the walk from (fx, fy) to (tx, ty); cb(points {{x=,y=},...}) once found.
 -- Returns true when a search was started.
-function T.Lead(map, fx, fy, tx, ty, cb)
+function T.Lead(map, fx, fy, tx, ty, cb, opts)
     if not T.Available(map) then return false end
     T.Cancel()
     local mine = {}
     token = mine
     pending = { map = map, tx = tx, ty = ty }
-    local side = UnitFactionGroup and UnitFactionGroup("player") or nil
-    if side ~= "Alliance" and side ~= "Horde" then side = nil end
     local ok, j = pcall(engine.Find, map, { x = fx, y = fy }, { x = tx, y = ty }, function(points, cost, jb)
         if token ~= mine then return end
         job, token, pending = nil, nil, nil
@@ -255,20 +269,14 @@ function T.Lead(map, fx, fy, tx, ty, cb)
             T.lastReason = tostring(cost)
             return
         end
-        local pts = {}
-        for i = 1, #points do
-            local p = points[i]
-            if type(p) == "table" and type(p.x) == "number" and type(p.y) == "number" then
-                pts[#pts + 1] = { x = p.x, y = p.y }
-            end
-        end
+        local pts = toPoints(points)
         if #pts < 2 then T.lastReason = "empty path"; return end
         T.lastReason = nil
         T.lastYards = type(jb) == "table" and type(jb.yards) == "number" and jb.yards or nil
         led = { map = map, tx = tx, ty = ty, pts = pts }
         local okCb, err = pcall(cb, pts)
         if not okCb then T.lastReason = "callback: " .. tostring(err) end
-    end, { waterWalking = false, profile = side })
+    end, navOpts(opts))
     if not ok then
         T.lastReason = "Find failed: " .. tostring(j)
         token, pending = nil, nil
