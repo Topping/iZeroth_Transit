@@ -1,0 +1,23 @@
+# Road/cobble texture FileDataIDs (MDID entries of wowf 1.60.1.71309 *_tex0.adt; they reference the "_s" file of each pair).
+# Names resolved via wago_search_files. Only explicitly road/cobblestone-named tileset textures; plain dirt/rock/grass excluded.
+186839 tileset/ashenvale/ashenvaleroad_s
+186883 tileset/ashzara/ashzararoad_s
+186918 tileset/barrens/barrensroad01_s
+186975 tileset/darkshore/darkshoreroad_s
+187035 tileset/durotar/durotarroad_s
+187066 tileset/duskwallow marsh/duskwallowstoneroad_s
+187073 tileset/duskwood/duskwoodcobblestone2_s
+187074 tileset/duskwood/duskwoodcobblestone_s
+187100 tileset/elwynn/elwynncobblestonebase_s
+187104 tileset/elwynn/elwynncobblestonedock_s
+188478 tileset/felwood/felwoodroad_s
+188508 tileset/feralas/feralasroad_s
+188584 tileset/kalidar/kalidardarnroad_s
+188598 tileset/kalidar/kalidarroad_s
+188796 tileset/silverpine/silverpineroad_s
+188818 tileset/stranglethorn/stranglethorncobblestoneroad_s
+188911 tileset/the blasted lands/blastedlandsroad_s
+188936 tileset/thousandneedles/thousandneedlesroad_s
+188982 tileset/westwood/westfallcobblestonebase_s
+329441 tileset/barrens/barrensroad02_s
+397422 tileset/silverpine/silverpinenewroad_s
