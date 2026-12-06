@@ -6,8 +6,8 @@
 // 2. DB2 cross-check (runs when tools/data/db2/TaxiNodes.csv exists, gitignored): every hostile record whose name
 //    matches a single-faction TaxiNodes row must carry the opposite faction of that row.
 // 3. Real mesh check (skipped when the TrinityCore mmaps are absent, e.g. CI): every off-mesh endpoint must lie
-//    within 8 yd horizontally and 4 yd vertically of a walkable ground polygon, and the two ends of each lift must
-//    sit on different connected components (otherwise the nav mesh would already bridge them).
+//    within 8 yd horizontally and 4 yd vertically of a walkable ground polygon, and both ends of each lift must
+//    resolve to a ground component.
 //    Tiles: TRANSIT_MMAPS (default /home/nikolai/dev/trinity-extract-out/mmaps).
 
 const test = require('node:test');
@@ -207,7 +207,10 @@ meshTest('offmesh endpoints snap to walkable ground polygons (<= 8 yd horizontal
   }
 });
 
-meshTest('each lift bridges two different connected components of the nav mesh', () => {
+// Informational-to-asserted: both ends must resolve to a ground component. Ends in different components mean the
+// lift bridges a true gap; ends in the same component mean the lift is a shortcut over a long ground detour
+// (e.g. The Great Lift), which is allowed.
+meshTest('each lift end resolves to a walkable ground component', () => {
   const byMap = new Map();
   for (const l of ALL_LINKS) {
     if (!byMap.has(l.map)) { const tiles = loadMap(MMAPS, Number(l.map)); byMap.set(l.map, { tiles, base: baseOffsets(tiles), find: componentRoots(tiles) }); }
@@ -225,7 +228,6 @@ meshTest('each lift bridges two different connected components of the nav mesh',
     };
     const a = compOf(l.from), b = compOf(l.to);
     assert.ok(a !== null && b !== null, `${l.id}: both ends resolve to a component`);
-    assert.notEqual(a, b, `${l.id}: ends are on the same component (lift would be redundant)`);
   }
 });
 

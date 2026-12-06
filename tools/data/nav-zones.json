@@ -404,6 +404,24 @@
           "y": -22.8,
           "z": 146.5
         }
+      },
+      {
+        "id": "great-lift",
+        "label": "The Great Lift (Thousand Needles to Southern Barrens)",
+        "kind": "elevator",
+        "bidir": true,
+        "costSec": 25,
+        "yards": 135.2,
+        "from": {
+          "x": -4663,
+          "y": -1831.3,
+          "z": -49.3
+        },
+        "to": {
+          "x": -4657.4,
+          "y": -1829.9,
+          "z": 85.8
+        }
       }
     ],
     "2991": []
