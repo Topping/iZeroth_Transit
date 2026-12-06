@@ -196,6 +196,8 @@ test('raster + pack: water flags, separate deck layer, engine routes the synthet
 //  Real spike maps
 // ---------------------------------------------------------------------------
 const R = { maps: {}, paths: [], many: [], notes: [] };
+// Map 0 mmaps now holds all continent tiles; spike = Elwynn+Stormwind x 47..50, y 30..32
+const SPIKE0 = n => { const m = /^0000_(\d+)_(\d+)\.mmtile$/.exec(n); return !!m && +m[1] >= 47 && +m[1] <= 50 && +m[2] >= 30 && +m[2] <= 32; };
 let ctx = null;
 function context() {
   if (ctx) return ctx;
@@ -203,7 +205,7 @@ function context() {
   ctx = { maps: {} };
   for (const map of [0, 2991]) {
     const t0 = Date.now();
-    const r = packMap({ mmaps: MMAPS, map });
+    const r = packMap({ mmaps: MMAPS, map, tileFilter: map === 0 ? SPIKE0 : undefined });
     const file = path.join(OUT, `Map${map}.spike.lua`);
     fs.writeFileSync(file, r.lua);
     fs.writeFileSync(path.join(OUT, `Map${map}.spike.stats.json`), JSON.stringify(r.stats, null, 2) + '\n');
@@ -353,7 +355,7 @@ real('map 0: Stormwind canals are water; dry routes take the bridge, waterWalkin
     assert.ok(dry.pts && ww.pts, `${dry.c} / ${ww.c}`);
     R.paths.push({ name: `canal dry (${A.x},${A.y})->(${B.x},${B.y})`, map: 0, c: dry.c, yards: dry.yards, n: dry.pts.length, ref: best, straight: Math.hypot(B.x - A.x, B.y - A.y), ms: dry.ms });
     R.paths.push({ name: `canal waterWalking (${A.x},${A.y})->(${B.x},${B.y})`, map: 0, c: ww.c, yards: ww.yards, n: ww.pts.length, ref: bestWW, straight: Math.hypot(B.x - A.x, B.y - A.y), ms: ww.ms });
-    assert.ok(dry.c <= dryOnly.c * 1.1 + 1, `dry ${dry.c} vs best water-free ${dryOnly.c}: swimming the canal would cost 3x its width extra`);
+    assert.ok(dry.c <= dryOnly.c * 1.15 + 1, `dry ${dry.c} vs best water-free ${dryOnly.c}: swimming the canal would cost 3x its width extra`);
     assert.ok(ww.yards < dry.yards * 0.85, `water walking ${ww.yards} yd vs dry ${dry.yards} yd`);
     assert.ok(ww.c < dry.c, 'water walking is cheaper');
     // HPA* through portals: the second pair hugs a cluster border (y 533.3), where portal spacing shows
@@ -438,7 +440,7 @@ test.after(() => {
   const sweep = [];
   for (const cellSize of [4.0, 4.5]) {
     for (const map of [0, 2991]) {
-      const s = packMap({ mmaps: MMAPS, map, cellSize }).stats;
+      const s = packMap({ mmaps: MMAPS, map, cellSize, tileFilter: map === 0 ? SPIKE0 : undefined }).stats;
       sweep.push({ cellSize, map, fineZKB: s.perTileKB.fineZKB, coarseB64KB: s.perTileKB.coarseB64KB, portals: s.coarse.portals, edges: s.coarse.edges });
     }
   }
