@@ -19,7 +19,7 @@ const AO = process.env.WOW_ADDONS_DIR
     ? SIBLING_AO
     : 'F:\\blizzard\\World of Warcraft\\_forever_\\Interface\\AddOns');
 const CONFIG = {
-  db2Dir: path.join(AO, 'Reroute', 'tools', 'data', 'db2'),          // wago.tools CSV export, build 1.60.1.71139
+  db2Dir: process.env.WOW_DB2_DIR || path.join(__dirname, 'data', 'db2'), // wago.tools CSV export, build 1.60.1.71139
   db2Build: '1.60.1.71139',
   tripviewDir: path.join(AO, 'AzerothTripview'),                       // GPL-3.0
   fdjWalkNet: path.join(AO, 'ForeverDungeonJournal', 'Data', 'WalkNet.lua'),
