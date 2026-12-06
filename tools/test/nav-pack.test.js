@@ -494,3 +494,34 @@ test.after(() => {
   try { fs.writeFileSync(REPORT, L.join('\n') + '\n'); } catch (e) { /* report dir not writable: still in tools/out */ }
   fs.writeFileSync(path.join(OUT, 'wp3c-bench-report.txt'), L.join('\n') + '\n');
 });
+
+real('--addon-dir emits a LoadOnDemand sub-addon (toc + Map + Regions_nn) that the engine loads and queries', () => {
+  const dir = path.join(OUT, 'test-addon-2991');
+  fs.rmSync(dir, { recursive: true, force: true });
+  const r = spawnSync(process.execPath, [path.join(ROOT, 'tools', 'nav', 'pack', 'pack.js'), '--mmaps', MMAPS, '--map', '2991',
+    '--addon-dir', dir, '--addon-name', 'iZeroth_Transit_Nav_Zephras', '--title', 'iZeroth: Transit Nav (Zephras)', '--chunk-kb', '64'],
+  { encoding: 'utf8', maxBuffer: 1 << 28 });
+  assert.equal(r.status, 0, r.stderr);
+  const files = fs.readdirSync(dir).sort();
+  const regs = files.filter((f) => /^Regions_\d+\.lua$/.test(f));
+  assert.ok(regs.length >= 2, 'multiple chunks at 64 KB: ' + files.join(','));
+  const toc = fs.readFileSync(path.join(dir, 'iZeroth_Transit_Nav_Zephras.toc'), 'utf8');
+  assert.match(toc, /^## Interface: .+$/m);
+  assert.match(toc, /^## Dependencies: iZeroth_Transit$/m);
+  assert.match(toc, /^## LoadOnDemand: 1$/m);
+  assert.deepEqual(toc.split('\n').filter((l) => /\.lua$/.test(l)), ['Map2991.lua', ...regs]);
+  for (const f of files) {
+    assert.ok(!/polestar/i.test(fs.readFileSync(path.join(dir, f), 'utf8')), f);
+    if (f.endsWith('.lua')) {
+      const lc = luacCheck(path.join(dir, f));
+      if (!lc.skipped) assert.equal(lc.status, 0, f + ' ' + lc.err);
+    }
+  }
+  const h = engine();
+  for (const f of ['Map2991.lua', ...regs]) h.file('tools/out/test-addon-2991/' + f);
+  const n = h.json('(function() local n = 0; for _ in pairs(TransitNavPacks[2991].regions) do n = n + 1 end; return { n = n, avail = Transit.NavEngine.Available(2991) } end)()');
+  assert.equal(n.n, packMap({ mmaps: MMAPS, map: 2991 }).stats.clusters);
+  assert.equal(n.avail, true);
+  const q = find(h, 2991, { x: 3014, y: 135 }, { x: 3030, y: 135 });
+  assert.ok(q.pts && q.pts.length >= 1, 'engine queries the emitted addon: ' + JSON.stringify(q.r || q));
+});

@@ -26,7 +26,7 @@ def parse_tile(path):
     for p in polys:
         p['verts'] = p['verts'][:p['nv']]
         p['neis'] = p['neis'][:p['nv']]
-    o += 32 * pc + 12 * mlc
+    o += 32 * pc + 16 * mlc   # dtLink is 16 bytes (DT_POLYREF64: u64 ref, u32 next, u8 edge, side, bmin, bmax)
     dm = [struct.unpack_from('<IIBBxx', b, o + 12 * i) for i in range(dmc)]; o += 12 * dmc
     dv = [struct.unpack_from('<3f', b, o + 12 * i) for i in range(dvc)]; o += 12 * dvc
     dt = [struct.unpack_from('<4B', b, o + 4 * i) for i in range(dtc)]

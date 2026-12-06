@@ -19,3 +19,6 @@ node tools/nav/pack/pack.js --mmaps /home/nikolai/dev/trinity-extract-out/mmaps 
 Defaults (tuned on the map 0 / 2991 spike, see `tools/test/nav-pack.test.js` and its report):
 `--cell-size 5 --z-quant 0.5 --max-run 40 --spanner 1.2 --gap 3 --reach 6 --min-component 12 --min-portal-component 1000`.
 Outputs go to gitignored `tools/out/`; never commit generated packs.
+
+## LoadOnDemand sub-addon output
+`node pack.js --mmaps <dir> --map <id> --addon-dir <dir> --addon-name iZeroth_Transit_Nav_<EK|Kalimdor|Zephras> --title "<title>" [--chunk-kb 1200]` emits `<name>.toc`, `Map<id>.lua` (header + coarse layer, empty `regions`) and `Regions_<nn>.lua` chunks (sorted cluster keys). `--out` single-file mode is unchanged and may be combined.
