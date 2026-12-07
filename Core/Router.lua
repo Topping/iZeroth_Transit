@@ -60,7 +60,7 @@ local function prepare(graph)
     local P = prepCache[graph]
     if P then return P end
     P = { hubById = {}, hubsByMap = {}, walkAdj = { [1] = {}, [2] = {} }, flightsFrom = {}, routeByKey = {},
-          portalsFrom = {}, teleportBySpell = {}, netMaps = {} }
+          portalsFrom = {}, teleportBySpell = {}, netMaps = {}, clickTopos = {}, clickTopoCount = 0 }
     for _, h in ipairs(graph.hubs) do
         P.hubById[h.id] = h
         local l = P.hubsByMap[h.map]
@@ -149,8 +149,19 @@ local function betterKey(w, c, n, b)
     if c ~= b.c then return c < b.c end
     return n < b.n
 end
--- clicksFrom(src) -> { { to, hops = {flight...}, seconds }, ... } sorted by destination id (cached per search)
-local function makeClicks(P, side, cls, fpOk, params, flightTimes)
+-- The click topology (which hops one click flies) depends only on side, class and the known
+-- flight masters, so it is kept on the prepared graph across searches. Durations are not:
+-- learned flight times (ctx.flightTimes) and params.flightStop are applied per search.
+local CLICK_TOPOLOGIES = 8           -- distinct side|class|knownTaxi keys kept per graph
+local function knownKey(known)
+    if not known then return "all" end
+    local ids = {}
+    for k in pairs(known) do ids[#ids + 1] = tostring(k) end
+    table.sort(ids)
+    return table.concat(ids, ",")
+end
+-- topology(src) -> { { to, hops = {flight...} }, ... } sorted by destination id
+local function makeTopology(P, side, cls, fpOk)
     local cache = {}
     local function edges(h)
         local out = {}
@@ -191,10 +202,37 @@ local function makeClicks(P, side, cls, fpOk, params, flightTimes)
                 while x.prev do hops[#hops + 1] = x.hop; x = best[x.prev] end
                 local n = #hops
                 for i = 1, floor(n / 2) do hops[i], hops[n + 1 - i] = hops[n + 1 - i], hops[i] end
-                out[#out + 1] = { to = id, hops = hops, seconds = chainSeconds(hops, params, flightTimes) }
+                out[#out + 1] = { to = id, hops = hops }
             end
         end
         table.sort(out, function(a, b) return a.to < b.to end)
+        cache[src] = out
+        return out
+    end
+end
+-- clicksFrom(src) -> { { to, hops = {flight...}, seconds }, ... } sorted by destination id:
+-- the cached topology with this search's durations (cached per search)
+local function makeClicks(P, side, cls, known, fpOk, params, flightTimes)
+    local key = side .. "|" .. (cls or "") .. "|" .. knownKey(known)
+    local topos = P.clickTopos
+    local topo = topos[key]
+    if not topo then
+        if P.clickTopoCount >= CLICK_TOPOLOGIES then
+            topos = {}
+            P.clickTopos, P.clickTopoCount = topos, 0
+        end
+        topo = makeTopology(P, side, cls, fpOk)
+        topos[key] = topo
+        P.clickTopoCount = P.clickTopoCount + 1
+    end
+    local cache = {}
+    return function(src)
+        local out = cache[src]
+        if out then return out end
+        out = {}
+        for i, c in ipairs(topo(src)) do
+            out[i] = { to = c.to, hops = c.hops, seconds = chainSeconds(c.hops, params, flightTimes) }
+        end
         cache[src] = out
         return out
     end
@@ -247,7 +285,7 @@ local function search(graph, ctx, params, bans)
 
     local noSplit = ctx.allowSplitFlights == false or banKey.nosplit == true
     local flightTimes = ctx.flightTimes or {}
-    local clicks = makeClicks(P, side, cls, fpOk, params, flightTimes)
+    local clicks = makeClicks(P, side, cls, known, fpOk, params, flightTimes)
 
     local origin = copy({ name = "Start" }, ctx.origin)
     local dest = copy({ name = "Destination" }, ctx.dest)
@@ -265,11 +303,12 @@ local function search(graph, ctx, params, bans)
         for i = 1, math.min(#list, params.attachHubs) do out[i] = list[i].h end
         return out
     end
-    -- destination attachments: hub id -> yards (one backward field at the destination)
-    local toDest = {}
+    -- destination attachments: hub id -> yards (one backward field at the destination).
+    -- g.yards weighs the search (time-equivalent over terrain); g.physical is what legs show.
+    local toDest, toDestPhys = {}, {}
     for _, h in ipairs(nearestHubs(dest, active)) do
         local g = ground.yards(side, h, dest, "to")
-        if g and ground.hubLinkOk(side, h, dest, g, true, false) then toDest[h.id] = g.yards end
+        if g and ground.hubLinkOk(side, h, dest, g, true, false) then toDest[h.id] = g.yards; toDestPhys[h.id] = g.physical end
     end
     -- start, hearth and teleport landings (one forward field at the point)
     local attachCache = {}
@@ -280,10 +319,10 @@ local function search(graph, ctx, params, bans)
         a = {}
         for _, h in ipairs(nearestHubs(p, active)) do
             local g = ground.yards(side, p, h, "from")
-            if g and ground.hubLinkOk(side, p, h, g, false, true) then a[#a + 1] = { to = h.id, yards = g.yards } end
+            if g and ground.hubLinkOk(side, p, h, g, false, true) then a[#a + 1] = { to = h.id, yards = g.yards, phys = g.physical } end
         end
         local gd = ground.yards(side, p, dest, "to")
-        if gd then a[#a + 1] = { to = "D", yards = gd.yards } end
+        if gd then a[#a + 1] = { to = "D", yards = gd.yards, phys = gd.physical } end
         attachCache[st] = a
         return a
     end
@@ -296,7 +335,7 @@ local function search(graph, ctx, params, bans)
             for _, o in ipairs(P.hubsByMap[h.map] or {}) do
                 if o ~= h and usable(o) then
                     local g = ground.yards(side, h, o, "to")
-                    if g then l[#l + 1] = { to = o.id, yards = g.yards } end
+                    if g then l[#l + 1] = { to = o.id, yards = g.yards, phys = g.physical } end
                 end
             end
             noNetCache[h.id] = l
@@ -336,7 +375,8 @@ local function search(graph, ctx, params, bans)
         end
     end
 
-    local function groundLeg(from, fromPos, mountedNow, to, toPos, yards, t)
+    -- yards weighs the leg (time-equivalent over terrain); phys (physical yards) is shown on the leg
+    local function groundLeg(from, fromPos, mountedNow, to, toPos, yards, t, phys)
         local useMount = mountSpeed ~= nil and (mountedNow or yards > params.mountUpMinYards)
         local extra = (useMount and not mountedNow) and params.mountUp or 0
         local arr = t + extra + yards / (useMount and mountSpeed or run)
@@ -344,10 +384,14 @@ local function search(graph, ctx, params, bans)
         local nofly = noSplit and (k == "f" or k == "v") and yards <= params.rebookWalkYards
         local target = (to == "D") and "D" or ((nofly and (useMount and "v:" or "f:") or (useMount and "w:" or "g:")) .. to)
         local anchor = ((k == "O" or k == "X") and to ~= "D") and "from" or "to"
-        relax(from, target, arr, { mode = useMount and "ride" or "walk", from = fromPos, to = toPos, depart = t, arrive = arr, yards = yards, anchor = anchor })
+        relax(from, target, arr, { mode = useMount and "ride" or "walk", from = fromPos, to = toPos, depart = t, arrive = arr, yards = phys or yards, anchor = anchor })
     end
 
+    local pops = 0
     while heap.size > 0 do
+        -- long searches give the frame back (inside a sliced job only; search state is all local)
+        pops = pops + 1
+        if pops % 64 == 0 then HP.MaybeYield() end
         local _, st = HP.Pop(heap)
         if not closed[st] then
             closed[st] = true
@@ -360,16 +404,16 @@ local function search(graph, ctx, params, bans)
                 local mountedNow = kind == "w" or kind == "v"
                 if kind == "O" or kind == "X" then
                     for _, a in ipairs(attach(st)) do
-                        groundLeg(st, p, mountedNow, a.to, a.to == "D" and dest or hubById[a.to], a.yards, t)
+                        groundLeg(st, p, mountedNow, a.to, a.to == "D" and dest or hubById[a.to], a.yards, t, a.phys)
                     end
                 else
                     local hid = string.sub(st, 3)
                     local h = hubById[hid]
                     for _, w in ipairs(hubWalks(h)) do
                         local o = hubById[w.to]
-                        if usable(o) then groundLeg(st, h, mountedNow, w.to, o, w.yards, t) end
+                        if usable(o) then groundLeg(st, h, mountedNow, w.to, o, w.yards, t, w.phys) end
                     end
-                    if toDest[hid] then groundLeg(st, h, mountedNow, "D", dest, toDest[hid], t) end
+                    if toDest[hid] then groundLeg(st, h, mountedNow, "D", dest, toDest[hid], t, toDestPhys[hid]) end
                     -- flights: one click = Blizzard's route to any known destination; landing ends the flight
                     if kind ~= "f" and kind ~= "v" and fpOk(h) and not banMode.fly and not banKey["fly@" .. hid] then
                         for _, c in ipairs(clicks(hid)) do
@@ -605,12 +649,14 @@ function R.Plan(graph, ctx)
             if r.saved < params.flightSplitMinSave - 1e-9 then small[#small + 1] = r else big[#big + 1] = r end
         end
         if #small > 0 then
+            HP.MaybeYield()
             local ns = search(graph, ctx, params, (directBans(best, small, ctx.bans)))
             if ns and ns.arrive - best.arrive < params.flightSplitMinSave then best = ns; runs, big = {}, {} end
         end
         tagSplits(best, params, runs)
         if not ctx.noAlternatives and anySplit(best) then
             local bans, keys = directBans(best, big, ctx.bans)
+            HP.MaybeYield()
             local d = search(graph, ctx, params, bans)
             if d and hasFly(d) then d.banned = keys; d.splitAlternative = "direct"; directAlt = d; best.splitAlternative = "split" end
         end
@@ -636,6 +682,7 @@ function R.Plan(graph, ctx)
     end
     for _, b in ipairs(cands) do
         if #alternatives >= 2 then break end
+        HP.MaybeYield()
         local alt = search(graph, ctx, params, mergeBans(ctx.bans, b.modes, b.keys))
         if alt then
             if ctx.allowSplitFlights ~= false then tagSplits(alt, params, splitRuns(alt, params)) end
