@@ -5,6 +5,8 @@
 --    * BuildMatrix: <= 42 noAlternatives Router.Plan searches inside coroutine
 --    * SolveOrder: pure Lua 5.1 arithmetic Held-Karp DP with hearth & fixedEnd
 --    * SolveAndChain / OptimizeAndPlan / PlanAsync: ordered & fastest modes
+--    * LegRes / LegRecord / Splice: the one way a trip's multi-stop record is
+--      read, rebuilt for one re-planned leg, and spliced with a partial plan
 -------------------------------------------------------------------------------
 local WS = Transit or {}
 Transit = WS
@@ -142,6 +144,87 @@ function MR.CloneCtxForLeg(baseCtx, origin, dest, now, usedCooldowns)
 end
 
 -------------------------------------------------------------------------------
+--  Leg records
+-------------------------------------------------------------------------------
+-- the plan of one multi-stop leg as a Router.Plan result (nil when the leg has no route)
+function MR.LegRes(leg)
+    if not leg then return nil end
+    if leg.res then return leg.res end
+    if leg.it then return { best = leg.it, alternatives = {} } end
+    return nil
+end
+
+-- what an itinerary spends: hearthstone, Astral Recall, teleport spells ({[spell] = true})
+local function legUsage(it)
+    local usedHearth, usedAstral, usedTeleports = false, false, {}
+    for _, l in ipairs((it and it.legs) or {}) do
+        if l.mode == "hearth" then
+            usedHearth = true
+        elseif l.mode == "teleport" and l.spell then
+            local sp = tonumber(l.spell) or l.spell
+            usedTeleports[sp] = true
+            if sp == MR.ASTRAL_RECALL_SPELL then usedAstral = true end
+        end
+    end
+    return usedHearth, usedAstral, usedTeleports
+end
+
+-- A multi-stop leg record for stop `idx` planned with ctx -> res. The used-cooldown flags
+-- always describe res.best (a re-plan that drops the hearthstone no longer claims it).
+function MR.LegRecord(idx, ctx, dest, res)
+    local it = res.best
+    local depart = ctx.now or 0
+    local arrive = it.arrive or (depart + (it.seconds or 0))
+    local usedHearth, usedAstral, usedTeleports = legUsage(it)
+    return {
+        index = idx,
+        origin = ctx.origin,
+        dest = dest,
+        res = res,
+        it = it,
+        ctx = ctx,
+        depart = depart,
+        arrive = arrive,
+        seconds = it.seconds or (arrive - depart),
+        usedHearth = usedHearth,
+        usedAstral = usedAstral,
+        usedTeleports = usedTeleports,
+    }
+end
+
+-- Splices a partial plan (MR.Chain / SolveAndChain over the stops from `at` on) into a
+-- multi-stop record: legs 1..at-1 are kept (a placeholder where one is missing), the
+-- plan's legs land at at.., re-indexed; arrive / totalSeconds / complete follow the plan.
+-- stops (optional) is the full stop list to keep; else prefix stops + plan.stops.
+-- multi is updated in place (its old arrays are never mutated); nil starts a new record.
+function MR.Splice(multi, at, plan, stops)
+    multi = multi or {}
+    plan = plan or {}
+    local oldLegs, oldStops = multi.legs or {}, multi.stops or {}
+    local newStops, newLegs = {}, {}
+    if stops then
+        newStops = copyArray(stops)
+    else
+        for k = 1, at - 1 do newStops[k] = oldStops[k] end
+        for j, s in ipairs(plan.stops or {}) do newStops[at + j - 1] = s end
+    end
+    for k = 1, at - 1 do newLegs[k] = oldLegs[k] or { index = k, dest = newStops[k] } end
+    for j, leg in ipairs(plan.legs or {}) do
+        leg.index = at + j - 1
+        newLegs[at + j - 1] = leg
+    end
+    multi.stops, multi.legs = newStops, newLegs
+    local last = newLegs[#newStops]
+    multi.arrive = plan.arrive or (last and last.arrive)
+    local dep = (newLegs[1] and newLegs[1].depart) or multi.depart or plan.depart
+        or (S and S.Now and S.Now()) or 0
+    if multi.depart == nil then multi.depart = dep end
+    multi.totalSeconds = (multi.arrive or dep) - dep
+    multi.complete = plan.complete
+    return multi
+end
+
+-------------------------------------------------------------------------------
 --  Chain: sequential time-dependent Router.Plan across stops[1..N]
 -------------------------------------------------------------------------------
 local function cloneCooldowns(cd, baseCtx)
@@ -218,15 +301,11 @@ function MR.Chain(graph, baseCtx, stops, opts)
         end
 
         local it = res.best
-        local usedHearth = false
-        local usedAstral = false
-        local usedTeleports = {}
         local params = legCtx.params or R.DEFAULT_PARAMS
         local hCast = (params.hearthCast ~= nil) and params.hearthCast or R.DEFAULT_PARAMS.hearthCast
 
         for _, l in ipairs(it.legs or {}) do
             if l.mode == "hearth" then
-                usedHearth = true
                 local castEnd = (l.depart or curNow) + (l.wait or 0) + hCast
                 local readyAt = castEnd + MR.HEARTH_COOLDOWN
                 if not usedCooldowns.hearthReadyAt or readyAt > usedCooldowns.hearthReadyAt then
@@ -234,8 +313,6 @@ function MR.Chain(graph, baseCtx, stops, opts)
                 end
             elseif l.mode == "teleport" and l.spell then
                 local sp = tonumber(l.spell) or l.spell
-                usedTeleports[sp] = true
-                if sp == MR.ASTRAL_RECALL_SPELL then usedAstral = true end
                 local cd = nil
                 if tpCDs and tpCDs[sp] ~= nil then
                     cd = tpCDs[sp]
@@ -255,22 +332,8 @@ function MR.Chain(graph, baseCtx, stops, opts)
             end
         end
 
-        local arrive = it.arrive or (curNow + (it.seconds or 0))
-        legs[i] = {
-            index = i,
-            origin = legCtx.origin,
-            dest = shallowCopy(stop),
-            res = res,
-            it = it,
-            ctx = legCtx,
-            depart = curNow,
-            arrive = arrive,
-            seconds = it.seconds or (arrive - curNow),
-            usedHearth = usedHearth,
-            usedAstral = usedAstral,
-            usedTeleports = usedTeleports,
-        }
-        curNow = arrive
+        legs[i] = MR.LegRecord(i, legCtx, shallowCopy(stop), res)
+        curNow = legs[i].arrive
         curOrigin = stop
     end
 
@@ -930,14 +993,20 @@ function MR.PlanAsync(stops, opts, cb)
             return
         end
         local first = stops and stops[1] or nil
-        local ctx, info = S.BuildCtx(first)
+        -- Nav.PlanCtx (Core/Main.lua) builds every planner ctx; without Main (unit tests that
+        -- load this file alone) fall back to State.BuildCtx + the settings' bans. The matrix
+        -- never waits on terrain, so neither does this ctx.
+        local nav = WS.Nav
+        local ctx, info
+        if nav and nav.PlanCtx then
+            ctx, info = nav.PlanCtx(first, { bans = nav.SettingBans and nav.SettingBans() or false, terrain = false })
+        else
+            ctx, info = S.BuildCtx(first)
+            if ctx and nav and nav.SettingBans then ctx.bans = nav.SettingBans() end
+        end
         if not ctx then
             if cb then cb(nil, info, nil, info) end
             return
-        end
-        local nav = WS.Nav
-        if nav and nav.SettingBans then
-            ctx.bans = nav.SettingBans()
         end
         if opts and opts.bans then
             ctx.bans = mergeBanTables(ctx.bans, opts.bans)

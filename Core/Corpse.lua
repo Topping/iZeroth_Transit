@@ -6,8 +6,6 @@
 -------------------------------------------------------------------------------
 local WS = Transit or {}
 Transit = WS
-local C = {}
-WS.Corpse = C
 
 local State, Nav, MR = WS.State, WS.Nav, WS.MultiRoute
 local IsSecret, Quiet, Num = WS.IsSecret, WS.Quiet, WS.Num
@@ -46,7 +44,25 @@ local function corpsePoint()
     end
     return nil
 end
-C.Point = corpsePoint
+
+-- what to pick up again once alive: the trip the corpse route replaces (nil for none)
+local function resumeOf(trip)
+    if trip and trip.stops then
+        return {
+            multi = true,
+            stops = copyArray(trip.stops),
+            stopIdx = trip.stopIdx or 1,
+            mode = trip.mode or "ordered",
+            fixedEnd = trip.fixedEnd and true or false,
+            pausedAtStop = trip.pausedAtStop and true or false,
+            prevMulti = trip.multi,
+            fromCommand = trip.fromCommand,
+        }
+    elseif trip and trip.dest then
+        return { multi = false, dest = trip.dest }
+    end
+    return nil
+end
 
 local function start()
     pending = false
@@ -58,22 +74,13 @@ local function start()
     if not dest then return end
     local map = State.PlayerPos()
     if not map or map ~= dest.map then return end      -- another continent or an instance: nothing to draw
-    if trip and trip.stops then
-        resume = {
-            multi = true,
-            stops = copyArray(trip.stops),
-            stopIdx = trip.stopIdx or 1,
-            mode = trip.mode or "ordered",
-            fixedEnd = trip.fixedEnd and true or false,
-            pausedAtStop = trip.pausedAtStop and true or false,
-            prevMulti = trip.multi,
-            fromCommand = trip.fromCommand,
-        }
-    elseif trip and trip.dest then
-        resume = { multi = false, dest = trip.dest }
-    end
     Nav.Plan(dest, function(res, ctx)
         if not res or not isGhost() then return end
+        -- latched only now that the corpse route really replaces a trip (a failed or
+        -- superseded plan leaves the trip being followed, and nothing to resume)
+        local replaced = Nav.Trip()
+        if replaced and replaced.dest and replaced.dest.corpse then return end
+        resume = resumeOf(replaced)
         Nav.Follow(dest, res, 1, ctx, { corpse = true })
     end)
 end
@@ -104,42 +111,25 @@ local function alive()
             if #rem == 0 then return end
             MR.PlanAsync(rem, { mode = back.mode, fixedEnd = back.fixedEnd }, function(plan)
                 if not plan or not plan.complete or Nav.Trip() or isGhost() then return end
-                local fullStops, fullLegs = {}, {}
-                for k = 1, pinCount do
-                    fullStops[k] = back.stops[k]
-                    fullLegs[k] = (back.prevMulti and back.prevMulti.legs and back.prevMulti.legs[k]) or { index = k, dest = back.stops[k] }
-                end
-                for j = 1, #plan.stops do
-                    fullStops[pinCount + j] = plan.stops[j]
-                    local leg = plan.legs and plan.legs[j]
-                    if leg then
-                        leg.index = pinCount + j
-                        fullLegs[pinCount + j] = leg
-                    end
-                end
+                -- the stops already done (and the one paused at) keep their legs; the re-plan follows
+                local fullMulti = MR.Splice({
+                    stops = back.stops,
+                    legs = back.prevMulti and back.prevMulti.legs,
+                    mode = back.mode,
+                    fixedEnd = back.fixedEnd,
+                }, pinCount + 1, plan)
+                local fullStops, fullLegs = fullMulti.stops, fullMulti.legs
                 if #fullStops == 1 then
                     local curLeg = fullLegs[1]
-                    local curRes = curLeg and (curLeg.res or (curLeg.it and { best = curLeg.it, alternatives = {} }))
+                    local curRes = MR.LegRes(curLeg)
                     if curRes then Nav.Follow(fullStops[1], curRes, 1, curLeg.ctx, { fromCommand = back.fromCommand }) end
                     return
                 end
-                local depart = (fullLegs[1] and fullLegs[1].depart) or plan.depart or State.Now()
-                local arrive = plan.arrive or (fullLegs[#fullStops] and fullLegs[#fullStops].arrive) or depart
-                local fullMulti = {
-                    stops = fullStops,
-                    legs = fullLegs,
-                    mode = back.mode,
-                    fixedEnd = back.fixedEnd,
-                    depart = depart,
-                    arrive = arrive,
-                    totalSeconds = arrive - depart,
-                    complete = true,
-                }
                 local curLeg = fullLegs[idx]
-                local curRes = curLeg and (curLeg.res or (curLeg.it and { best = curLeg.it, alternatives = {} }))
+                local curRes = MR.LegRes(curLeg)
                 if not curRes then
                     local nxtLeg = fullLegs[idx + 1]
-                    curRes = nxtLeg and (nxtLeg.res or (nxtLeg.it and { best = nxtLeg.it, alternatives = {} }))
+                    curRes = MR.LegRes(nxtLeg)
                     curLeg = curLeg or nxtLeg
                 end
                 if not curRes then return end

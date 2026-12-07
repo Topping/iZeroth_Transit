@@ -281,17 +281,16 @@ function Cat.PlanFastest(cands, cb)
         local best, bestS
         if #list == 1 then best = list[1] else
             for _, e in ipairs(list) do
-                local ctx = State.BuildCtx(e)
+                local ctx = WS.Nav.PlanCtx(e, { bans = WS.Nav.SettingBans() or false, noAlternatives = true })
                 if not ctx then cb(nil, "no position here (inside an instance?)"); return end
-                ctx.bans, ctx.noAlternatives = WS.Nav.SettingBans(), true
                 local r = Router.Plan(TransitGraph, ctx)
                 if r.best and (not bestS or r.best.seconds < bestS) then best, bestS = e, r.best.seconds end
             end
         end
         if not best then cb(nil, "no way found"); return end
-        local ctx, info = State.BuildCtx(best)
+        -- the plan the user follows: walking yards over terrain, as Nav.Plan
+        local ctx, info = WS.Nav.PlanCtx(best, { bans = WS.Nav.SettingBans() or false, terrain = 2.0 })
         if not ctx then cb(nil, info); return end
-        ctx.bans = WS.Nav.SettingBans()
         local res = Router.Plan(TransitGraph, ctx)
         if not res.best then cb(nil, "no way found"); return end
         cb(res, ctx, info, best)

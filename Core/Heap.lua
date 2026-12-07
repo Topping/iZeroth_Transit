@@ -40,6 +40,17 @@ local function slice(segStart)
     return 0, false
 end
 H.Slice = slice
+-- Yields once this frame's slice is used up; a no-op outside a sliced job coroutine
+-- (plain calls, tests, the self-test outside Jobs). Returns true when it yielded.
+-- Never call it under pcall/xpcall: Lua 5.1 cannot yield across a C call.
+function H.MaybeYield()
+    if H.sliceMs == nil or not canYield() then return false end
+    if clock() - sliceStart > H.sliceMs then
+        coroutine.yield()
+        return true
+    end
+    return false
+end
 
 -------------------------------------------------------------------------------
 --  Binary heap (same comparisons as the JS Heap, so equal costs pop alike)

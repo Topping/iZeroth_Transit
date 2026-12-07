@@ -31,6 +31,7 @@ Core\MultiRoute.lua
 Core\POI.lua
 Core\Adapters\QuestiePOI.lua
 Core\Main.lua
+Core\Commands.lua
 Core\Flight.lua
 Core\Corpse.lua
 Core\Friends.lua

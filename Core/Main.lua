@@ -1,21 +1,21 @@
 -------------------------------------------------------------------------------
 --  Transit Core/Main.lua - glue: the trip being followed (WS.Nav: plan,
---  estimate, follow, stop, re-plan), /transit commands, events and the per-frame
---  driver. Presentation lives in UI/*; the itinerary goes to chat only for
---  `/transit <name>` (debugging). Planning runs in Core/Jobs.lua coroutines.
+--  estimate, follow, stop, re-plan, multi-stop pause / step), events and the
+--  per-frame driver. Slash commands live in Core/Commands.lua; presentation in
+--  UI/*. Planning runs in Core/Jobs.lua coroutines; every planner ctx is built
+--  by Nav.PlanCtx so bans, options and terrain costs never drift between callers.
 -------------------------------------------------------------------------------
 local WS = Transit or {}
 Transit = WS
 local State, Router, Spirit, Jobs, MR = WS.State, WS.Router, WS.Spirit, WS.Jobs, WS.MultiRoute
-local Print, Try, Num = WS.Print, WS.Try, WS.Num
-local floor, abs = math.floor, math.abs
+local Print = WS.Print
+local floor = math.floor
 
 local REPLAN_EVERY, OFF_PATH, ARRIVE_YARDS = 30, 60, 15
 local Nav = {}
 WS.Nav = Nav
 WS.UI = WS.UI or {}     -- filled by UI/*.lua (TogglePalette, ToggleGallery)
-local cur          -- the trip: { dest, res = {best}, plan, sel, ctx, side, bans, lastPlan, polys, fromCommand }
-local lastCands    -- candidates of the last ambiguous /transit
+local cur          -- the trip: { dest, res = {best}, plan, sel, ctx, side, bans, lastPlan, polys, fromCommand, claimedBy }
 local said = {}    -- one-time messages
 local delayed = {} -- { at, fn }
 local settingsSeq, pendingSettingsSeq = 0, nil
@@ -38,82 +38,9 @@ local function sameDest(a, b)
     if a.key and b.key then return a.key == b.key end
     return a.map == b.map and a.x == b.x and a.y == b.y and a.name == b.name
 end
-WS.After = after
-
-function WS.MMSS(s)
-    local neg = s < 0
-    s = floor(abs(s) + 0.5)
-    local h, m, se = floor(s / 3600), floor((s % 3600) / 60), s % 60
-    local body = h > 0 and string.format("%d:%02d:%02d", h, m, se) or string.format("%02d:%02d", m, se)
-    return (neg and "-" or "") .. body
-end
-local MMSS = WS.MMSS
-
--------------------------------------------------------------------------------
---  Places for /transit <name>: fuzzy match over hub and inn names (as tools/route.js)
--------------------------------------------------------------------------------
-local function norm(s)
-    s = string.lower(tostring(s or ""))
-    s = string.gsub(s, "^the%s+", "")
-    s = string.gsub(s, "[^%w:]+", " ")
-    return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
-end
-
-local function findPlaces(text, side)
-    local q, only = norm(text), nil
-    local im = string.match(q, "^inn:%s*(.*)$")
-    if im then q, only = im, "inn" end
-    if q == "" then return {} end
-    local cands = {}
-    if only ~= "inn" then
-        for _, h in ipairs(TransitGraph.hubs) do
-            cands[#cands + 1] = { name = h.name, map = h.map, x = h.x, y = h.y, ok = (h.faction == 3 or h.faction == side) and 1 or 0,
-                rank = h.kind == "fp" and 0 or (h.kind == "dock" and 1 or 2) }
-        end
-    end
-    for _, i in ipairs(TransitGraph.inns) do
-        cands[#cands + 1] = { name = "Inn: " .. i.name, key = i.name, map = i.map, x = i.x, y = i.y, ok = 1, rank = only == "inn" and -1 or 3 }
-    end
-    local hits = {}
-    for _, c in ipairs(cands) do
-        local raw = c.key or c.name
-        local n, town = norm(raw), norm(string.match(raw, "^[^,(]*") or raw)
-        local s
-        if town == q or n == q then s = 0
-        elseif string.sub(n, 1, #q) == q then s = 1
-        elseif string.find(n, q, 1, true) then s = 2 end
-        if s then c.score = s; hits[#hits + 1] = c end
-    end
-    table.sort(hits, function(a, b)
-        if a.score ~= b.score then return a.score < b.score end
-        if a.ok ~= b.ok then return a.ok > b.ok end
-        if a.rank ~= b.rank then return a.rank < b.rank end
-        return a.name < b.name
-    end)
-    return hits
-end
-
--------------------------------------------------------------------------------
---  Chat itinerary (/transit <name> only)
--------------------------------------------------------------------------------
-local function legNotes(l)
-    local x = {}
-    if l.yards then x[#x + 1] = l.yards .. " yd" end
-    if l.via and #l.via > 0 then x[#x + 1] = "via " .. table.concat(l.via, ", ") end
-    if l.vessel then x[#x + 1] = l.vessel end
-    if l.wait and l.wait > 0.05 then x[#x + 1] = "wait " .. MMSS(l.wait) end
-    if l.docked then x[#x + 1] = "docked now" end
-    if l.estimatedWait then x[#x + 1] = "|cffffd000estimated wait|r (no timing: half a loop assumed)" end
-    if l.tight then x[#x + 1] = string.format("|cffff8040tight|r: the one before leaves %.0f s after you arrive, inside its uncertainty", l.margin or 0) end
-    if l.estimatedTime then x[#x + 1] = "flight time estimated" end
-    return #x > 0 and ("  [" .. table.concat(x, "; ") .. "]") or ""
-end
-
-local function describe(it, t0, title)
-    Print(string.format("%s: |cffffffff%s|r", title, MMSS(it.seconds)))
-    for i, l in ipairs(it.legs) do
-        Print(string.format("  %d. %s-%s %s %s -> %s%s", i, MMSS(l.depart - t0), MMSS(l.arrive - t0), l.mode, l.from.name, l.to.name, legNotes(l)))
-    end
+local function routed(leg) return leg ~= nil and (leg.res ~= nil or leg.it ~= nil) end
+local function failure(key, err)
+    if not WS.failures[key] then WS.failures[key] = tostring(err); Print("|cffff6060error|r in " .. key .. ": " .. tostring(err)) end
 end
 
 -------------------------------------------------------------------------------
@@ -179,6 +106,28 @@ local function notify(ev, ...)
     end
 end
 Nav.Notify = notify
+
+-------------------------------------------------------------------------------
+--  Ownership (D4-A): a surface that drives a trip itself (the RouteSheet editing a
+--  multi-stop trip) claims it; Core then leaves its re-optimisation to that owner.
+-------------------------------------------------------------------------------
+function Nav.Claim(trip, owner)
+    if not trip then return nil end
+    trip.claimedBy = owner or true
+    return trip
+end
+-- owner = nil releases any claim; otherwise only the owner's own
+function Nav.Release(trip, owner)
+    if trip and (owner == nil or trip.claimedBy == owner) then trip.claimedBy = nil end
+end
+function Nav.IsClaimed(trip)
+    if not trip then return false end
+    if trip.claimedBy ~= nil then return true end
+    -- COMPAT(WP-C1.2): the RouteSheet still reports ownership via WS.UI.SheetOwnsTrip. Delete
+    -- this bridge (the only WS.UI read in Core) once UI/RouteModel calls Nav.Claim(trip, "sheet").
+    local owns = WS.UI and WS.UI["SheetOwnsTrip"]
+    return type(owns) == "function" and owns(trip) and true or false
+end
 
 -------------------------------------------------------------------------------
 --  The trip
@@ -297,29 +246,62 @@ local function computePolys(trip)
     end, "poly", "poly")
 end
 
--- Walking yards over real terrain for the planner (Core/Terrain.lua). Called inside a
--- job: waits up to `wait` seconds for the walking router, then plans with what it has.
-local function withTerrain(ctx, wait, which)
+-------------------------------------------------------------------------------
+--  Planner ctx: the one place a ctx is built (plans, estimates, re-plans,
+--  multi-stop refreshes, UI/Catalog, MultiRoute.PlanAsync)
+-------------------------------------------------------------------------------
+local function inCoroutine()
+    local co, isMain = coroutine.running()
+    return co ~= nil and not isMain
+end
+
+-- Walking yards over real terrain for the planner (Core/Terrain.lua). Inside a job it
+-- waits up to `wait` seconds for the walking router, then plans with what it has.
+local function withTerrain(ctx, wait, which, lane)
     local T = WS.Terrain
     if not T or not T.Costs then return end
+    ctx.lane = lane
     local ok, lookup, pending = pcall(T.Costs, TransitGraph, ctx)
+    ctx.lane = nil
     if not ok or type(lookup) ~= "function" then return end
-    local t0 = GetTime()
-    while pending(which) and GetTime() - t0 < wait do coroutine.yield() end
+    if inCoroutine() then
+        local t0 = GetTime()
+        while pending(which) and GetTime() - t0 < wait do coroutine.yield() end
+    end
     ctx.params = ctx.params or {}
     ctx.params.terrain = lookup
+end
+
+-- ctx (position, speeds, cooldowns, taxi, timings: State.BuildCtx) with the user's bans
+-- and options. -> ctx, info | nil, reason
+--   opts.bans            router bans; nil = Nav.SettingBans(dest), false = none
+--   opts.noAlternatives  the best itinerary only
+--   opts.terrain         seconds to wait for walking costs over terrain (inside a job); nil/false = none
+--   opts.which           "origin": wait for the origin's walking batch only
+--   opts.lane            "background": terrain batches on the engine's background lane
+function Nav.PlanCtx(dest, opts)
+    opts = opts or {}
+    local ctx, info = State.BuildCtx(dest)
+    if not ctx then return nil, info end
+    if opts.bans == nil then ctx.bans = Nav.SettingBans(dest) else ctx.bans = opts.bans or nil end
+    if opts.noAlternatives then ctx.noAlternatives = true end
+    if opts.terrain then withTerrain(ctx, opts.terrain, opts.which, opts.lane) end
+    return ctx, info
+end
+
+local function timedPlan(ctx)
+    local t0 = clock()
+    local res = Router.Plan(TransitGraph, ctx)
+    WS.timing.planWall = clock() - t0
+    return res
 end
 
 -- Plan with alternatives (foreground). cb(res, ctx, info) or cb(nil, reason).
 function Nav.Plan(dest, cb)
     return Jobs.Foreground("plan", function()
-        local ctx, info = State.BuildCtx(dest)
+        local ctx, info = Nav.PlanCtx(dest, { terrain = 2.0 })
         if not ctx then cb(nil, info); return end
-        ctx.bans = Nav.SettingBans(dest)
-        withTerrain(ctx, 2.0)
-        local t0 = clock()
-        local res = Router.Plan(TransitGraph, ctx)
-        WS.timing.planWall = clock() - t0
+        local res = timedPlan(ctx)
         if not res.best then cb(nil, "no way found"); return end
         cb(res, ctx, info)
     end)
@@ -328,33 +310,58 @@ end
 -- Travel time only (background, best itinerary). cb(seconds) or cb(false) when there is no way / no position.
 function Nav.Estimate(dest, key, cb)
     return Jobs.Background("estimate", function()
-        local ctx = State.BuildCtx(dest)
+        -- terrain batches on the background lane: an estimate never holds up a plan someone waits for
+        local ctx = Nav.PlanCtx(dest, { noAlternatives = true, terrain = 1.5, which = "origin", lane = "background" })
         if not ctx then cb(false); return end
-        ctx.bans = Nav.SettingBans(dest)
-        ctx.noAlternatives = true
-        withTerrain(ctx, 1.5, "origin")
         local res = Router.Plan(TransitGraph, ctx)
         cb(res.best and res.best.seconds or false)
     end, "estimate", key)
 end
 
-local function makeLegRecord(idx, ctx, dest, res, oldLeg)
-    local it = res.best
-    local arrive = it.arrive or (ctx.now + (it.seconds or 0))
-    return {
-        index = idx,
-        origin = ctx.origin,
-        dest = dest,
-        res = res,
-        it = it,
-        ctx = ctx,
-        depart = ctx.now,
-        arrive = arrive,
-        seconds = it.seconds or (arrive - ctx.now),
-        usedHearth = oldLeg and oldLeg.usedHearth or false,
-        usedAstral = oldLeg and oldLeg.usedAstral or false,
-        usedTeleports = oldLeg and oldLeg.usedTeleports or {},
-    }
+-------------------------------------------------------------------------------
+--  Following
+-------------------------------------------------------------------------------
+local function setPaused(trip, lastRefresh)
+    trip.pausedAtStop = true
+    trip.lastRefresh = lastRefresh
+    trip.lastDepTriggered = nil
+    local m, x, y = State.PlayerPos()
+    trip.pausePos = m and { map = m, x = x, y = y } or nil
+end
+local function clearPause(trip)
+    trip.pausedAtStop = false
+    trip.pausePos = nil
+    trip.lastRefresh = nil
+    trip.lastDepTriggered = nil
+    trip._needsPauseRefresh = nil
+end
+
+-- what a queued job checks before it touches the trip: the same trip, stop, destination,
+-- revision and pause state as when it was queued
+local function snapshot(trip)
+    return { trip = trip, idx = trip.stopIdx, dest = trip.dest, rev = trip._rev or 0, paused = trip.pausedAtStop == true }
+end
+local function stale(s)
+    local trip = s.trip
+    return cur ~= trip or (trip.pausedAtStop == true) ~= s.paused or trip.stopIdx ~= s.idx
+        or trip.dest ~= s.dest or (trip._rev or 0) ~= s.rev
+end
+
+-- the trip takes leg `res` (a Router.Plan result) as the plan of its active stop
+local function adoptRes(trip, res, ctx)
+    trip.res = res
+    trip.plan = res
+    trip.ctx = ctx or trip.ctx
+    trip.side = (res.best and res.best.side) or trip.side
+end
+
+local function startFollowing(trip)
+    Jobs.Foreground("follow", function()
+        if cur ~= trip or trip.pausedAtStop then return end
+        startSpirit(trip.res, trip.side)
+        computePolys(trip)
+    end)
+    notify("replan", trip)
 end
 
 -- Follow itinerary `sel` (1 = best, 2.. = alternatives) of a plan.
@@ -382,15 +389,10 @@ function Nav.Follow(dest, res, sel, ctx, opts)
         else
             cur.fixedEnd = opts.multi.fixedEnd and true or false
         end
-        cur.pausedAtStop = paused
         cur.multi = opts.multi
         cur.polysByStop = {}
         cur.dest = tripStops[idx]
-        if paused then
-            cur.lastRefresh = State.Now()
-            local pm, px, py = State.PlayerPos()
-            cur.pausePos = pm and { map = pm, x = px, y = py } or nil
-        end
+        if paused then setPaused(cur, State.Now()) else cur.pausedAtStop = false end
     end
     local trip = cur
     Jobs.Foreground("follow", function()
@@ -413,12 +415,12 @@ function Nav.FollowMulti(multiPlan, opts)
         return nil
     end
     local idx = (opts and opts.stopIdx and opts.stopIdx >= 1 and opts.stopIdx <= #multiPlan.stops) and opts.stopIdx or 1
-    local leg = multiPlan.legs[idx]
+    local res = MR.LegRes(multiPlan.legs[idx])
     local dest = multiPlan.stops[idx]
-    if not leg or not (leg.res or leg.it) then return nil end
-    local res = leg.res or { best = leg.it, alternatives = {} }
+    if not res then return nil end
+    local legCtx = multiPlan.legs[idx].ctx
     if #multiPlan.stops == 1 then
-        return Nav.Follow(dest, res, 1, leg.ctx, opts)
+        return Nav.Follow(dest, res, 1, legCtx, opts)
     end
     local fopts = {
         multi = multiPlan,
@@ -429,46 +431,64 @@ function Nav.FollowMulti(multiPlan, opts)
         pausedAtStop = opts and opts.pausedAtStop,
         fromCommand = opts and opts.fromCommand,
     }
-    return Nav.Follow(dest, res, 1, leg.ctx, fopts)
+    return Nav.Follow(dest, res, 1, legCtx, fopts)
+end
+
+-- Re-plans the trip's active stop (foreground). The one body behind replan() and
+-- Nav.NextStop(); `stepped` (NextStop) keeps following the cached leg when no new
+-- way is found, and reports a failure when there is none to keep.
+local function replanJob(trip, stepped)
+    local s = snapshot(trip)
+    Jobs.Foreground("re-plan", function()
+        if stale(s) then return end
+        local ctx = Nav.PlanCtx(s.dest, { bans = trip.bans or false, noAlternatives = true, terrain = 1.0 })
+        local res
+        if ctx then
+            res = timedPlan(ctx)
+            if stale(s) then return end
+        end
+        trip._needsReplan = nil
+        if res and res.best then
+            -- trip.plan (the alternatives the user picked from) stays: its bans still apply
+            trip.res, trip.ctx = res, ctx
+            trip.side = res.best.side or trip.side
+            trip.riding = nil
+            if trip.stops and trip.multi and trip.multi.legs and s.idx then
+                trip.multi.legs[s.idx] = MR.LegRecord(s.idx, ctx, s.dest, res)
+            end
+            startSpirit(res, trip.side)
+            computePolys(trip)
+            notify("replan", trip)
+        elseif trip.res and trip.res.best then
+            if stepped then
+                startSpirit(trip.res, trip.side)
+                computePolys(trip)
+            end
+        elseif stepped or not trip.res then
+            notify("replan_failed", trip)
+        end
+    end)
 end
 
 local function replan()
     local trip = cur
     if not trip or trip.pausedAtStop then return end
     trip.lastPlan = now()
-    local idx = trip.stopIdx
-    local dest = trip.dest
-    local rev = trip._rev or 0
-    Jobs.Foreground("re-plan", function()
-        if cur ~= trip or trip.pausedAtStop or trip.stopIdx ~= idx or trip.dest ~= dest or (trip._rev or 0) ~= rev then return end
-        local ctx = State.BuildCtx(dest)
-        if not ctx then
-            trip._needsReplan = nil
-            if not trip.res then notify("replan_failed", trip) end
-            return
-        end
-        ctx.bans, ctx.noAlternatives = trip.bans, true
-        withTerrain(ctx, 1.0)
-        local t0 = clock()
-        local res = Router.Plan(TransitGraph, ctx)
-        WS.timing.planWall = clock() - t0
-        if cur ~= trip or trip.pausedAtStop or trip.stopIdx ~= idx or trip.dest ~= dest or (trip._rev or 0) ~= rev then return end
-        trip._needsReplan = nil
-        if not res.best then
-            if not trip.res then notify("replan_failed", trip) end
-            return
-        end
-        trip.res, trip.ctx = res, ctx
-        trip.side = res.best.side or trip.side
-        trip.riding = nil
-        if trip.stops and trip.multi and trip.multi.legs and idx then
-            trip.multi.legs[idx] = makeLegRecord(idx, ctx, dest, res, trip.multi.legs[idx])
-        end
-        startSpirit(res, trip.side)
-        computePolys(trip)
-        notify("replan", trip)
-    end)
+    replanJob(trip, false)
 end
+
+local function stop(msg)
+    local trip = cur
+    cur = nil
+    Jobs.CancelForeground()
+    Jobs.CancelBackground("poly")
+    if WS.Terrain then WS.Terrain.Forget() end
+    Spirit.Stop()
+    if type(msg) == "string" then Print(msg) end
+    if trip then notify("stop", trip) end
+end
+-- msg (optional): a line for the chat (/transit stop)
+function Nav.Stop(msg) stop(msg) end
 
 -- hearthstone / teleport switches changed: the trip keeps its alternative's bans with the new settings, re-plans soon
 function Nav.SettingsChanged()
@@ -487,29 +507,27 @@ function Nav.SettingsChanged()
         end
     end
     local trip = cur
-    local U = WS.UI
-    local sheetOwns = U and type(U["SheetOwnsTrip"]) == "function" and U["SheetOwnsTrip"](trip)
-    if trip and cur == trip and not trip.pausedAtStop and trip.stops and #trip.stops >= 2 and trip.mode == "fastest" and not sheetOwns then
+    -- an unclaimed "fastest" multi-stop trip under way re-optimises its remaining stops here;
+    -- a claimed one (the RouteSheet) re-plans itself on the "settings" event
+    if trip and not trip.pausedAtStop and trip.stops and #trip.stops >= 2 and trip.mode == "fastest" and not Nav.IsClaimed(trip) then
         local idx = trip.stopIdx or 1
-        local rev = trip._rev or 0
+        local s = snapshot(trip)
         local tripSeq = trip._settingsSeq or 0
         local mySeq = settingsSeq
         local rem = {}
         for k = idx, #trip.stops do rem[#rem + 1] = trip.stops[k] end
         if #rem >= 2 and MR and MR.PlanAsync then
-            local prefix = {}
-            for k = 1, idx - 1 do prefix[#prefix + 1] = trip.stops[k] end
             pendingSettingsSeq = mySeq
             local done = false
             MR.PlanAsync(rem, { mode = "fastest", fixedEnd = trip.fixedEnd and true or false }, function(plan)
                 done = true
-                if cur == trip and not trip.pausedAtStop and (trip.stopIdx or 1) == idx and (trip._rev or 0) == rev and (trip._settingsSeq or 0) == tripSeq then
-                    if plan and plan.complete then
-                        local orderedRem = (plan.orderedStops and #plan.orderedStops == #rem) and plan.orderedStops or rem
-                        local combined = copyArray(prefix)
-                        for _, s in ipairs(orderedRem) do combined[#combined + 1] = s end
-                        Nav.UpdateMultiStops(combined, "fastest", trip.fixedEnd, plan)
-                    end
+                if not stale(s) and (trip._settingsSeq or 0) == tripSeq and plan and plan.complete then
+                    -- the stops before the active one stay; the re-ordered rest follows them
+                    local orderedRem = (plan.orderedStops and #plan.orderedStops == #rem) and plan.orderedStops or rem
+                    local combined = {}
+                    for k = 1, idx - 1 do combined[k] = trip.stops[k] end
+                    for _, st in ipairs(orderedRem) do combined[#combined + 1] = st end
+                    Nav.UpdateMultiStops(combined, "fastest", trip.fixedEnd, plan)
                 end
                 if settingsSeq == mySeq and not Jobs.ForegroundBusy() then
                     pendingSettingsSeq = nil
@@ -526,19 +544,6 @@ function Nav.SettingsChanged()
     notify("settings", trip)
 end
 
-local function stop(msg)
-    local trip = cur
-    cur = nil
-    Jobs.CancelForeground()
-    Jobs.CancelBackground("poly")
-    if WS.Terrain then WS.Terrain.Forget() end
-    Spirit.Stop()
-    if msg then Print(msg) end
-    if trip then notify("stop", trip) end
-end
-WS.Stop = stop
-function Nav.Stop() stop(nil) end
-
 local function arrived()
     local trip = cur
     if not trip then return end
@@ -547,12 +552,8 @@ local function arrived()
         if WS.Terrain then WS.Terrain.Forget() end
         Spirit.Stop()
         trip._rev = (trip._rev or 0) + 1
-        trip.pausedAtStop = true
-        trip.lastRefresh = (trip._needsPauseRefresh or pendingSettingsSeq ~= nil) and -1e9 or State.Now()
+        setPaused(trip, (trip._needsPauseRefresh or pendingSettingsSeq ~= nil) and -1e9 or State.Now())
         trip._needsPauseRefresh = nil
-        trip.lastDepTriggered = nil
-        local map, x, y = State.PlayerPos()
-        trip.pausePos = map and { map = map, x = x, y = y } or nil
         notify("pause", trip)
         return
     end
@@ -567,24 +568,16 @@ function Nav.NextStop()
     end
     local idx = (trip.stopIdx or 1) + 1
     trip._rev = (trip._rev or 0) + 1
-    local rev = trip._rev
     trip.stopIdx = idx
-    trip.pausedAtStop = false
-    trip.pausePos = nil
-    trip.lastRefresh = nil
-    trip.lastDepTriggered = nil
-    trip._needsPauseRefresh = nil
+    clearPause(trip)
     trip.dest = trip.stops[idx]
     trip.lastPlan = now()
     trip.riding = nil
     trip.bans = Nav.SettingBans(trip.dest)
     local cachedLeg = trip.multi and trip.multi.legs and trip.multi.legs[idx]
-    if cachedLeg and (cachedLeg.res or cachedLeg.it) and sameDest(cachedLeg.dest, trip.dest) then
-        local cres = cachedLeg.res or { best = cachedLeg.it, alternatives = {} }
-        trip.res = cres
-        trip.plan = cres
-        trip.ctx = cachedLeg.ctx or trip.ctx
-        trip.side = (cres.best and cres.best.side) or trip.side
+    local cres = cachedLeg and sameDest(cachedLeg.dest, trip.dest) and MR.LegRes(cachedLeg)
+    if cres then
+        adoptRes(trip, cres, cachedLeg.ctx)
         trip._needsReplan = nil
     else
         trip.res = nil
@@ -593,43 +586,59 @@ function Nav.NextStop()
     end
     trip.polys = (trip.polysByStop and trip.polysByStop[idx]) or nil
     notify("step", trip)
-    local dest = trip.dest
-    Jobs.Foreground("re-plan", function()
-        if cur ~= trip or trip.pausedAtStop or trip.stopIdx ~= idx or trip.dest ~= dest or (trip._rev or 0) ~= rev then return end
-        local ctx = State.BuildCtx(dest)
-        local planned = false
-        if ctx then
-            ctx.bans, ctx.noAlternatives = trip.bans, true
-            withTerrain(ctx, 1.0)
-            local t0 = clock()
-            local res = Router.Plan(TransitGraph, ctx)
-            WS.timing.planWall = clock() - t0
-            if cur ~= trip or trip.pausedAtStop or trip.stopIdx ~= idx or trip.dest ~= dest or (trip._rev or 0) ~= rev then return end
-            if res and res.best then
-                planned = true
-                trip._needsReplan = nil
-                trip.res, trip.ctx = res, ctx
-                trip.side = res.best.side or trip.side
-                trip.riding = nil
-                if trip.multi and trip.multi.legs then
-                    trip.multi.legs[idx] = makeLegRecord(idx, ctx, dest, res, trip.multi.legs[idx])
-                end
-                startSpirit(res, trip.side)
-                computePolys(trip)
-                notify("replan", trip)
-            end
-        end
-        if not planned then
-            trip._needsReplan = nil
-            if trip.res and trip.res.best then
-                startSpirit(trip.res, trip.side)
-                computePolys(trip)
-            else
-                notify("replan_failed", trip)
-            end
-        end
-    end)
+    replanJob(trip, true)
     return true
+end
+
+-------------------------------------------------------------------------------
+--  Editing a multi-stop trip
+-------------------------------------------------------------------------------
+-- Pure: the trip's leg records kept for new stop list `stops` (no new plan). A leg is kept
+-- where its destination still matches (re-indexed); the active leg and every later one is
+-- dropped once the active destination changed, or once the chain after it breaks.
+-- -> newLegs, hasActiveRoute, allUpcomingRouted
+local function reconcileLegs(oldLegs, stops, idx, destSame)
+    local n = #stops
+    local newLegs, used = {}, {}
+    for k = 1, n do
+        local leg = oldLegs[k]
+        if leg and sameDest(leg.dest, stops[k]) then
+            used[k] = true
+            leg.index = k
+            newLegs[k] = leg
+        end
+    end
+    for k = 1, n do
+        if not newLegs[k] then
+            for j = 1, #oldLegs do
+                if not used[j] and oldLegs[j] and sameDest(oldLegs[j].dest, stops[k]) then
+                    used[j] = true
+                    local leg = oldLegs[j]
+                    leg.index = k
+                    newLegs[k] = leg
+                    break
+                end
+            end
+            if not newLegs[k] then newLegs[k] = { index = k, dest = stops[k] } end
+        end
+    end
+    if not destSame then
+        for k = idx, n do newLegs[k] = { index = k, dest = stops[k] } end
+    else
+        local chainBroken = false
+        for k = idx + 1, n do
+            local lg = newLegs[k]
+            if chainBroken or oldLegs[k] ~= lg or not routed(lg) then
+                newLegs[k] = { index = k, dest = stops[k] }
+                chainBroken = true
+            end
+        end
+    end
+    local allUpcomingRouted = true
+    for k = idx + 1, n do
+        if not routed(newLegs[k]) then allUpcomingRouted = false; break end
+    end
+    return newLegs, routed(newLegs[idx]), allUpcomingRouted
 end
 
 function Nav.UpdateMultiStops(stops, mode, fixedEnd, multiPlan)
@@ -658,7 +667,7 @@ function Nav.UpdateMultiStops(stops, mode, fixedEnd, multiPlan)
         trip.fixedEnd = multiPlan.fixedEnd and true or false
     end
     if #raw == 1 then
-        local newDest = raw[1]
+        -- down to one stop: a plain trip
         if trip.stops ~= nil then
             trip._downgradeSeq = (trip._downgradeSeq or 0) + 1
         end
@@ -667,20 +676,12 @@ function Nav.UpdateMultiStops(stops, mode, fixedEnd, multiPlan)
         trip.multi = nil
         trip.polysByStop = nil
         trip._polyLegs = nil
-        trip.pausedAtStop = false
-        trip.pausePos = nil
-        trip.lastRefresh = nil
-        trip.lastDepTriggered = nil
-        trip._needsPauseRefresh = nil
-        trip.dest = newDest
+        clearPause(trip)
+        trip.dest = raw[1]
         local destSame = sameDest(oldDest, trip.dest)
-        local leg1 = multiPlan and multiPlan.legs and multiPlan.legs[1]
-        if leg1 and ((leg1.res and leg1.res.best) or leg1.it) then
-            local ares = leg1.res or { best = leg1.it, alternatives = {} }
-            trip.res = ares
-            trip.plan = ares
-            trip.ctx = leg1.ctx or trip.ctx
-            trip.side = (ares.best and ares.best.side) or trip.side
+        local ares = multiPlan and multiPlan.legs and multiPlan.legs[1] and MR.LegRes(multiPlan.legs[1])
+        if ares and ares.best then
+            adoptRes(trip, ares, multiPlan.legs[1].ctx)
             trip._needsReplan = nil
         elseif not destSame or not (trip.res and trip.res.best) then
             trip.res = nil
@@ -695,20 +696,13 @@ function Nav.UpdateMultiStops(stops, mode, fixedEnd, multiPlan)
             if destSame then
                 arrived()
                 return cur
-            else
-                replan()
-                return trip
             end
+            replan()
         elseif not destSame or trip._needsReplan or not (trip.res and trip.res.best) then
             trip._needsReplan = true
             replan()
         else
-            Jobs.Foreground("follow", function()
-                if cur ~= trip or trip.pausedAtStop then return end
-                startSpirit(trip.res, trip.side)
-                computePolys(trip)
-            end)
-            notify("replan", trip)
+            startFollowing(trip)
         end
         return trip
     end
@@ -720,96 +714,24 @@ function Nav.UpdateMultiStops(stops, mode, fixedEnd, multiPlan)
     trip.stopIdx = idx
     trip.dest = trip.stops[idx]
     local destSame = sameDest(oldDest, trip.dest)
+    local oldLegs = trip.multi and trip.multi.legs
     if multiPlan then
         trip._needsPauseRefresh = nil
         if multiPlan.stops and #multiPlan.stops == n then
             trip.multi = multiPlan
-        elseif multiPlan.legs and trip.multi and trip.multi.legs and #multiPlan.legs == n - idx + 1 then
-            local newLegs = {}
-            for k = 1, idx - 1 do newLegs[k] = trip.multi.legs[k] end
-            for j = 1, #multiPlan.legs do
-                local leg = multiPlan.legs[j]
-                leg.index = idx + j - 1
-                newLegs[idx + j - 1] = leg
-            end
-            trip.multi.stops = copyArray(trip.stops)
-            trip.multi.legs = newLegs
-            trip.multi.arrive = multiPlan.arrive or (newLegs[n] and newLegs[n].arrive)
-            local dep = (newLegs[1] and newLegs[1].depart) or trip.multi.depart or State.Now()
-            trip.multi.totalSeconds = (trip.multi.arrive or dep) - dep
-            trip.multi.complete = multiPlan.complete
-        elseif wasPaused and multiPlan.legs and trip.multi and trip.multi.legs and #multiPlan.legs == n - idx then
-            local newLegs = {}
-            for k = 1, idx do newLegs[k] = trip.multi.legs[k] end
-            for j = 1, #multiPlan.legs do
-                local leg = multiPlan.legs[j]
-                leg.index = idx + j
-                newLegs[idx + j] = leg
-            end
-            trip.multi.stops = copyArray(trip.stops)
-            trip.multi.legs = newLegs
-            trip.multi.arrive = multiPlan.arrive or (newLegs[n] and newLegs[n].arrive)
-            local dep = (newLegs[1] and newLegs[1].depart) or trip.multi.depart or State.Now()
-            trip.multi.totalSeconds = (trip.multi.arrive or dep) - dep
-            trip.multi.complete = multiPlan.complete
+        elseif multiPlan.legs and oldLegs and #multiPlan.legs == n - idx + 1 then
+            MR.Splice(trip.multi, idx, multiPlan, trip.stops)             -- the active stop on
+        elseif wasPaused and multiPlan.legs and oldLegs and #multiPlan.legs == n - idx then
+            MR.Splice(trip.multi, idx + 1, multiPlan, trip.stops)         -- the stops after the pause
         else
             trip.multi = multiPlan
         end
     elseif trip.multi then
         trip.multi.stops = copyArray(trip.stops)
-        if trip.multi.legs then
-            local oldLegs = trip.multi.legs
-            local newLegs, used = {}, {}
-            for k = 1, n do
-                local leg = oldLegs[k]
-                if leg and sameDest(leg.dest, trip.stops[k]) then
-                    used[k] = true
-                    leg.index = k
-                    newLegs[k] = leg
-                end
-            end
-            for k = 1, n do
-                if not newLegs[k] then
-                    for j = 1, #oldLegs do
-                        if not used[j] and oldLegs[j] and sameDest(oldLegs[j].dest, trip.stops[k]) then
-                            used[j] = true
-                            local leg = oldLegs[j]
-                            leg.index = k
-                            newLegs[k] = leg
-                            break
-                        end
-                    end
-                    if not newLegs[k] then
-                        newLegs[k] = { index = k, dest = trip.stops[k] }
-                    end
-                end
-            end
-            if not destSame then
-                for k = idx, n do
-                    newLegs[k] = { index = k, dest = trip.stops[k] }
-                end
-            else
-                local chainBroken = false
-                for k = idx + 1, n do
-                    local lg = newLegs[k]
-                    if chainBroken or oldLegs[k] ~= lg or not (lg and (lg.res or lg.it)) then
-                        newLegs[k] = { index = k, dest = trip.stops[k] }
-                        chainBroken = true
-                    end
-                end
-            end
+        if oldLegs then
+            local newLegs, hasActiveRoute, allUpcomingRouted = reconcileLegs(oldLegs, trip.stops, idx, destSame)
             trip.multi.legs = newLegs
-            local lastLeg = newLegs[n]
-            local firstLeg = newLegs[1]
-            local hasActiveRoute = newLegs[idx] and (newLegs[idx].res or newLegs[idx].it) and true or false
-            local allUpcomingRouted = true
-            for k = idx + 1, n do
-                local lg = newLegs[k]
-                if not (lg and (lg.res or lg.it)) then
-                    allUpcomingRouted = false
-                    break
-                end
-            end
+            local lastLeg, firstLeg = newLegs[n], newLegs[1]
             if hasActiveRoute and allUpcomingRouted and lastLeg and lastLeg.arrive then
                 trip.multi.arrive = lastLeg.arrive
                 local dep = (firstLeg and firstLeg.depart) or trip.multi.depart or State.Now()
@@ -820,9 +742,7 @@ function Nav.UpdateMultiStops(stops, mode, fixedEnd, multiPlan)
                 trip.multi.totalSeconds = nil
                 trip.multi.complete = false
             end
-            if not allUpcomingRouted then
-                trip._needsPauseRefresh = true
-            end
+            if not allUpcomingRouted then trip._needsPauseRefresh = true end
         end
     elseif idx < n then
         trip._needsPauseRefresh = true
@@ -837,7 +757,7 @@ function Nav.UpdateMultiStops(stops, mode, fixedEnd, multiPlan)
         end
     end
     local activeLeg = trip.multi and trip.multi.legs and trip.multi.legs[idx]
-    local activeMatches = activeLeg and (activeLeg.res or activeLeg.it) and sameDest(activeLeg.dest, trip.dest)
+    local activeMatches = activeLeg and routed(activeLeg) and sameDest(activeLeg.dest, trip.dest)
     if not destSame then
         trip.bans = Nav.SettingBans(trip.dest)
         trip.polys = (multiPlan and trip.polysByStop and trip.polysByStop[idx]) or nil
@@ -851,268 +771,110 @@ function Nav.UpdateMultiStops(stops, mode, fixedEnd, multiPlan)
     end
     if activeMatches and (not wasPaused or idx == 1 or not destSame) then
         if multiPlan or (destSame and not (trip.res and trip.res.best)) then
-            local ares = activeLeg.res or { best = activeLeg.it, alternatives = {} }
-            trip.res = ares
-            trip.plan = ares
-            trip.ctx = activeLeg.ctx or trip.ctx
-            trip.side = (ares.best and ares.best.side) or trip.side
+            adoptRes(trip, MR.LegRes(activeLeg), activeLeg.ctx)
             trip.bans = Nav.SettingBans(trip.dest)
             if multiPlan then trip._needsReplan = nil end
         end
     end
     if wasPaused then
-        if idx >= n then
-            trip.pausedAtStop = false
-            trip.pausePos = nil
-            trip.lastRefresh = nil
-            trip.lastDepTriggered = nil
-            trip._needsPauseRefresh = nil
-            if destSame then
+        if idx >= n or not destSame then
+            -- the pause ends: at the last stop already, or the stop it waited at is gone
+            local atLast = idx >= n
+            clearPause(trip)
+            if atLast and destSame then
                 arrived()
                 return cur
-            else
-                replan()
-                return trip
             end
-        elseif not destSame then
-            trip.pausedAtStop = false
-            trip.pausePos = nil
-            trip.lastRefresh = nil
-            trip.lastDepTriggered = nil
-            trip._needsPauseRefresh = nil
             replan()
             return trip
-        else
-            local needsImmediateRefresh = trip._needsPauseRefresh == true
-            if not needsImmediateRefresh and trip.multi and trip.multi.legs then
-                for k = idx + 1, n do
-                    local lg = trip.multi.legs[k]
-                    if not (lg and (lg.res or lg.it)) then
-                        needsImmediateRefresh = true
-                        break
-                    end
-                end
-            end
-            if needsImmediateRefresh then
-                trip.lastRefresh = -1e9
-                trip._needsPauseRefresh = true
-            else
-                trip.lastRefresh = State.Now()
-            end
-            local m, x, y = State.PlayerPos()
-            if m then trip.pausePos = { map = m, x = x, y = y } end
-            computePolys(trip)
-            notify("refresh", trip)
         end
+        local needsImmediateRefresh = trip._needsPauseRefresh == true
+        if not needsImmediateRefresh and trip.multi and trip.multi.legs then
+            for k = idx + 1, n do
+                if not routed(trip.multi.legs[k]) then needsImmediateRefresh = true; break end
+            end
+        end
+        if needsImmediateRefresh then
+            trip.lastRefresh = -1e9
+            trip._needsPauseRefresh = true
+        else
+            trip.lastRefresh = State.Now()
+        end
+        local m, x, y = State.PlayerPos()
+        if m then trip.pausePos = { map = m, x = x, y = y } end
+        computePolys(trip)
+        notify("refresh", trip)
+    elseif not destSame or trip._needsReplan or not (trip.res and trip.res.best) then
+        trip._needsReplan = true
+        replan()
     else
-        if not destSame or trip._needsReplan or not (trip.res and trip.res.best) then
-            trip._needsReplan = true
-            replan()
-        else
-            Jobs.Foreground("follow", function()
-                if cur ~= trip or trip.pausedAtStop then return end
-                startSpirit(trip.res, trip.side)
-                computePolys(trip)
-            end)
-            notify("replan", trip)
-        end
+        startFollowing(trip)
     end
     return trip
 end
 
--- /transit <name>: plan, print, follow at once
-local function go(dest)
-    Nav.Plan(dest, function(res, ctx, info)
-        if not res then
-            if ctx and string.find(tostring(ctx), "position") then once("noctx:" .. tostring(ctx), "cannot plan: " .. tostring(ctx))
-            else Print((ctx == "no way found" and "no way found to " .. tostring(dest.name)) or ("cannot plan: " .. tostring(ctx))) end
-            return
-        end
-        Print(string.format("to %s (%s):", dest.name or "?", ctx.faction))
-        describe(res.best, ctx.now, "Best")
-        for i, a in ipairs(res.alternatives) do describe(a, ctx.now, "Alternative " .. i .. " (without " .. table.concat(a.banned or {}, ", ") .. ")") end
-        if info.taxiCount == 0 then Print("note: " .. info.taxi) end
-        if info.epochCount == 0 then Print("note: no transport timings (" .. info.epochs .. "); waits are estimated") end
-        Nav.Follow(dest, res, 1, ctx, { fromCommand = true })
-    end)
-end
-
--------------------------------------------------------------------------------
---  Self-test: the Lua planner on the JS planner's fixed cases
--------------------------------------------------------------------------------
-local function selftest()
-    if type(TransitSelfTest) ~= "table" then Print("no self-test data (Data/SelfTest.lua)"); return end
-    Jobs.Foreground("selftest", function()
-        local pass, fail = 0, 0
-        for _, c in ipairs(TransitSelfTest) do
-            local t0 = clock()
-            local res = Router.Plan(TransitGraph, c.ctx)
-            local ms = clock() - t0
-            local b, e = res.best, c.expect
-            local modes = b and Router.ModeSeq(b.legs) or "none"
-            local ok = b and abs(b.seconds - e.seconds) <= 1 and modes == e.modes
-            if ok then pass = pass + 1 else fail = fail + 1 end
-            Print(string.format("%s %s: %.3f s %s (JS %.3f s %s) %.0f ms", ok and "|cff40ff40pass|r" or "|cffff4040FAIL|r", c.id,
-                b and b.seconds or -1, modes, e.seconds, e.modes, ms))
-        end
-        Print(string.format("self-test: %d passed, %d failed", pass, fail))
-    end)
-end
-
--------------------------------------------------------------------------------
---  Status
--------------------------------------------------------------------------------
-local function status()
-    local c = State.CharDB()
-    local sp = State.Speeds()
-    Print(string.format("speeds: run %.2f (%d samples), mounted %s (%d samples%s), form %s (%d samples)",
-        sp.run, #c.speeds.run, sp.mounted and string.format("%.2f", sp.mounted) or "-", #c.speeds.mounted,
-        c.seenMounted and ", seen mounted" or ", never seen mounted", sp.form and string.format("%.2f", sp.form) or "-", #c.speeds.form))
-    local _, _, taxiNote = State.KnownTaxi()
-    Print("flight masters: " .. taxiNote)
-    if WS.Terrain then Print("ground paths: " .. WS.Terrain.Status()) end
-    local t = State.Now()
-    local _, hNote = State.Hearth(t)
-    Print("hearthstone: " .. tostring(hNote))
-    local _, tpNote = State.Teleports(t, State.Class())
-    Print("teleports: " .. tpNote)
-    local _, _, epNote = State.Epochs(t)
-    Print("transport timings: " .. epNote)
-    if WS.Clock and WS.Clock.Status then Print("clocks: " .. tostring(WS.Clock.Status())) end
-    if WS.timing.planWall then Print(string.format("last plan: %.0f ms wall", WS.timing.planWall)) end
-    local s = Nav.Settings()
-    Print(string.format("smart nav: prefer roads %s, safe drops %s", s.preferRoads ~= false and "on" or "off", s.allowDropShortcuts ~= false and "on" or "off"))
-    Print(string.format("settings: hearthstone %s, class teleports %s; jobs: %s, %d queued", s.useHearth and "on" or "off", s.useTeleports and "on" or "off",
-        Jobs.ForegroundName() or "idle", Jobs.BackgroundCount()))
-    local n = 0
-    for _ in pairs(WS.failures) do n = n + 1 end
-    if n > 0 then
-        local l = {}
-        for k, v in pairs(WS.failures) do l[#l + 1] = k .. " (" .. tostring(v) .. ")" end
-        table.sort(l)
-        Print("API calls that failed or are missing: " .. table.concat(l, "; "))
-    end
-    if cur then Print("active: to " .. tostring(cur.dest.name) .. (Spirit.IsActive() and string.format(", %.0f yd off the path", Spirit.offPath or 0) or ", no ground path right now")) end
-end
-
--------------------------------------------------------------------------------
---  Commands
--------------------------------------------------------------------------------
-local HELP = {
-    "/transit  - open the search (also: the minimap button, the key binding, Directions on the world map)",
-    "/transit <place>  - lead me there now and print the itinerary (debugging; inn:<name> for inns)",
-    "/transit #<n>  - pick from the last list;  /transit pin  - go to my map pin",
-    "/transit rest  |  /transit mail  - route to the nearest faction-safe rest area or mailbox",
-    "/transit friend [name]  - find a friend (opens picker, or requests location from <name>)",
-    "/transit stop  |  /transit status  |  /transit selftest  |  /transit ui (component gallery)",
-}
-
-local function pinDest()
+-- the user's map pin as a destination, or nil, why
+function Nav.PinDest()
     if not (C_Map and C_Map.GetUserWaypoint) then return nil, "map pins are not available" end
-    local ok, point = Try("C_Map.GetUserWaypoint", C_Map.GetUserWaypoint)
+    local ok, point = WS.Try("C_Map.GetUserWaypoint", C_Map.GetUserWaypoint)
     if not ok or not point then return nil, "no map pin set: place one on the world map first" end
-    local okW, cont, world = Try("GetWorldPosFromMapPos", C_Map.GetWorldPosFromMapPos, point.uiMapID, point.position)
-    if not okW or not world or not Num(cont) or not Num(world.x) then return nil, "cannot read the pin's world position" end
+    local okW, cont, world = WS.Try("GetWorldPosFromMapPos", C_Map.GetWorldPosFromMapPos, point.uiMapID, point.position)
+    if not okW or not world or not WS.Num(cont) or not WS.Num(world.x) then return nil, "cannot read the pin's world position" end
     return { name = "Map pin", map = cont, x = world.x, y = world.y }
 end
-Nav.PinDest = pinDest
-
-local function ui(name, ...)
-    local U = WS.UI
-    local fn = U and U[name]
-    if type(fn) == "function" then return fn(...) end
-    Print("the interface is not loaded")
-end
-
-local function command(msg)
-    msg = string.gsub(msg or "", "^%s*(.-)%s*$", "%1")
-    local cmd, arg = string.match(msg, "^(%S*)%s*(.-)$")
-    cmd = string.lower(cmd or "")
-    if msg == "" then ui("TogglePalette")
-    elseif cmd == "help" then for _, l in ipairs(HELP) do Print(l) end
-    elseif cmd == "ui" then ui("ToggleGallery")
-    elseif cmd == "stop" then stop("stopped.")
-    elseif cmd == "status" then status()
-    elseif cmd == "selftest" then selftest()
-    elseif cmd == "pin" then
-        local d, why = pinDest()
-        if d then go(d) else Print(why) end
-    elseif cmd == "rest" then
-        if WS.POI and WS.POI.HasCategory and WS.POI.HasCategory("rest", State.Class()) then ui("PlanNearest", "rest")
-        else Print("nearest rest area is unavailable: no POI provider is loaded") end
-    elseif cmd == "mail" or cmd == "mailbox" then
-        if WS.POI and WS.POI.HasCategory and WS.POI.HasCategory("mail", State.Class()) then ui("PlanNearest", "mail")
-        else Print("nearest mailbox is unavailable: no POI provider is loaded") end
-    elseif cmd == "friend" then ui("OpenFriends", arg)
-    elseif string.match(msg, "^#%d+$") then
-        local c = lastCands and lastCands[tonumber(string.sub(msg, 2))]
-        if not c then Print("no such choice"); return end
-        go({ name = c.name, map = c.map, x = c.x, y = c.y })
-    else
-        local side = Router.SideOf(State.Faction())
-        local hits = findPlaces(msg, side)
-        if #hits == 0 then Print("no place matches \"" .. msg .. "\""); return end
-        local a, b = hits[1], hits[2]
-        if b and a.score == b.score and a.ok == b.ok and a.rank == b.rank then
-            lastCands = {}
-            Print("\"" .. msg .. "\" matches several places; /transit #<n> picks one:")
-            for i = 1, math.min(#hits, 8) do lastCands[i] = hits[i]; Print(string.format("  #%d %s", i, hits[i].name)) end
-            return
-        end
-        go({ name = a.name, map = a.map, x = a.x, y = a.y })
-    end
-end
-WS.Command = command
-SLASH_TRANSIT1 = "/transit"
-if not SlashCmdList then SlashCmdList = {} end
-SlashCmdList.TRANSIT = command
 
 -------------------------------------------------------------------------------
 --  Driver: every frame
 -------------------------------------------------------------------------------
+-- paused at a stop: re-plan the stops after it from here (they may re-order in "fastest")
 local function pauseRefresh(st, map, x, y)
     local trip = cur
     if not trip or not trip.pausedAtStop or not trip.stops then return end
     local idx = trip.stopIdx or 1
-    local rev = trip._rev or 0
     trip.lastRefresh = st
     trip._needsPauseRefresh = nil
     trip.pausePos = { map = map, x = x, y = y }
     local rem = {}
     for k = idx + 1, #trip.stops do rem[#rem + 1] = trip.stops[k] end
     if #rem == 0 then return end
+    local s = snapshot(trip)
     Jobs.Foreground("re-plan", function()
-        if cur ~= trip or not trip.pausedAtStop or (trip.stopIdx or 1) ~= idx or (trip._rev or 0) ~= rev then return end
-        local ctx = State.BuildCtx(rem[1])
+        if stale(s) then return end
+        local ctx = Nav.PlanCtx(rem[1])
         if not ctx then return end
-        ctx.bans = Nav.SettingBans()
         local plan
         if trip.mode == "fastest" and #rem >= 2 then
             plan = MR.SolveAndChain(TransitGraph, ctx, rem, { mode = "fastest", fixedEnd = trip.fixedEnd })
         else
             plan = MR.Chain(TransitGraph, ctx, rem)
         end
-        if cur ~= trip or not trip.pausedAtStop or (trip.stopIdx or 1) ~= idx or (trip._rev or 0) ~= rev then return end
+        if stale(s) then return end
         if not plan or not plan.complete then return end
-        for j = 1, #rem do
-            trip.stops[idx + j] = plan.stops[j]
-            if trip.multi and trip.multi.stops then trip.multi.stops[idx + j] = plan.stops[j] end
-            if trip.multi and trip.multi.legs and plan.legs and plan.legs[j] then
-                local leg = plan.legs[j]
-                leg.index = idx + j
-                trip.multi.legs[idx + j] = leg
-            end
-        end
-        if trip.multi then
-            trip.multi.arrive = plan.arrive or (trip.multi.legs[#trip.stops] and trip.multi.legs[#trip.stops].arrive)
-            local dep = (trip.multi.legs and trip.multi.legs[1] and trip.multi.legs[1].depart) or trip.multi.depart or st
-            trip.multi.totalSeconds = (trip.multi.arrive or dep) - dep
-            trip.multi.complete = plan.complete
-        end
+        for j = 1, #rem do trip.stops[idx + j] = plan.stops[j] end
+        if trip.multi then MR.Splice(trip.multi, idx + 1, plan, trip.stops) end
         computePolys(trip)
         trip._autoRefreshSeq = (trip._autoRefreshSeq or 0) + 1
         notify("refresh", trip)
     end)
+end
+
+-- the next boat / zeppelin / tram of the leg after the pause leaves within 5 s (once per departure)
+local function departureDue(trip, st)
+    local nxt = trip.multi and trip.multi.legs and trip.multi.legs[(trip.stopIdx or 1) + 1]
+    local legs = nxt and nxt.it and nxt.it.legs
+    if not legs then return false end
+    for _, ml in ipairs(legs) do
+        if (ml.mode == "boat" or ml.mode == "zeppelin" or ml.mode == "tram") and not ml.estimatedWait then
+            local dep = (ml.depart or 0) + (ml.wait or 0)
+            local depKey = floor(dep * 10 + 0.5)
+            if st + 1e-6 >= dep - 5 and trip.lastDepTriggered ~= depKey then
+                trip.lastDepTriggered = depKey
+                return true
+            end
+            return false
+        end
+    end
+    return false
 end
 
 local lastSample, lastCheck = 0, 0
@@ -1127,7 +889,11 @@ local function onUpdate()
     local t = now()
     for i = #delayed, 1, -1 do
         local d = delayed[i]
-        if t >= d.at then table.remove(delayed, i); d.fn() end
+        if t >= d.at then
+            table.remove(delayed, i)
+            local ok, err = pcall(d.fn)
+            if not ok then failure("timer", err) end
+        end
     end
     if t - lastSample >= 1 then lastSample = t; State.SampleSpeed() end
     if not cur then return end
@@ -1144,23 +910,7 @@ local function onUpdate()
         if not due and cur.pausePos and (map ~= cur.pausePos.map or hyp(x, y, cur.pausePos.x, cur.pausePos.y) > OFF_PATH + 1e-6) then
             due = true
         end
-        if not due and cur.multi and cur.multi.legs then
-            local nxt = cur.multi.legs[(cur.stopIdx or 1) + 1]
-            local legs = nxt and nxt.it and nxt.it.legs
-            if legs then
-                for _, ml in ipairs(legs) do
-                    if (ml.mode == "boat" or ml.mode == "zeppelin" or ml.mode == "tram") and not ml.estimatedWait then
-                        local dep = (ml.depart or 0) + (ml.wait or 0)
-                        local depKey = floor(dep * 10 + 0.5)
-                        if st + 1e-6 >= dep - 5 and cur.lastDepTriggered ~= depKey then
-                            due = true
-                            cur.lastDepTriggered = depKey
-                        end
-                        break
-                    end
-                end
-            end
-        end
+        if not due then due = departureDue(cur, st) end
         if due then pauseRefresh(st, map, x, y) end
         return
     end
@@ -1195,6 +945,12 @@ end
 for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "PLAYER_CONTROL_GAINED", "HEARTHSTONE_BOUND",
     "TAXIMAP_OPENED", "UI_INFO_MESSAGE" }) do register(e) end
 
+-- something changed the ways (a landing, a flight master learned): plan again soon
+local function replanSoon()
+    if not cur then return end
+    if cur.pausedAtStop then cur.lastRefresh = -1e9 else cur.lastPlan = -1e9 end
+end
+
 events:SetScript("OnEvent", function(_, event, arg1, arg2)
     if event == "ADDON_LOADED" then
         if arg1 == "iZeroth_Transit" then
@@ -1208,9 +964,7 @@ events:SetScript("OnEvent", function(_, event, arg1, arg2)
         if WS.Flight then
             -- live flight: tell the UI, and plan again from where the player lands
             WS.Flight.On(function(ev, fl)
-                if ev == "land" and cur and not fl.aborted then
-                    if cur.pausedAtStop then cur.lastRefresh = -1e9 else cur.lastPlan = -1e9 end
-                end
+                if ev == "land" and not fl.aborted then replanSoon() end
                 notify("flight", ev, fl)
             end)
         end
@@ -1225,13 +979,13 @@ events:SetScript("OnEvent", function(_, event, arg1, arg2)
         local n = State.CaptureTaxiMap()
         if n > 0 then
             Print(n .. " flight master(s) recorded.")
-            if cur then if cur.pausedAtStop then cur.lastRefresh = -1e9 else cur.lastPlan = -1e9 end end
+            replanSoon()
         end
     elseif event == "UI_INFO_MESSAGE" then
         local learned = State.OnNewTaxiPath(arg2)
         if learned then
             Print("flight master recorded: " .. learned .. ".")
-            if cur then if cur.pausedAtStop then cur.lastRefresh = -1e9 else cur.lastPlan = -1e9 end end
+            replanSoon()
         end
     end
 end)
