@@ -27,7 +27,7 @@ local function build()
     overlay:SetFrameLevel(Minimap:GetFrameLevel() + 3)
     lines = {}
     endDot = overlay:CreateTexture(nil, "OVERLAY")
-    endDot:SetTexture("Interface\\AddOns\\iZeroth\\Media\\circle")
+    endDot:SetTexture("Interface\\AddOns\\iZeroth_Transit\\Media\\circle")
     endDot:SetVertexColor(R, G, B, 1)
     endDot:SetSize(9, 9)
     endDot:Hide()
