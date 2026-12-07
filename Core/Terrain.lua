@@ -48,7 +48,7 @@ function T.Status(map)
         if ok and s then pack = " [" .. tostring(s) .. "]" end
     end
     return "terrain router" .. pack .. (T.lastReason and (", last search: " .. T.lastReason) or "")
-        .. (T.lastYards and string.format(", last path %d yd", T.lastYards) or "")
+        .. (T.lastYards and string.format(", last path %d yd", math.floor(T.lastYards + 0.5)) or "")
 end
 
 local function same(a, map, tx, ty)

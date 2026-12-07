@@ -27,7 +27,7 @@
 - **Clean-room boundary:** Zero third-party addon code or baked data dumps. Runtime interop with external addons is permitted **only** inside isolated read-only adapters under `Core/Adapters/` (`QuestiePOI.lua`, `TripviewClockSync.lua`). No third-party addon names in runtime code, TOCs or `README.md` (CI clean-room gate).
 - **Standalone first (D1-B):** Transit runs without iZeroth (floating panels, own `Media/`). The only `OptionalDeps` is the first-party `iZeroth` phone; the only hard dependency is `iZeroth_Transit`, and only from the `iZeroth_Transit_Nav_*` pack TOCs (CI enforces this ACL).
 - **Lua 5.1 compatibility:** All addon `.lua` files must parse cleanly with `luac5.1 -p` and preserve `WS.Nav` ownership in `Core/Main.lua` (navmesh router is `Core/NavEngine.lua` / `WS.NavEngine`).
-- **Nav packs are schema 2 only:** `Core/NavEngine.lua` registers schema 2 packs (adaptive `clusterN`, span flags, off-mesh, coarse edges v2); the packer's `--schema 1` output is refused. Re-bake with `tools/nav/bake.sh` (env `WOW`, `TC_BIN`, `TRANSIT_EXTRACT_OUT`, optional `TRANSIT_ROADS`); never hardcode machine paths in `tools/` (`grep -rn '/home/' tools/` must stay empty outside wave-owned legacy tests).
+- **Nav packs are schema 2 only:** `Core/NavEngine.lua` registers schema 2 packs (adaptive `clusterN`, span flags, off-mesh, coarse edges v2); the packer's `--schema 1` output is refused. Re-bake with `tools/nav/bake.sh` (env `WOW`, `TC_BIN`, `TRANSIT_EXTRACT_OUT`, optional `TRANSIT_ROADS`); never hardcode machine paths in `tools/` (`grep -rn '/home/' tools/` must stay empty).
 - **JS oracle (D6-A):** keep `tools/lib/router.js` (+ `ground.js`, `heap.js`) in lockstep with `Core/Router.lua` / `Core/Ground.lua` - it is the differential oracle and the `Data/SelfTest.lua` generator. A Lua planner change lands with the matching JS change and a parity case in `tools/test/router.test.js`. Likewise `tools/nav/pack/cost.js` `makeProfile` mirrors NavEngine `profileOf` (parity test in `nav-pack.test.js`).
 
 ## 4. Verification Gate Discipline
@@ -38,5 +38,5 @@
   - Lua syntax check on touched files: `luac5.1 -p <touched .lua files>`
   - Targeted unit test(s): `node --test tools/test/<spec>.test.js`
 - **Wave convergence only (never inside individual feature workers):**
-  - Full data rebuild & test suite: `npm run build:data && npm test` (includes `tools/test/e2e/tier1..5`)
+  - Full data rebuild & test suite: `npm run build:data && npm test` (includes `tools/test/e2e/tier4-scenarios.test.js` and `tier5-adversarial.test.js`)
   - Clean-room `grep` hygiene check across runtime code, TOCs, and `README.md`.
