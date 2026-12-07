@@ -825,9 +825,6 @@ S.Render = render
 -------------------------------------------------------------------------------
 local replanMulti     -- forward
 
-local function settingsChanged()
-    Nav.SettingsChanged()
-end
 local function buildPopover()
     local pw = 252
     popover = CreateFrame("Frame", nil, UIParent)
@@ -843,20 +840,17 @@ local function buildPopover()
         y = y - 18
     end
     lab("Route")
-    popover.toggles = {
-        K.Toggle(popover, "Use hearthstone", function() return Nav.Settings().useHearth end, function(v) Nav.Settings().useHearth = v; settingsChanged() end, pw - 32),
-        K.Toggle(popover, "Use class teleports", function() return Nav.Settings().useTeleports end, function(v) Nav.Settings().useTeleports = v; settingsChanged() end, pw - 32),
-        K.Toggle(popover, "Route on the minimap", function() return Nav.Settings().minimapRoute end, function(v) Nav.Settings().minimapRoute = v end, pw - 32),
-        K.Toggle(popover, "Route to corpse when dead", function() return Nav.Settings().corpseRoute end, function(v) Nav.Settings().corpseRoute = v end, pw - 32),
-        K.Toggle(popover, "Suggest land & re-book flights", function() return Nav.Settings().allowSplitFlights end, function(v) Nav.Settings().allowSplitFlights = v; settingsChanged() end, pw - 32),
-        K.Toggle(popover, "Prefer roads", function() return Nav.Settings().preferRoads end, function(v) Nav.Settings().preferRoads = v; settingsChanged() end, pw - 32),
-        K.Toggle(popover, "Safe ledge shortcuts", function() return Nav.Settings().allowDropShortcuts end, function(v) Nav.Settings().allowDropShortcuts = v; settingsChanged() end, pw - 32),
-        K.Toggle(popover, "Flight pill outside a trip", function() return Nav.Settings().adHocFlightPill end, function(v) Nav.Settings().adHocFlightPill = v end, pw - 32),
-        K.Toggle(popover, "Phone (iZeroth)", function() return WS.Phone ~= nil and WS.Phone.ModeOn() end, function(v)
-            popover:Hide()
-            if WS.Phone then WS.Phone.SetMode(v) end
-        end, pw - 32),
-    }
+    -- every switch comes from Nav.SETTINGS (shared with the iZeroth phone Settings page)
+    popover.toggles = {}
+    for _, d in ipairs(Nav.SETTINGS) do
+        local key = d.key
+        popover.toggles[#popover.toggles + 1] = K.Toggle(popover, d.label,
+            function() return Nav.Settings()[key] end, function(v) Nav.SetSetting(key, v) end, pw - 32)
+    end
+    popover.toggles[#popover.toggles + 1] = K.Toggle(popover, "Phone (iZeroth)", function() return WS.Phone ~= nil and WS.Phone.ModeOn() end, function(v)
+        popover:Hide()
+        if WS.Phone then WS.Phone.SetMode(v) end
+    end, pw - 32)
     for _, t in ipairs(popover.toggles) do t:SetPoint("TOPLEFT", popover, "TOPLEFT", 16, y); y = y - 32 end
     y = y - 8
     popover.stop = K.Button(popover, "Stop navigation", "ghost", { height = 32, onClick = function() Nav.Stop(); popover:Hide() end })

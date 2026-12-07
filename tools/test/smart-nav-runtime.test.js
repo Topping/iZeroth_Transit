@@ -189,11 +189,14 @@ test('TAXI_VERSION 3 wipes a polluted taxiVersion 2 cache on load', () => {
 });
 
 test('iZeroth Phone settings list registers every Smart Nav switch', () => {
-  const src = fs.readFileSync(path.join(ROOT, 'UI', 'PhoneApps.lua'), 'utf8');
-  const settings = src.slice(src.indexOf('settings = {'));
+  // PhoneApps builds its list from Nav.SETTINGS (Core/Main.lua); parity is checked at runtime in ui-flow.test.js
+  const phone = fs.readFileSync(path.join(ROOT, 'UI', 'PhoneApps.lua'), 'utf8');
+  assert.ok(phone.includes('Nav.SETTINGS'), 'PhoneApps settings come from Nav.SETTINGS');
+  const main = fs.readFileSync(path.join(ROOT, 'Core', 'Main.lua'), 'utf8');
+  const settings = main.slice(main.indexOf('Nav.SETTINGS = {'));
   for (const [label, key] of [['Prefer roads', 'preferRoads'], ['Safe ledge shortcuts', 'allowDropShortcuts'],
     ['Suggest land & re-book flights', 'allowSplitFlights'], ['Flight pill outside a trip', 'adHocFlightPill']]) {
-    assert.ok(settings.includes(`navSwitch("${label}", "${key}"`), label);
+    assert.ok(new RegExp(`key = "${key}",\\s*label = "${label.replace(/[&]/g, '\\$&')}"`).test(settings), label);
   }
 });
 

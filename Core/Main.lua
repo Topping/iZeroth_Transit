@@ -119,20 +119,40 @@ end
 -------------------------------------------------------------------------------
 --  Settings (TransitDB.ui) and listeners
 -------------------------------------------------------------------------------
+-- The one declarative list of user switches (TransitDB.ui). Drives the defaults below, the
+-- standalone RouteSheet settings popover and the iZeroth phone Settings page, so they never drift.
+--   key: TransitDB.ui field; label: switch text; default: value when unset;
+--   replan: flipping it changes routes (calls Nav.SettingsChanged); group: route | smart | display | privacy.
+-- Order is part of the contract: the phone app's settings[1] is "Use hearthstone".
+Nav.SETTINGS = {
+    { key = "useHearth",          label = "Use hearthstone",                default = true, replan = true,  group = "route" },
+    { key = "useTeleports",       label = "Use class teleports",            default = true, replan = true,  group = "route" },
+    { key = "minimapRoute",       label = "Route on the minimap",           default = true, replan = false, group = "display" },
+    { key = "corpseRoute",        label = "Route to corpse when dead",      default = true, replan = false, group = "route" },
+    { key = "allowFriendLoc",     label = "Allow friend location requests", default = true, replan = false, group = "privacy" },
+    { key = "preferRoads",        label = "Prefer roads",                   default = true, replan = true,  group = "smart" },   -- ground paths favour roads
+    { key = "allowDropShortcuts", label = "Safe ledge shortcuts",           default = true, replan = true,  group = "smart" },   -- ground paths may take safe ledge drops
+    { key = "allowSplitFlights",  label = "Suggest land & re-book flights", default = true, replan = true,  group = "smart" },   -- highlight faster land-and-rebook flights
+    { key = "adHocFlightPill",    label = "Flight pill outside a trip",     default = true, replan = false, group = "display" }, -- pill on flights that are not part of a trip
+}
 function Nav.Settings()
     local db = State.DB()
     if type(db.ui) ~= "table" then db.ui = {} end
     local s = db.ui
-    if s.useHearth == nil then s.useHearth = true end
-    if s.useTeleports == nil then s.useTeleports = true end
-    if s.minimapRoute == nil then s.minimapRoute = true end
-    if s.corpseRoute == nil then s.corpseRoute = true end
-    if s.allowFriendLoc == nil then s.allowFriendLoc = true end
-    if s.allowSplitFlights == nil then s.allowSplitFlights = true end   -- highlight faster land-and-rebook flights
-    if s.adHocFlightPill == nil then s.adHocFlightPill = true end       -- pill on flights that are not part of a trip
-    if s.preferRoads == nil then s.preferRoads = true end               -- ground paths favour roads
-    if s.allowDropShortcuts == nil then s.allowDropShortcuts = true end -- ground paths may take safe ledge drops
+    for _, d in ipairs(Nav.SETTINGS) do
+        if s[d.key] == nil then s[d.key] = d.default end
+    end
     return s
+end
+-- write one switch; route-changing switches re-plan the trip (and forget cached terrain)
+function Nav.SetSetting(key, v)
+    Nav.Settings()[key] = v
+    for _, d in ipairs(Nav.SETTINGS) do
+        if d.key == key then
+            if d.replan then Nav.SettingsChanged() end
+            return
+        end
+    end
 end
 -- the settings as router bans (nil when nothing is switched off); a ghost only walks
 function Nav.SettingBans(dest)

@@ -37,8 +37,15 @@ local function transitHeight()
     if WS.RouteSheet.IsShown() then return WS.RouteSheet.ContentHeight() end
     return WS.Palette.ContentHeight()
 end
-local function navSwitch(label, key, changed)
-    return { label, function() return Nav.Settings()[key] end, function(v) Nav.Settings()[key] = v; if changed then Nav.SettingsChanged() end end }
+-- the phone Settings page lists every switch in Nav.SETTINGS (same list as the RouteSheet popover)
+local function navSwitch(d)
+    local key = d.key
+    return { d.label, function() return Nav.Settings()[key] end, function(v) Nav.SetSetting(key, v) end }
+end
+local function navSettings()
+    local list = {}
+    for i, d in ipairs(Nav.SETTINGS) do list[i] = navSwitch(d) end
+    return list
 end
 
 Z.RegisterApp({
@@ -147,14 +154,7 @@ Z.RegisterApp({
         return { label = "Navigating", title = tostring(trip.dest and trip.dest.name or "?"),
             text = "Arrive in " .. K.Dur((it.arrive or t) - t) .. (l and (" · " .. WS.RouteSheet.LegText(l)) or "") .. (badge and (" · " .. badge) or "") }
     end,
-    settings = {
-        navSwitch("Use hearthstone", "useHearth", true), navSwitch("Use class teleports", "useTeleports", true),
-        navSwitch("Route on the minimap", "minimapRoute"), navSwitch("Route to corpse when dead", "corpseRoute"),
-        navSwitch("Allow friend location requests", "allowFriendLoc"),
-        navSwitch("Prefer roads", "preferRoads", true), navSwitch("Safe ledge shortcuts", "allowDropShortcuts", true),
-        navSwitch("Suggest land & re-book flights", "allowSplitFlights", true),
-        navSwitch("Flight pill outside a trip", "adHocFlightPill"),
-    },
+    settings = navSettings(),
 })
 
 -------------------------------------------------------------------------------

@@ -11,7 +11,8 @@ const fs = require('fs');
 const path = require('path');
 const { newState, ROOT } = require('./lua-harness');
 
-const IZEROTH_ROOT = path.join(ROOT, '..', 'iZeroth');
+// host addon: sibling checkout (../iZeroth) or IZEROTH_DIR (isolated worktrees)
+const IZEROTH_ROOT = path.resolve(ROOT, process.env.IZEROTH_DIR || path.join('..', 'iZeroth'));
 const readToc = (dir, name) => fs.readFileSync(path.join(dir, name), 'utf8')
   .split(/\r?\n/).filter(l => l && !l.startsWith('#')).map(l => l.trim());
 const IZEROTH_TOC = readToc(IZEROTH_ROOT, 'iZeroth.toc');
@@ -60,7 +61,7 @@ function bootPlayer({ name, faction, map, x, y, subzone, zone, inInstance, insta
     ${inInstance ? 'function UnitPosition() return nil end' : ''}
   `);
   if (withPhone) {
-    for (const f of IZEROTH_TOC) h.file(path.join('..', 'iZeroth', f));
+    for (const f of IZEROTH_TOC) h.file(path.join(IZEROTH_ROOT, f));
   }
   for (const f of TRANSIT_TOC) h.file(f);
   h.exec(`
@@ -95,9 +96,12 @@ test('two-player Find a Friend over Battle.net with iZeroth phone notifications 
   assert.equal(aStep1.sent[0].id, 42);
   assert.equal(aStep1.ui.outgoing.state, 'waiting');
 
-  // Deliver REQ to Player B via BN_CHAT_MSG_ADDON (sender gameAccountID = 77)
+  // Deliver REQ to Player B via BN_CHAT_MSG_ADDON (sender gameAccountID = 77, Arthas on B's BNet list)
   const reqMsg = aStep1.sent[0].msg;
   B.exec(`
+    __mock.bnetFriends = {
+      { accountName = "ArthasTag", gameAccountInfo = { isOnline = true, clientProgram = "WoW", gameAccountID = 77, characterName = "Arthas", areaName = "Orgrimmar", factionName = "Horde" } }
+    }
     __fire("BN_CHAT_MSG_ADDON", "iZTransitLoc", ${JSON.stringify(reqMsg)}, "WHISPER", 77)
     local inc = Transit.Friends.Incoming()
     local reqId = inc[1] and inc[1].id
@@ -210,4 +214,99 @@ test('WHISPER flow: decline, inside instance, ignored sender, privacy toggle, an
     __out = Transit.Friends.Outgoing()
   `);
   assert.equal(A.json('__out').state, 'timeout');
+});
+
+test('spoofing (D7-A): identity, display and rate limits come from the verified sender, never p[3]', () => {
+  const B = bootPlayer({ name: 'Baine', faction: 'Horde', map: 1, x: -440, y: -2596, withPhone: false });
+  B.exec(`
+    __mock.ignored["Spammer"] = true
+    __mock.bnetFriends = {
+      { accountName = "ThrallTag", gameAccountInfo = { isOnline = true, clientProgram = "WoW", gameAccountID = 5, characterName = "Thrall" } }
+    }
+    local F = Transit.Friends
+    local out = {}
+    -- 1. whisper from Mallory claiming to be "Jaina": shown as Mallory
+    __fire("CHAT_MSG_ADDON", "iZTransitLoc", "REQ|s1|Jaina|Alliance", "WHISPER", "Mallory-Realm")
+    out.w = { short = F.Incoming()[1].short, sender = F.Incoming()[1].sender, key = F.Incoming()[1].senderKey, target = F.Incoming()[1].target }
+    -- 2. same sender, new forged name: still rate-limited on the verified sender
+    __fire("CHAT_MSG_ADDON", "iZTransitLoc", "REQ|s2|Someone|Horde", "WHISPER", "Mallory-Realm")
+    out.afterRate = F.PendingCount()
+    -- 3. ignored player cannot get through by forging a friendly name
+    __fire("CHAT_MSG_ADDON", "iZTransitLoc", "REQ|s3|Friendly|Horde", "WHISPER", "Spammer")
+    out.afterIgnored = F.PendingCount()
+    -- 4. BNet: name from the friend list by gameAccountID, not the payload
+    __fire("BN_CHAT_MSG_ADDON", "iZTransitLoc", "REQ|s4|Spammer|Horde", "WHISPER", 5)
+    out.b = { short = F.Incoming()[1].short, key = F.Incoming()[1].senderKey, bnetId = F.Incoming()[1].bnetId }
+    -- 5. BNet account we cannot resolve -> dropped
+    __fire("BN_CHAT_MSG_ADDON", "iZTransitLoc", "REQ|s5|Thrall|Horde", "WHISPER", 999)
+    out.afterUnknown = F.PendingCount()
+    -- 6. no event sender at all -> dropped even with a payload name
+    F.OnMessage(F.PREFIX, "REQ|s6|Thrall|Horde", "whisper", nil, nil)
+    out.afterNoSender = F.PendingCount()
+    -- 7. a flood of distinct senders: incoming stays bounded
+    __tick(20)
+    for i = 1, 40 do __fire("CHAT_MSG_ADDON", "iZTransitLoc", "REQ|f" .. i .. "|X|Horde", "WHISPER", "Flood" .. i) end
+    out.flood = F.PendingCount()
+    for i = 1, 30 do __tick(5); F.Tick() end
+    out.afterExpire = F.PendingCount()
+    __out = out
+  `);
+  const o = B.json('__out');
+  assert.deepEqual(o.w, { short: 'Mallory', sender: 'Mallory-Realm', key: 'w:mallory-realm', target: 'Mallory-Realm' });
+  assert.equal(o.afterRate, 1, 'forged name does not reset the rate limit');
+  assert.equal(o.afterIgnored, 1, 'ignored sender rejected despite forged name');
+  assert.deepEqual(o.b, { short: 'Thrall', key: 'bnet:5', bnetId: 5 });
+  assert.equal(o.afterUnknown, 2, 'unresolvable BNet account rejected');
+  assert.equal(o.afterNoSender, 2, 'request without verified sender rejected');
+  assert.ok(o.flood <= 8, 'incoming bounded under a flood: ' + o.flood);
+  assert.equal(o.afterExpire, 0);
+});
+
+test('unsolicited or forged LOC / INST / DENY replies are rejected', () => {
+  const A = bootPlayer({ name: 'Arthas', faction: 'Horde', map: 1, x: 1630, y: -4430, withPhone: false });
+  A.exec(`
+    local F = Transit.Friends
+    local out = {}
+    -- no request pending: replies are ignored
+    __fire("CHAT_MSG_ADDON", "iZTransitLoc", "LOC|x1|1|0|0|Horde|Nowhere", "WHISPER", "Mallory")
+    out.none = F.Outgoing() == nil
+    F.Request("Sylvanas")
+    local id = F.Outgoing().id
+    -- right id, wrong sender (a third party who learned or guessed the id)
+    __fire("CHAT_MSG_ADDON", "iZTransitLoc", "LOC|" .. id .. "|1|0|0|Horde|Trap", "WHISPER", "Mallory")
+    __fire("CHAT_MSG_ADDON", "iZTransitLoc", "INST|" .. id .. "|Trap", "WHISPER", "Mallory")
+    __fire("CHAT_MSG_ADDON", "iZTransitLoc", "DENY|" .. id, "WHISPER", "Mallory")
+    -- right id, right name, wrong transport (BNet spoof of a whisper request)
+    __fire("BN_CHAT_MSG_ADDON", "iZTransitLoc", "DENY|" .. id, "WHISPER", 42)
+    out.afterForged = F.Outgoing().state
+    -- right sender, wrong id
+    __fire("CHAT_MSG_ADDON", "iZTransitLoc", "DENY|nope", "WHISPER", "Sylvanas")
+    out.afterWrongId = F.Outgoing().state
+    -- the friend we asked (realm-qualified sender still matches)
+    __fire("CHAT_MSG_ADDON", "iZTransitLoc", "DENY|" .. id, "WHISPER", "Sylvanas-Realm")
+    out.final = F.Outgoing().state
+
+    -- BNet request: only the asked gameAccountID may answer
+    __mock.bnetFriends = {
+      { accountName = "BaineTag", gameAccountInfo = { isOnline = true, clientProgram = "WoW", gameAccountID = 42, characterName = "Baine" } }
+    }
+    __tick(20)
+    F.Request(F.List()[1])
+    local bid = F.Outgoing().id
+    __fire("BN_CHAT_MSG_ADDON", "iZTransitLoc", "INST|" .. bid .. "|Trap", "WHISPER", 43)
+    __fire("CHAT_MSG_ADDON", "iZTransitLoc", "INST|" .. bid .. "|Trap", "WHISPER", "Baine")
+    out.bnetForged = F.Outgoing().state
+    __fire("BN_CHAT_MSG_ADDON", "iZTransitLoc", "INST|" .. bid .. "|Deadmines", "WHISPER", 42)
+    out.bnetReal = F.Outgoing().state
+    out.bnetMsg = F.Outgoing().message
+    __out = out
+  `);
+  const o = A.json('__out');
+  assert.equal(o.none, true);
+  assert.equal(o.afterForged, 'waiting', 'replies from anyone but the asked friend are ignored');
+  assert.equal(o.afterWrongId, 'waiting');
+  assert.equal(o.final, 'denied');
+  assert.equal(o.bnetForged, 'waiting');
+  assert.equal(o.bnetReal, 'instance');
+  assert.match(o.bnetMsg, /Deadmines/);
 });

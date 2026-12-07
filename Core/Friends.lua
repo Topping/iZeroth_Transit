@@ -5,7 +5,9 @@
 --  via C_ChatInfo.SendAddonMessage / CHAT_MSG_ADDON).
 --
 --  Wire protocol (prefix "iZTransitLoc"):
---    REQ|<id>|<senderName>|<faction>
+--    REQ|<id>|<senderName>|<faction>   (<senderName> is informational only: identity,
+--                                       display name and rate limits always come from
+--                                       the verified event sender / BNet gameAccountID)
 --    LOC|<id>|<map>|<x>|<y>|<faction>|<zone>
 --    INST|<id>|<instanceName>
 --    DENY|<id>
@@ -24,11 +26,17 @@ local IN_TTL = 60          -- incoming request expires after 60 s
 local OUT_TTL = 30         -- outgoing request times out after 30 s
 local RATE_LIMIT = 15      -- minimum seconds between requests from the same sender
 local MAX_ZONE = 64
+local MAX_ID = 32          -- request ids are short ("<tenths>_<seq>"); longer ones are junk
+local MAX_INCOMING = 8     -- pending incoming requests kept at once (oldest dropped)
+local MAX_LASTFROM = 64    -- rate-limit memory; stale entries are pruned before it grows past this
+local BURST_WINDOW, BURST_MAX = 10, 6   -- at most 6 new requests surface per 10 s, whoever sends them
 
 local seq = 0
 local incoming = {}        -- array of { id, sender, short, faction, transport, target, bnetId, at, expiresAt }
 local outgoing = nil       -- { id, friend, state, message, at, expiresAt, dest }
 local lastFrom = {}        -- [senderKey] = GetTime()
+local lastFromN = 0
+local burst = { at = -1e9, n = 0 }
 local subs = {}
 
 local function now() return GetTime and GetTime() or 0 end
@@ -75,6 +83,56 @@ local function allowed()
     local db = State and State.DB and State.DB()
     if type(db) == "table" and type(db.ui) == "table" and db.ui.allowFriendLoc == false then return false end
     return true
+end
+
+-- the verified BNet friend behind a gameAccountID -> character name (or nil: not a WoW friend we can see)
+local function bnetName(bnetId)
+    if bnetId == nil then return nil end
+    if C_BattleNet and type(C_BattleNet.GetGameAccountInfoByID) == "function" then
+        local ok, ga = pcall(C_BattleNet.GetGameAccountInfoByID, bnetId)
+        if ok and type(ga) == "table" and type(ga.characterName) == "string" and ga.characterName ~= ""
+            and not WS.IsSecret(ga.characterName) then
+            return ga.characterName
+        end
+    end
+    if type(BNGetNumFriends) == "function" and C_BattleNet and type(C_BattleNet.GetFriendAccountInfo) == "function" then
+        local okN, total = pcall(BNGetNumFriends)
+        total = okN and Num(total) or 0
+        for i = 1, total do
+            local okA, acc = pcall(C_BattleNet.GetFriendAccountInfo, i)
+            local ga = okA and type(acc) == "table" and acc.gameAccountInfo
+            if type(ga) == "table" and ga.gameAccountID == bnetId then
+                local n = type(ga.characterName) == "string" and ga.characterName or ""
+                if n == "" then n = type(acc.accountName) == "string" and acc.accountName or "" end
+                return n ~= "" and n or nil
+            end
+        end
+    end
+    return nil
+end
+-- whisper names: "Name" and "Name-Realm" are the same person when one side has no realm
+local function sameWhisperName(a, b)
+    if type(a) ~= "string" or type(b) ~= "string" or a == "" or b == "" then return false end
+    a, b = string.lower(a), string.lower(b)
+    if a == b then return true end
+    if string.find(a, "-", 1, true) and string.find(b, "-", 1, true) then return false end
+    return shortName(a) == shortName(b)
+end
+-- does a reply really come from the friend we asked?
+local function fromPendingFriend(transport, sender, bnetId)
+    local f = outgoing and outgoing.friend
+    if type(f) ~= "table" then return false end
+    if f.transport == "bnet" then
+        return transport == "bnet" and bnetId ~= nil and bnetId == f.bnetId
+    end
+    return transport == "whisper" and sameWhisperName(sender, f.target or f.name)
+end
+local function pruneLastFrom(t)
+    local n = 0
+    for k, at in pairs(lastFrom) do
+        if t - at >= RATE_LIMIT or t < at then lastFrom[k] = nil else n = n + 1 end
+    end
+    lastFromN = n
 end
 
 -------------------------------------------------------------------------------
@@ -277,26 +335,45 @@ function F.OnMessage(prefix, msg, transport, sender, bnetId)
 
     if kind == "REQ" then
         if not allowed() then return end
-        local rawName = (p[3] and p[3] ~= "") and p[3] or shortName(sender or "")
-        local short = shortName(rawName)
+        if #id > MAX_ID then return end
+        -- identity comes only from what WoW verified: the whisper sender or the BNet game account
+        local who, key
+        if transport == "bnet" then
+            if bnetId == nil then return end
+            who = bnetName(bnetId)
+            key = "bnet:" .. tostring(bnetId)
+        elseif transport == "whisper" and type(sender) == "string" and sender ~= "" then
+            who = sender
+            key = "w:" .. string.lower(sender)
+        end
+        if not who then return end
+        local short = cleanField(shortName(who), 48)
         if short == "" then return end
-        if isIgnored(sender) or isIgnored(short) then return end
-        local key = transport == "bnet" and ("bnet:" .. tostring(bnetId)) or ("w:" .. string.lower(short))
-        if lastFrom[key] and t - lastFrom[key] < RATE_LIMIT then return end
+        if isIgnored(who) or isIgnored(short) then return end
+        if lastFrom[key] and t - lastFrom[key] < RATE_LIMIT and t >= lastFrom[key] then return end
+        if t - burst.at >= BURST_WINDOW or t < burst.at then burst.at, burst.n = t, 0 end
+        if burst.n >= BURST_MAX then return end
+        burst.n = burst.n + 1
+        if not lastFrom[key] then
+            if lastFromN >= MAX_LASTFROM then pruneLastFrom(t) end
+            if lastFromN >= MAX_LASTFROM then return end
+            lastFromN = lastFromN + 1
+        end
         lastFrom[key] = t
         -- replace any older pending request from the same sender
         for i = #incoming, 1, -1 do
             if incoming[i].senderKey == key then table.remove(incoming, i) end
         end
+        while #incoming >= MAX_INCOMING do table.remove(incoming) end
         local req = {
             id = id,
-            sender = sender or short,
+            sender = who,
             short = short,
             senderKey = key,
-            faction = p[4] or "",
+            faction = cleanField(p[4], 16),
             transport = transport,
-            target = transport == "whisper" and (sender or short) or nil,
-            bnetId = bnetId,
+            target = transport == "whisper" and sender or nil,
+            bnetId = transport == "bnet" and bnetId or nil,
             at = t,
             expiresAt = t + IN_TTL,
         }
@@ -305,9 +382,10 @@ function F.OnMessage(prefix, msg, transport, sender, bnetId)
 
     elseif kind == "LOC" then
         if not (outgoing and outgoing.id == id and outgoing.state == "waiting") then return end
+        if not fromPendingFriend(transport, sender, bnetId) then return end
         local map, x, y = tonumber(p[3]), tonumber(p[4]), tonumber(p[5])
         if not (map and x and y) then return end
-        local fac, zone = p[6] or "", p[7] or ""
+        local fac, zone = cleanField(p[6], 16), cleanField(p[7], MAX_ZONE)
         local name = outgoing.friend.name
         local dest = {
             key = "friend:" .. name,
@@ -329,7 +407,9 @@ function F.OnMessage(prefix, msg, transport, sender, bnetId)
 
     elseif kind == "INST" then
         if not (outgoing and outgoing.id == id and outgoing.state == "waiting") then return end
-        local inst = (p[3] and p[3] ~= "") and p[3] or "an instance"
+        if not fromPendingFriend(transport, sender, bnetId) then return end
+        local inst = cleanField(p[3], MAX_ZONE)
+        if inst == "" then inst = "an instance" end
         outgoing.state = "instance"
         outgoing.message = outgoing.friend.name .. " is inside " .. inst
         outgoing.expiresAt = t + 15
@@ -337,6 +417,7 @@ function F.OnMessage(prefix, msg, transport, sender, bnetId)
 
     elseif kind == "DENY" then
         if not (outgoing and outgoing.id == id and outgoing.state == "waiting") then return end
+        if not fromPendingFriend(transport, sender, bnetId) then return end
         outgoing.state = "denied"
         outgoing.message = outgoing.friend.name .. " declined to share location"
         outgoing.expiresAt = t + 15
@@ -357,6 +438,7 @@ function F.Tick(t)
             emit("expired", r)
         end
     end
+    if lastFromN > 0 then pruneLastFrom(t) end
     if outgoing and outgoing.state == "waiting" and t >= outgoing.expiresAt then
         outgoing.state = "timeout"
         outgoing.message = "No response from " .. outgoing.friend.name .. " (busy or Transit not installed)"
