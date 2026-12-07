@@ -9,16 +9,19 @@
 --      per-route phaseOffset table; routes without verified alignment are
 --      safely ignored.
 --    * Submits readings to WS.Clock.Calibrate with src = "peer" and
---      conservative accuracy max(acc, 1.5).
+--      conservative accuracy max(acc, WS.Clock.MinAcc("X")) (1.5 s).
+--    * Dormant while no route has a verified offset: IsAvailable() is false, so
+--      no prefix and no listener are registered; the first SetPhaseOffset(s)
+--      that adds one starts it (WS.ClockSync.Start).
 -------------------------------------------------------------------------------
 local WS = Transit or {}
 Transit = WS
 local TV = {}
 WS.TripviewClockSync = TV
 
-local max, huge = math.max, math.huge
+local max = math.max
 local PREFIX = "AzTripview"
-local MIN_ACC = 1.5
+local SRC_CHAR = "X"               -- an external read-only feed (Clock.MinAcc)
 
 -- Verified per-route phase-0 offsets (seconds): ourEpoch = inboundEpoch + offset.
 -- Only routes independently verified against DB2 trajectories belong here;
@@ -26,35 +29,23 @@ local MIN_ACC = 1.5
 local PHASE_OFFSETS = {}
 
 local onReadingCb = nil
-local prefixRegistered = false
-local frame = nil
+local listening = false
 
 -------------------------------------------------------------------------------
 --  Helpers
 -------------------------------------------------------------------------------
-local function num(v)
-    if WS.Num then return WS.Num(v) end
-    if type(v) ~= "number" or v ~= v or v == huge or v == -huge then return nil end
-    return v
+local num = WS.Num                 -- finite plain numbers only (Core/State.lua)
+
+local function minAcc()
+    local C = WS.Clock
+    return (C and type(C.MinAcc) == "function") and C.MinAcc(SRC_CHAR) or 1.5
 end
 
-local function shortName(name)
-    if type(name) ~= "string" then return "" end
-    return string.match(name, "^([^%-]+)") or name
-end
-
-local function isSelfSender(sender)
-    if not UnitName or type(sender) ~= "string" or sender == "" then return false end
-    local ok, me
-    if WS.Quiet then
-        ok, me = WS.Quiet("UnitName", UnitName, "player")
-    else
-        ok, me = pcall(UnitName, "player")
-    end
-    if not ok or type(me) ~= "string" or (WS.IsSecret and WS.IsSecret(me)) or me == "" then
-        return false
-    end
-    return string.lower(shortName(sender)) == string.lower(shortName(me))
+-- a verified offset was added: start the listener (ClockSync starts available adapters)
+local function wake()
+    if next(PHASE_OFFSETS) == nil then return end
+    local CS = WS.ClockSync
+    if CS and type(CS.Start) == "function" then CS.Start() end
 end
 
 local function parseInbound(msg)
@@ -83,6 +74,7 @@ function TV.SetPhaseOffset(routeKey, offset)
     end
     if num(offset) then
         PHASE_OFFSETS[routeKey] = offset
+        wake()
     end
 end
 
@@ -94,6 +86,7 @@ function TV.SetPhaseOffsets(tbl)
             PHASE_OFFSETS[k] = v
         end
     end
+    wake()
 end
 
 function TV.GetPhaseOffset(routeKey)
@@ -103,43 +96,31 @@ end
 -------------------------------------------------------------------------------
 --  Read-only Adapter (mode = "ro")
 -------------------------------------------------------------------------------
-local function registerPrefix()
-    if prefixRegistered then return true end
-    if C_ChatInfo and type(C_ChatInfo.RegisterAddonMessagePrefix) == "function" then
-        local ok = pcall(C_ChatInfo.RegisterAddonMessagePrefix, PREFIX)
-        if ok then prefixRegistered = true end
+local function onMessage(msg, _channel, sender, event)
+    if event ~= "CHAT_MSG_ADDON" or WS.IsSelfSender(sender) then return end
+    local routeKey, ep, acc, at = parseInbound(msg)
+    if not routeKey then return end
+    local offset = PHASE_OFFSETS[routeKey]
+    if not num(offset) then return end
+    local mappedEpoch = ep + offset
+    local conservativeAcc = max(acc, minAcc())
+    if type(onReadingCb) == "function" then
+        onReadingCb(routeKey, mappedEpoch, conservativeAcc, at, "peer", sender, SRC_CHAR)
+    elseif WS.Clock and type(WS.Clock.Calibrate) == "function" then
+        pcall(WS.Clock.Calibrate, routeKey, mappedEpoch, conservativeAcc, "peer", sender, at)
     end
-    return prefixRegistered
 end
 
 local adapter = {
     id = "tripview-ro",
     mode = "ro",
+    -- dormant (nothing registered in game) until a route has a verified offset
     IsAvailable = function()
-        return C_ChatInfo ~= nil and type(C_ChatInfo.RegisterAddonMessagePrefix) == "function"
+        return next(PHASE_OFFSETS) ~= nil
     end,
     Start = function(onReading)
         onReadingCb = onReading
-        registerPrefix()
-        if not frame and type(CreateFrame) == "function" then
-            frame = CreateFrame("Frame")
-            pcall(frame.RegisterEvent, frame, "CHAT_MSG_ADDON")
-            frame:SetScript("OnEvent", function(_, event, prefix, msg, _channel, sender)
-                if event ~= "CHAT_MSG_ADDON" or prefix ~= PREFIX then return end
-                if isSelfSender(sender) then return end
-                local routeKey, ep, acc, at = parseInbound(msg)
-                if not routeKey then return end
-                local offset = PHASE_OFFSETS[routeKey]
-                if not num(offset) then return end
-                local mappedEpoch = ep + offset
-                local conservativeAcc = max(acc, MIN_ACC)
-                if type(onReadingCb) == "function" then
-                    onReadingCb(routeKey, mappedEpoch, conservativeAcc, at, "peer", sender)
-                elseif WS.Clock and type(WS.Clock.Calibrate) == "function" then
-                    pcall(WS.Clock.Calibrate, routeKey, mappedEpoch, conservativeAcc, "peer", sender, at)
-                end
-            end)
-        end
+        if not listening then listening = WS.Comm.Listen(PREFIX, onMessage) end
     end,
 }
 

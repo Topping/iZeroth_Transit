@@ -18,7 +18,7 @@ WS.UI = WS.UI or {}     -- filled by UI/*.lua (TogglePalette, ToggleGallery)
 local cur          -- the trip: { dest, res = {best}, plan, sel, ctx, side, bans, lastPlan, polys, fromCommand, claimedBy }
 local said = {}    -- one-time messages
 local delayed = {} -- { at, fn }
-local settingsSeq, pendingSettingsSeq = 0, nil
+local settingsSeq, settingsPending = 0, false   -- settingsPending: a settings re-optimise not yet announced
 WS.timing = {}
 
 local function clock() return debugprofilestop and debugprofilestop() or 0 end
@@ -489,7 +489,7 @@ function Nav.Stop(msg) stop(msg) end
 function Nav.SettingsChanged()
     if WS.Terrain and WS.Terrain.Forget then WS.Terrain.Forget() end
     settingsSeq = settingsSeq + 1
-    pendingSettingsSeq = nil
+    settingsPending = false
     if cur then
         cur._settingsSeq = (cur._settingsSeq or 0) + 1
         local it = cur.plan and (cur.sel == 1 and cur.plan.best or (cur.plan.alternatives and cur.plan.alternatives[cur.sel - 1]))
@@ -512,10 +512,8 @@ function Nav.SettingsChanged()
         local rem = {}
         for k = idx, #trip.stops do rem[#rem + 1] = trip.stops[k] end
         if #rem >= 2 and MR and MR.PlanAsync then
-            pendingSettingsSeq = mySeq
-            local done = false
-            MR.PlanAsync(rem, { mode = "fastest", fixedEnd = trip.fixedEnd and true or false }, function(plan)
-                done = true
+            settingsPending = true
+            local job = MR.PlanAsync(rem, { mode = "fastest", fixedEnd = trip.fixedEnd and true or false }, function(plan)
                 if not stale(s) and (trip._settingsSeq or 0) == tripSeq and plan and plan.complete then
                     -- the stops before the active one stay; the re-ordered rest follows them
                     local orderedRem = (plan.orderedStops and #plan.orderedStops == #rem) and plan.orderedStops or rem
@@ -524,15 +522,16 @@ function Nav.SettingsChanged()
                     for _, st in ipairs(orderedRem) do combined[#combined + 1] = st end
                     Nav.UpdateMultiStops(combined, "fastest", trip.fixedEnd, plan)
                 end
-                if settingsSeq == mySeq and not Jobs.ForegroundBusy() then
-                    pendingSettingsSeq = nil
-                    notify("settings", cur)
-                end
             end)
-            if done and settingsSeq == mySeq and not Jobs.ForegroundBusy() then
-                pendingSettingsSeq = nil
-                notify("settings", cur)
+            -- announced once the planner is idle: after this job ends (done, or dropped for another)
+            local function announce()
+                Jobs.WhenIdle(function()
+                    if settingsSeq ~= mySeq or not settingsPending then return end
+                    settingsPending = false
+                    notify("settings", cur)
+                end)
             end
+            if type(job) == "table" then Jobs.OnEnd(job, announce) else announce() end
             return
         end
     end
@@ -547,7 +546,7 @@ local function arrived()
         if WS.Terrain then WS.Terrain.Forget() end
         Spirit.Stop()
         trip._rev = (trip._rev or 0) + 1
-        setPaused(trip, (trip._needsPauseRefresh or pendingSettingsSeq ~= nil) and -1e9 or State.Now())
+        setPaused(trip, (trip._needsPauseRefresh or settingsPending) and -1e9 or State.Now())
         trip._needsPauseRefresh = nil
         notify("pause", trip)
         return
@@ -876,11 +875,6 @@ local lastSample, lastCheck = 0, 0
 local function onUpdate()
     State.TickClock()
     Jobs.Step()
-    if pendingSettingsSeq and not Jobs.ForegroundBusy() then
-        local seq = pendingSettingsSeq
-        pendingSettingsSeq = nil
-        if seq == settingsSeq then notify("settings", cur) end
-    end
     local t = now()
     for i = #delayed, 1, -1 do
         local d = delayed[i]

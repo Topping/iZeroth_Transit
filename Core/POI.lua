@@ -31,11 +31,7 @@ local providers = {}
 local nextOrder = 0
 local zoneResolver = nil
 
-local function num(v)
-    if WS.Num then return WS.Num(v) end
-    if type(v) ~= "number" or v ~= v then return nil end
-    return v
-end
+local num = WS.Num                 -- finite plain numbers only (Core/State.lua)
 
 local function hyp(ax, ay, bx, by)
     local dx, dy = ax - bx, ay - by

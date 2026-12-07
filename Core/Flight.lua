@@ -6,6 +6,7 @@
 --    WS.Flight.Active(now)      -> state while UnitOnTaxi("player"), else nil
 --    WS.Flight.Polyline(ids)    -> { {x, y}, ... } of the direct TaxiPaths `ids` (TransitFlightPaths), or nil
 --    WS.Flight.LearnedTimes()   -> { ["fpA>fpB"] = seconds, ["fpA>fpM>fpB"] = seconds }
+--                                  (learned only from chains the client confirmed hop by hop)
 --    WS.Flight.On(fn)           -> fn(event, state): "takeoff", "update", "land"
 --
 --  SavedVariables: TransitDB.flightTimes[key] = { sec, n, at };  key = "fp<a>>fp<b>[>fp<c>...]".
@@ -191,12 +192,14 @@ function F.CaptureMap()
     end
 end
 
--- Blizzard's chain for the clicked slot: { originNode, hop1 node, ..., destNode }
+-- Blizzard's chain for the clicked slot: { originNode, hop1 node, ..., destNode }, confirmed.
+-- confirmed: the hops came from GetNumRoutes / TaxiGetNodeSlot. Otherwise the chain is a bare
+-- { origin, dest } guess that may hide stopovers: it is shown, never learned.
 local function chainFor(slot)
     local dest = slotNode and slotNode[slot]
     local origin = slotNode and slotNode.current
     if not dest then return nil end
-    local chain = {}
+    local chain, confirmed = {}, false
     if type(GetNumRoutes) == "function" and type(TaxiGetNodeSlot) == "function" then
         local ok, n = WS.Quiet("GetNumRoutes", GetNumRoutes, slot)
         n = ok and WS.Num(n) or 0
@@ -208,13 +211,15 @@ local function chainFor(slot)
             if i == 1 then chain[1] = sId end
             chain[#chain + 1] = dId
         end
+        confirmed = #chain >= 2
     end
-    if #chain < 2 then chain = { origin, dest } end
+    if #chain < 2 then chain, confirmed = { origin, dest }, false end
     if not chain[1] or chain[#chain] ~= dest then return nil end
-    return chain
+    return chain, confirmed
 end
 
--- seconds of a chain of nodes: the learned chain time, else per hop learned / DB2
+-- seconds of a chain of nodes: the learned chain time, else the sum of per hop learned / DB2
+-- times (nil when any hop has neither), learned, pathIds
 local function plannedSeconds(chain)
     local ids = {}
     for i, n in ipairs(chain) do ids[i] = "fp" .. n end
@@ -224,23 +229,26 @@ local function plannedSeconds(chain)
         local f = flightOf(ids[i], ids[i + 1])
         local l = ft[ids[i] .. ">" .. ids[i + 1]]
         if type(l) == "table" and type(l.sec) == "number" then total = total + l.sec
-        elseif f then total = total + f.seconds end
+        elseif f and type(f.seconds) == "number" then total = total + f.seconds
+        else total = nil end
         pathIds[i] = f and f.pathId or false
+        if not total then break end
     end
-    for i = 1, #pathIds do if not pathIds[i] then pathIds = nil; break end end
+    if pathIds and #pathIds < #ids - 1 then pathIds = nil end
+    if pathIds then for i = 1, #pathIds do if not pathIds[i] then pathIds = nil; break end end end
     local whole = ft[table.concat(ids, ">")]
     if type(whole) == "table" and type(whole.sec) == "number" then return whole.sec, true, pathIds end
-    if total <= 0 then return nil, false, pathIds end
+    if not total or total <= 0 then return nil, false, pathIds end
     return total, false, pathIds
 end
 
 function F.OnTakeTaxiNode(slot)
     slot = WS.Num(slot)
     if not slot then return end
-    local chain = chainFor(slot)
+    local chain, confirmed = chainFor(slot)
     if not chain then pending = nil; return end
     local secs, learned, pathIds = plannedSeconds(chain)
-    pending = { chain = chain, at = now(), seconds = secs, learned = learned, hops = pathIds }
+    pending = { chain = chain, confirmed = confirmed, at = now(), seconds = secs, learned = learned, hops = pathIds }
 end
 function F.OnEarlyLanding()
     if active then active.aborted = true end
@@ -274,6 +282,7 @@ local function newFlight(t, valid)
     local f = { startedAt = t, calibrated = false, tracked = valid and p ~= nil, aborted = false }
     if p then
         f.chain = p.chain
+        f.confirmed = p.confirmed and true or false
         f.originNode, f.destNode = p.chain[1], p.chain[#p.chain]
         f.originName, f.destName = nodeName(f.originNode), nodeName(f.destNode)
         f.hops = p.hops
@@ -330,7 +339,7 @@ local function finish(t)
     refresh(f, t)
     local sec = t - f.startedAt
     f.landedAt, f.duration = t, sec
-    local ok = f.tracked and f.chain and not f.aborted and not f.tainted and sec >= MIN_LEARN and sec <= MAX_LEARN
+    local ok = f.tracked and f.chain and f.confirmed and not f.aborted and not f.tainted and sec >= MIN_LEARN and sec <= MAX_LEARN
     if ok then
         local ids = {}
         for i, n in ipairs(f.chain) do ids[i] = "fp" .. n end
@@ -366,10 +375,9 @@ end
 function F.Taint() if active then active.tainted = true end; sawGround = false end
 
 -------------------------------------------------------------------------------
---  Driver
+--  Driver: events, and a UnitOnTaxi poll every TICK (WS.Every, Core/State.lua)
 -------------------------------------------------------------------------------
 local frame = CreateFrame and CreateFrame("Frame")
-local acc = 0
 if frame then
     for _, e in ipairs({ "PLAYER_LOGIN", "TAXIMAP_OPENED", "PLAYER_ENTERING_WORLD" }) do pcall(frame.RegisterEvent, frame, e) end
     frame:SetScript("OnEvent", function(_, event)
@@ -382,11 +390,5 @@ if frame then
             F.Taint()
         end
     end)
-    frame:SetScript("OnUpdate", function(_, dt)
-        acc = acc + (type(dt) == "number" and dt or 0)
-        if acc < TICK then return end
-        acc = 0
-        local ok, err = pcall(F.Tick)
-        if not ok then WS.failures = WS.failures or {}; WS.failures["Flight.Tick"] = WS.failures["Flight.Tick"] or tostring(err) end
-    end)
 end
+if WS.Every then WS.Every(TICK, "Flight.Tick", function() F.Tick() end) end
