@@ -723,14 +723,14 @@ local function profileOf(P, opts)
         local v = 1
         if P.ev == 2 then
             hx[fl] = (hostBit == F_HOSTILE_A and hasBit(fl, EF_HOSTILE_A)) or (hostBit == F_HOSTILE_H and hasBit(fl, EF_HOSTILE_H))
-            if flagsOn and not roads and hasBit(fl, EF_ROAD) then v = v / P.roadDiscount end
             if not drops and hasBit(fl, EF_DROP) then v = nil end
         end
         fmul[fl] = v
     end
 
     pf = { mul = mul, cmul = cmul, ind = ind, dl = dl, dp = dp, noDrops = not drops, hmul = hmul,
-           cArr = cArr, cArr2 = cArr2, yArr = yArr, w1 = w1, w2 = w2, fmul = fmul, hx = hx, hxs = (hp - 1) / m }
+           cArr = cArr, cArr2 = cArr2, yArr = yArr, w1 = w1, w2 = w2, fmul = fmul, hx = hx, hxs = (hp - 1) / m,
+           noRoadFloor = (flagsOn and not roads) and outMul or 0 }
     if P.nprof >= 8 then P.prof = {}; P.nprof = 0 end
     P.prof[sig] = pf
     P.nprof = P.nprof + 1
@@ -1059,7 +1059,7 @@ local function coarseSearch(P, seeds, seedCost, seedYards, reverse, pf, goalCost
     local cArr, cArr2, yArr, w1, w2, fmul = pf.cArr, pf.cArr2, pf.yArr, pf.w1, pf.w2, pf.fmul
     local eFl, eArc, aCost, aYd, aKind = P.eFl, P.eArc, P.aCost, P.aYd, P.aKind
     local hx, hxs, eHost = pf.hx, pf.hxs, P.eHost
-    local noDrops = pf.noDrops
+    local noDrops, noRoadFloor = pf.noDrops, pf.noRoadFloor or 0
     local starts, list = reverse and P.rStart or P.fStart, reverse and P.rList or P.fList
     local ends = reverse and P.eFrom or P.eTo
     local pX, pY = P.pX, P.pY
@@ -1102,9 +1102,13 @@ local function coarseSearch(P, seeds, seedCost, seedYards, reverse, pf, goalCost
                         local fl = eFl[e]
                         local fm = fmul[fl]
                         if fm then
-                            c = (cArr[e] * w1 + cArr2[e] * w2) * fm
-                            if hx[fl] then c = c + eHost[e] * hxs end
                             ey = yArr[e]
+                            c = (cArr[e] * w1 + cArr2[e] * w2) * fm
+                            if noRoadFloor > 0 then
+                                local flr = ey * noRoadFloor
+                                if flr > c then c = flr end
+                            end
+                            if hx[fl] then c = c + eHost[e] * hxs end
                         end
                     end
                     if c then
