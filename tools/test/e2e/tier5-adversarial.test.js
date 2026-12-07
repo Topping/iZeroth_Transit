@@ -1,17 +1,23 @@
 'use strict';
-// tools/test/e2e/tier5-adversarial.test.js - Tier 5 White-Box Adversarial Regression & Coverage Tests
+// tools/test/e2e/tier5-adversarial.test.js - Tier 5 White-Box Adversarial Regression & Coverage Tests (17 tests; setup boilerplate on the
+// session.js helpers, every private-state race assertion unchanged)
 
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 // E2E world sessions (tools/test/session.js); hosted (phone) tests skip when no iZeroth checkout is found
-const { createE2ESession: createSession, FIXTURES, luaVal, NO_E2E_IZEROTH } = require('../session');
+const { createE2ESession: createSession, FIXTURES, luaVal, NO_IZEROTH } = require('../session');
 
 const A = FIXTURES.ALLIANCE;
 const H = FIXTURES.HORDE;
 const S = FIXTURES.SETS;
 
+// Horde at the Orgrimmar flight master, every flight node known, epochs cleared (the common tier-5 start); `extra` overrides / adds
+// session options (mode: 'hosted', bindLocation, hearthCooldown, worldMap ...). Sheet / trip setup: session.js planSheet / followSheet /
+// planMulti / followMulti / startMulti / openApp.
+const hordeOG = (extra = {}) => createSession(Object.assign({ faction: 'Horde', pos: { map: 1, x: H.OG.x, y: H.OG.y }, knownTaxi: 'all', epochs: 'clear' }, extra));
+
 describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
-  test('T5-01 (Note b): Nav.NextStop() swaps trip.polys to polysByStop[idx] synchronously on "step"', { skip: NO_E2E_IZEROTH }, () => {
+  test('T5-01 (Note b): Nav.NextStop() swaps trip.polys to polysByStop[idx] synchronously on "step"', { skip: NO_IZEROTH }, () => {
     const s = createSession({
       mode: 'hosted',
       faction: 'Horde',
@@ -20,13 +26,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       epochs: 'clear',
       worldMap: { shown: true, mapID: 1414 },
     });
-    s.exec(`
-      __t501 = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.RA])}, { mode = "ordered" }, function(p) __t501 = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__t501)');
-    s.drainJobs();
+    s.startMulti('__t501', [H.XR, H.RA]);
     s.exec('__script(iZeroth.AppButton("map"), "OnClick"); Transit.PhoneMap.Load("continent"); Transit.MapLayer.Redraw()');
     s.arriveAtStop(H.XR);
     s.exec(`
@@ -56,24 +56,15 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T5-02 (Note c): Paused RouteSheet clears open & in-flight Suggest on pauseRefresh / SettingsChanged', { skip: NO_E2E_IZEROTH }, () => {
-    const s = createSession({
-      mode: 'hosted',
-      faction: 'Horde',
-      pos: { map: 1, x: H.OG.x, y: H.OG.y },
-      bindLocation: 'Undercity',
-      hearthCooldown: { remaining: 0 },
-      knownTaxi: 'all',
-      epochs: 'clear',
-    });
+  test('T5-02 (Note c): Paused RouteSheet clears open & in-flight Suggest on pauseRefresh / SettingsChanged', { skip: NO_IZEROTH }, () => {
+    const s = hordeOG({ mode: 'hosted', bindLocation: 'Undercity', hearthCooldown: { remaining: 0 } });
     s.exec(`__script(iZeroth.AppButton("transit"), "OnClick"); Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
     s.waitForSheet();
     for (const stp of [H.UC, H.BB, H.GZ]) {
       s.exec(`Transit.RouteSheet.AddStop(${luaVal(stp)})`);
       s.waitForSheet();
     }
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.followSheet();
     s.arriveAtStop(H.XR);
     s.exec('Transit.RouteSheet.ShowTrip(); __script(Transit.RouteSheet.SuggestButton(), "OnClick")');
     const sugBefore = s.waitForSheet();
@@ -130,12 +121,8 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       epochs: 'clear',
       worldMap: { shown: true, mapID: 1414 },
     });
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec(`Transit.RouteSheet.AddStop(${luaVal(H.GZ)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.planSheet([H.XR, H.GZ]);
+    s.followSheet();
     s.exec('Transit.RouteSheet.ShowTrip(); Transit.MapLayer.Redraw()');
     s.exec('__script(Transit.RouteSheet.RemoveStopButton(1), "OnClick")');
     const imm = s.json('Transit.RouteSheet.State()');
@@ -153,18 +140,9 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
   });
 
   test('T5-04: RouteSheet failedAt error reports absolute stop index when prefixEnd > 0', () => {
-    const s = createSession({
-      faction: 'Horde',
-      pos: { map: 1, x: H.OG.x, y: H.OG.y },
-      knownTaxi: 'all',
-      epochs: 'clear',
-    });
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec(`Transit.RouteSheet.AddStop(${luaVal(H.GZ)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    const s = hordeOG();
+    s.planSheet([H.XR, H.GZ]);
+    s.followSheet();
     s.arriveAtStop(H.XR);
     s.exec('Transit.RouteSheet.ShowTrip()');
     s.exec(`Transit.RouteSheet.AddStop(${luaVal(A.DN_PT)})`);
@@ -212,19 +190,8 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
   });
 
   test('T5-06: Corpse non-ghost PLAYER_ALIVE while paused + Palette.OpenPick empty Nearby/search + NextStop at N', () => {
-    const s = createSession({
-      faction: 'Horde',
-      pos: { map: 1, x: H.OG.x, y: H.OG.y },
-      knownTaxi: 'all',
-      epochs: 'clear',
-    });
-    s.exec(`
-      __t5c = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.GZ])}, { mode = "ordered" }, function(p) __t5c = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__t5c)');
-    s.drainJobs();
+    const s = hordeOG();
+    s.startMulti('__t5c', [H.XR, H.GZ]);
     s.arriveAtStop(H.XR);
     s.setGhost(true, { map: 1, x: H.XR.x + 80, y: H.XR.y });
     s.exec('__fire("PLAYER_ALIVE")');
@@ -246,8 +213,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.exec('Transit.Nav.Stop()');
 
     // Palette.OpenPick unmatched search Enter + empty Nearby tile restores RouteSheet via onCancel
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
+    s.planSheet([H.XR]);
     s.exec('__script(Transit.RouteSheet.AddStopButton(), "OnClick")');
     s.advance(0.2);
     s.exec('local eb = Transit.Palette.Edit(); eb:SetText("zzzzzzzz"); __script(eb, "OnTextChanged", true); __script(eb, "OnEnterPressed")');
@@ -266,7 +232,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T5-07: UpdateMultiStops not-destSame polys swap + MapLayer/PhoneMap nil-res guard + n=0/n=1 Mode 2 fixedEnd + hosted W=280 6-stop ContentHeight', { skip: NO_E2E_IZEROTH }, () => {
+  test('T5-07: UpdateMultiStops not-destSame polys swap + MapLayer/PhoneMap nil-res guard + n=0/n=1 Mode 2 fixedEnd + hosted W=280 6-stop ContentHeight', { skip: NO_IZEROTH }, () => {
     // 1) UpdateMultiStops not-destSame polys swap & #raw == 1 MapLayer/PhoneMap nil-res guard
     const sMap = createSession({
       mode: 'hosted',
@@ -375,17 +341,9 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     sMap.assertNoLuaErrors();
   });
 
-  test('T5-08: Hosted Phone Settings Use hearthstone toggle re-plans pre-Follow (single & Mode 2) and re-optimizes active en-route Mode 2 (with & without RouteSheet)', { skip: NO_E2E_IZEROTH }, () => {
+  test('T5-08: Hosted Phone Settings Use hearthstone toggle re-plans pre-Follow (single & Mode 2) and re-optimizes active en-route Mode 2 (with & without RouteSheet)', { skip: NO_IZEROTH }, () => {
     // 1) Pre-Follow (Nav.Trip() == nil) Mode 2 "fastest" on [H.UC, H.BB, H.GZ] + single-stop pre-Follow
-    const sPre = createSession({
-      mode: 'hosted',
-      faction: 'Horde',
-      pos: { map: 1, x: H.OG.x, y: H.OG.y },
-      bindLocation: 'Undercity',
-      hearthCooldown: { remaining: 0 },
-      knownTaxi: 'all',
-      epochs: 'clear',
-    });
+    const sPre = hordeOG({ mode: 'hosted', bindLocation: 'Undercity', hearthCooldown: { remaining: 0 } });
     sPre.exec(`__script(iZeroth.AppButton("transit"), "OnClick"); Transit.RouteSheet.PlanTo(${luaVal(H.UC)})`);
     const singleBefore = sPre.waitForSheet();
     assert.equal(singleBefore.legs.some(l => l.mode === 'hearth'), true, 'single-stop pre-Follow uses hearthstone');
@@ -420,15 +378,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     sPre.assertNoLuaErrors();
 
     // 2) Active en-route (pausedAtStop == false) Mode 2 "fastest" on [H.XR, H.UC, H.BB, H.GZ] WITH RouteSheet view
-    const sLive = createSession({
-      mode: 'hosted',
-      faction: 'Horde',
-      pos: { map: 1, x: H.OG.x, y: H.OG.y },
-      bindLocation: 'Undercity',
-      hearthCooldown: { remaining: 0 },
-      knownTaxi: 'all',
-      epochs: 'clear',
-    });
+    const sLive = hordeOG({ mode: 'hosted', bindLocation: 'Undercity', hearthCooldown: { remaining: 0 } });
     sLive.exec(`__script(iZeroth.AppButton("transit"), "OnClick"); Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
     sLive.waitForSheet();
     for (const stp of [H.UC, H.BB, H.GZ]) {
@@ -519,16 +469,9 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
   });
 
   test('T5-09: Active single-stop RouteSheet AddStop(unreachable) and in-flight AddStop survive single-stop replan without clobbering view.multi', () => {
-    const s = createSession({
-      faction: 'Horde',
-      pos: { map: 1, x: H.OG.x, y: H.OG.y },
-      knownTaxi: 'all',
-      epochs: 'clear',
-    });
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    const s = hordeOG();
+    s.planSheet([H.XR]);
+    s.followSheet();
     s.exec('Transit.RouteSheet.ShowTrip()');
 
     // 1) AddStop(unreachable) survives natural 30s single-stop replan()
@@ -574,24 +517,10 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
   });
 
   test('T5-10: _needsReplan bounded retry vs unreachable spam + paused Floating settingsChanged emits single refresh', () => {
-    const s = createSession({
-      mode: 'floating',
-      faction: 'Horde',
-      pos: { map: 1, x: H.OG.x, y: H.OG.y },
-      bindLocation: 'Undercity',
-      hearthCooldown: { remaining: 0 },
-      knownTaxi: 'all',
-      epochs: 'clear',
-    });
+    const s = hordeOG({ bindLocation: 'Undercity', hearthCooldown: { remaining: 0 } });
 
     // 1) Unreachable #raw == 1 downgrade must NOT spin Router.Plan 4Hz
-    s.exec(`
-      __mp10 = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.GZ])}, { mode = "ordered" }, function(p) __mp10 = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__mp10)');
-    s.drainJobs();
+    s.startMulti('__mp10', [H.XR, H.GZ]);
     s.exec(`
       __planCalls = 0
       __origPlan10 = Transit.Router.Plan
@@ -635,14 +564,12 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.exec('Transit.Nav.Stop()');
 
     // 3) Floating settingsChanged() while pausedAtStop == true emits only 1 "refresh" event (no duplicate pauseRefresh)
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
+    s.planSheet([H.XR]);
     for (const stp of [H.UC, H.BB, H.GZ]) {
       s.exec(`Transit.RouteSheet.AddStop(${luaVal(stp)})`);
       s.waitForSheet();
     }
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.followSheet();
     s.arriveAtStop(H.XR);
     s.exec(`
       Transit.RouteSheet.ShowTrip()
@@ -676,24 +603,10 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T5-11: Non-owned RouteSheet preview survives Mode 2 SettingsChanged without Jobs.Foreground collision + RemoveStop(1) 2->1 onto unreachable clears awaitingSingleReplan', { skip: NO_E2E_IZEROTH }, () => {
+  test('T5-11: Non-owned RouteSheet preview survives Mode 2 SettingsChanged without Jobs.Foreground collision + RemoveStop(1) 2->1 onto unreachable clears awaitingSingleReplan', { skip: NO_IZEROTH }, () => {
     // 1) Active en-route Mode 2 "fastest" trip + non-owned RouteSheet preview PlanTo(H.UC) (and non-owned multi-stop preview)
-    const s = createSession({
-      mode: 'hosted',
-      faction: 'Horde',
-      pos: { map: 1, x: H.OG.x, y: H.OG.y },
-      bindLocation: 'Undercity',
-      hearthCooldown: { remaining: 0 },
-      knownTaxi: 'all',
-      epochs: 'clear',
-    });
-    s.exec(`
-      __t511 = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.UC, H.BB, H.GZ])}, { mode = "fastest" }, function(p) __t511 = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__t511)');
-    s.drainJobs();
+    const s = hordeOG({ mode: 'hosted', bindLocation: 'Undercity', hearthCooldown: { remaining: 0 } });
+    s.startMulti('__t511', [H.XR, H.UC, H.BB, H.GZ], 'fastest');
 
     // Open a non-owned single-stop preview (view.trip == nil)
     s.exec(`__script(iZeroth.AppButton("transit"), "OnClick"); Transit.RouteSheet.PlanTo(${luaVal(H.UC)})`);
@@ -756,13 +669,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.waitForSheet();
     s.exec(`Transit.RouteSheet.AddStop(${luaVal(H.GZ)})`);
     s.waitForSheet();
-    s.exec(`
-      __t511b = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.UC, H.BB, H.GZ])}, { mode = "fastest" }, function(p) __t511b = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__t511b)');
-    s.drainJobs();
+    s.startMulti('__t511b', [H.XR, H.UC, H.BB, H.GZ], 'fastest');
     assert.equal(s.json('Transit.UI.SheetOwnsTrip(Transit.Nav.Trip())'), false);
     s.exec('iZeroth.GetApp("transit").settings[1][3](false)');
     s.advance(0.6);
@@ -792,10 +699,8 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       knownTaxi: 'all',
       epochs: 'clear',
     });
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.planSheet([H.XR]);
+    s.followSheet();
     s.exec('Transit.RouteSheet.ShowTrip()');
     s.exec(`Transit.RouteSheet.AddStop(${luaVal(A.DN_PT)})`);
     const addErr = s.waitForSheet();
@@ -823,21 +728,13 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T5-12: Pin/Mode guard on unreachable views, single-stop replan_failed recovery, and arrived() preserving pending settings refresh', { skip: NO_E2E_IZEROTH }, () => {
+  test('T5-12: Pin/Mode guard on unreachable views, single-stop replan_failed recovery, and arrived() preserving pending settings refresh', { skip: NO_IZEROTH }, () => {
     // 1) PinButton & ModeButton must not push failed/incomplete views into Nav.Trip() or wipe view.err
-    const s = createSession({
-      mode: 'floating',
-      faction: 'Horde',
-      pos: { map: 1, x: H.OG.x, y: H.OG.y },
-      knownTaxi: 'all',
-      epochs: 'clear',
-    });
+    const s = hordeOG();
 
     // 1a) Single-stop active H.XR + AddStop(A.DN_PT) -> PinButton() leaves Nav.Trip() single-stop
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.planSheet([H.XR]);
+    s.followSheet();
     s.exec('Transit.RouteSheet.ShowTrip()');
     s.exec(`Transit.RouteSheet.AddStop(${luaVal(A.DN_PT)})`);
     const err1 = s.waitForSheet();
@@ -861,12 +758,8 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.exec('Transit.Nav.Stop()');
 
     // 1b) Active 2-stop [H.XR, H.GZ] + AddStop(A.DN_PT) -> PinButton() & ModeButton() ("fastest"->"ordered") keep trip at 2 stops
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec(`Transit.RouteSheet.AddStop(${luaVal(H.GZ)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.planSheet([H.XR, H.GZ]);
+    s.followSheet();
     s.exec('Transit.RouteSheet.ShowTrip()');
     s.exec(`Transit.RouteSheet.AddStop(${luaVal(A.DN_PT)})`);
     const err2 = s.waitForSheet();
@@ -926,12 +819,8 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       knownTaxi: 'all',
       epochs: 'clear',
     });
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec(`Transit.RouteSheet.AddStop(${luaVal(H.GZ)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.planSheet([H.XR, H.GZ]);
+    s.followSheet();
     s.exec('Transit.RouteSheet.ShowTrip(); __mock.inst = nil');
     s.exec('__script(Transit.RouteSheet.RemoveStopButton(1), "OnClick")');
     s.drainJobs();
@@ -965,13 +854,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       knownTaxi: 'all',
       epochs: 'clear',
     });
-    s.exec(`
-      __t512 = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.UC, H.BB, H.GZ])}, { mode = "fastest" }, function(p) __t512 = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__t512)');
-    s.drainJobs();
+    s.startMulti('__t512', [H.XR, H.UC, H.BB, H.GZ], 'fastest');
     const beforeArr = s.json(`(function()
       local t = Transit.Nav.Trip()
       local hasH = false
@@ -1026,25 +909,16 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T5-13: Preempted RouteSheet jobs (P1A-P1D), en-route stopIdx>=2 error removal (P2), non-owned AddStop (P4C), and UpdateMultiStops en-route n-idx guard (P4D)', { skip: NO_E2E_IZEROTH }, () => {
+  test('T5-13: Preempted RouteSheet jobs (P1A-P1D), en-route stopIdx>=2 error removal (P2), non-owned AddStop (P4C), and UpdateMultiStops en-route n-idx guard (P4D)', { skip: NO_IZEROTH }, () => {
     // 1) P1A: Hosted active 4-stop + ShowTrip() + SettingsChanged replanMulti() mid-flight -> arriveAtStop(H.XR) -> pauseRefresh
-    const s = createSession({
-      mode: 'hosted',
-      faction: 'Horde',
-      pos: { map: 1, x: H.OG.x, y: H.OG.y },
-      bindLocation: 'Undercity',
-      hearthCooldown: { remaining: 0 },
-      knownTaxi: 'all',
-      epochs: 'clear',
-    });
+    const s = hordeOG({ mode: 'hosted', bindLocation: 'Undercity', hearthCooldown: { remaining: 0 } });
     s.exec(`__script(iZeroth.AppButton("transit"), "OnClick"); Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
     s.waitForSheet();
     for (const stp of [H.UC, H.BB, H.GZ]) {
       s.exec(`Transit.RouteSheet.AddStop(${luaVal(stp)})`);
       s.waitForSheet();
     }
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.followSheet();
     s.exec(`
       Transit.RouteSheet.ShowTrip()
       Transit.Jobs.sliceMs = 0.2
@@ -1079,10 +953,8 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       knownTaxi: 'all',
       epochs: 'clear',
     });
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.planSheet([H.XR]);
+    s.followSheet();
     s.exec(`
       Transit.RouteSheet.ShowTrip()
       Transit.Jobs.sliceMs = 0.2
@@ -1110,10 +982,8 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
 
     // 3) P1C: Floating active H.XR in background + non-owned PlanTo(H.UC) mid-flight -> arriveAtStop(H.XR)
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.planSheet([H.XR]);
+    s.followSheet();
     s.exec(`
       -- A single-destination search has no slice checks (no walk net) and finishes inside one resume, so make the
       -- plan job yield once, like a long search would, to keep it mid-flight.
@@ -1147,12 +1017,8 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
 
     // 4) P1D: Floating paused 2-stop [H.XR, H.GZ] + ShowTrip() + AddStop(H.BB) mid-flight -> Pill.NextButton()
     s.setPos(1, H.OG.x, H.OG.y);
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec(`Transit.RouteSheet.AddStop(${luaVal(H.GZ)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.planSheet([H.XR, H.GZ]);
+    s.followSheet();
     s.arriveAtStop(H.XR);
     s.exec(`
       Transit.RouteSheet.ShowTrip()
@@ -1234,12 +1100,9 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     // 6) P4C: Shown non-owned PlanTo(H.UC) while H.XR runs in background -> AddStop(H.BB) appends to H.UC, not H.XR
     s.exec('Transit.Nav.Stop()');
     s.setPos(1, H.OG.x, H.OG.y);
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.UC)})`);
-    s.waitForSheet();
+    s.planSheet([H.XR]);
+    s.followSheet();
+    s.planSheet([H.UC]);
     s.exec(`Transit.RouteSheet.AddStop(${luaVal(H.BB)})`);
     const p4c = s.waitForSheet();
     assert.deepEqual(p4c.stopKeys, [H.UC.key, H.BB.key]);
@@ -1249,11 +1112,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
 
     // 7) P4D: Direct Nav.UpdateMultiStops en-route (wasPaused == false) with #multiPlan.legs == n - idx must not shift legs[1..2] into legs[2..3]
     s.exec('Transit.Nav.Stop()');
-    s.exec(`
-      __p4dPlan = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.GZ])}, { mode = "ordered" }, function(p) __p4dPlan = p end)
-    `);
-    s.drainJobs();
+    s.planMulti('__p4dPlan', [H.XR, H.GZ]);
     s.exec(`
       Transit.Nav.FollowMulti(__p4dPlan)
     `);
@@ -1274,21 +1133,11 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T5-14: Aborted awaitingSingleReplan (P6_AWAIT_STOP), preempted Suggest on step (P6_SUG_STEP), en-route UpdateMultiStops shrink (P6_SHRINK_ENROUTE), and keepView/closed hydrate (P6_KEEPVIEW_PICK / P6_CLOSED_SHIFTMAP)', { skip: NO_E2E_IZEROTH }, () => {
+  test('T5-14: Aborted awaitingSingleReplan (P6_AWAIT_STOP), preempted Suggest on step (P6_SUG_STEP), en-route UpdateMultiStops shrink (P6_SHRINK_ENROUTE), and keepView/closed hydrate (P6_KEEPVIEW_PICK / P6_CLOSED_SHIFTMAP)', { skip: NO_IZEROTH }, () => {
     // 1) P6_AWAIT_STOP: RemoveStop(1) 2->1 (awaitingSingleReplan=true, fgJob=nil) + Nav.Stop() recovers via S.Replan()
-    const s = createSession({
-      mode: 'floating',
-      faction: 'Horde',
-      pos: { map: 1, x: H.OG.x, y: H.OG.y },
-      knownTaxi: 'all',
-      epochs: 'clear',
-    });
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec(`Transit.RouteSheet.AddStop(${luaVal(H.GZ)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    const s = hordeOG();
+    s.planSheet([H.XR, H.GZ]);
+    s.followSheet();
     s.exec(`
       Transit.RouteSheet.ShowTrip()
       __script(Transit.RouteSheet.RemoveStopButton(1), "OnClick")
@@ -1313,15 +1162,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
 
     // 2) P6_SUG_STEP: Preempted Suggest clears suggestLoading synchronously on "step" (both shown and closed with OnUpdate gated on IsShown())
-    const sHosted = createSession({
-      mode: 'hosted',
-      faction: 'Horde',
-      pos: { map: 1, x: H.OG.x, y: H.OG.y },
-      bindLocation: 'Undercity',
-      hearthCooldown: { remaining: 0 },
-      knownTaxi: 'all',
-      epochs: 'clear',
-    });
+    const sHosted = hordeOG({ mode: 'hosted', bindLocation: 'Undercity', hearthCooldown: { remaining: 0 } });
     sHosted.exec(`__script(iZeroth.AppButton("transit"), "OnClick"); Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
     sHosted.waitForSheet();
     for (const stp of [H.UC, H.BB, H.GZ]) {
@@ -1378,8 +1219,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       s.exec(`Transit.RouteSheet.AddStop(${luaVal(stp)})`);
       s.waitForSheet();
     }
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.followSheet();
     s.arriveAtStop(H.XR);
     s.exec(`
       Transit.RouteSheet.ShowTrip()
@@ -1417,13 +1257,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       s.exec(`Transit.RouteSheet.AddStop(${luaVal(stp)})`);
       s.waitForSheet();
     }
-    s.exec(`
-      __t514Plan = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.RA, H.GZ])}, { mode = "ordered" }, function(p) __t514Plan = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__t514Plan)');
-    s.drainJobs();
+    s.startMulti('__t514Plan', [H.XR, H.RA, H.GZ]);
     s.arriveAtStop(H.XR);
     s.exec(`
       assert(not Transit.UI.SheetOwnsTrip(Transit.Nav.Trip()))
@@ -1455,8 +1289,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.RA, H.GZ])}, { mode = "ordered" }, function(p) __t514Shrink = p end)
     `);
     s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__t514Shrink)');
-    s.drainJobs();
+    s.followMulti('__t514Shrink');
     s.arriveAtStop(H.XR);
     s.exec('Transit.Nav.NextStop()');
     s.drainJobs();
@@ -1502,12 +1335,9 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       epochs: 'clear',
       worldMap: { shown: true, mapID: 1414 },
     });
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.UC)})`);
-    s.waitForSheet();
+    s.planSheet([H.XR]);
+    s.followSheet();
+    s.planSheet([H.UC]);
     s.exec('__script(Transit.RouteSheet.AddStopButton(), "OnClick")');
     s.advance(0.2);
     assert.equal(s.json('Transit.Palette.IsPickMode()'), true);
@@ -1542,19 +1372,9 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
 
   test('T5-15: Taxi-gated RemoveStop selftest preemption (P7_AWAIT_SELFTEST_TAXI), closed RouteSheet external downgrade resync (P7_CLOSED_DOWNGRADE_RESYNC), and NextStop empty cachedLeg (P7_NEXTSTOP_EMPTY_CACHED_LEG)', () => {
     // 1) P7_AWAIT_SELFTEST_TAXI: RemoveStop(1) 2->1 while UnitOnTaxi("player")==true + SlashCmdList.TRANSIT("selftest") recovers via recoverDroppedJob()
-    const s = createSession({
-      mode: 'floating',
-      faction: 'Horde',
-      pos: { map: 1, x: H.OG.x, y: H.OG.y },
-      knownTaxi: 'all',
-      epochs: 'clear',
-    });
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec(`Transit.RouteSheet.AddStop(${luaVal(H.GZ)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    const s = hordeOG();
+    s.planSheet([H.XR, H.GZ]);
+    s.followSheet();
     s.exec(`
       Transit.RouteSheet.ShowTrip()
       __mock.taxi = true
@@ -1592,12 +1412,8 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       epochs: 'clear',
       worldMap: { shown: true, mapID: 1414 },
     });
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec(`Transit.RouteSheet.AddStop(${luaVal(H.GZ)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.planSheet([H.XR, H.GZ]);
+    s.followSheet();
     assert.equal(s.json('Transit.RouteSheet.IsShown()'), false);
     s.exec(`Transit.Nav.UpdateMultiStops(${luaVal([H.XR])}, nil, nil, nil)`);
     s.drainJobs();
@@ -1628,12 +1444,8 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       epochs: 'clear',
       worldMap: { shown: true, mapID: 1414 },
     });
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec(`Transit.RouteSheet.AddStop(${luaVal(H.GZ)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.planSheet([H.XR, H.GZ]);
+    s.followSheet();
     assert.equal(s.json('Transit.RouteSheet.IsShown()'), false);
     s.exec(`Transit.Nav.UpdateMultiStops(${luaVal([H.GZ])}, nil, nil, nil)`);
     s.mapClick({ worldX: H.RA.x, worldY: H.RA.y, shift: true, alt: true });
@@ -1655,13 +1467,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       knownTaxi: 'all',
       epochs: 'clear',
     });
-    s.exec(`
-      __p7Plan = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.RA, H.GZ])}, { mode = "ordered" }, function(p) __p7Plan = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__p7Plan)');
-    s.drainJobs();
+    s.startMulti('__p7Plan', [H.XR, H.RA, H.GZ]);
     s.arriveAtStop(H.XR);
     s.exec(`
       Transit.Nav.UpdateMultiStops(${luaVal([H.XR, H.TB, H.GZ])}, "ordered", false, nil)
@@ -1708,13 +1514,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       knownTaxi: 'all',
       epochs: 'clear',
     });
-    s.exec(`
-      __p7PlanB = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.RA, H.GZ])}, { mode = "ordered" }, function(p) __p7PlanB = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__p7PlanB)');
-    s.drainJobs();
+    s.startMulti('__p7PlanB', [H.XR, H.RA, H.GZ]);
     s.arriveAtStop(H.XR);
     s.exec(`
       local t = Transit.Nav.Trip()
@@ -1742,21 +1542,14 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T5-16: Open/hosted RouteSheet downgrade sync on AddStop & taxi selftest preemption (P8_1A-1C), Pill NextStop res==nil & replan_failed update (P8_NEXTSTOP_FAIL_UI), and paused UpdateMultiStops immediate pauseRefresh (P8_PAUSED_REPLACE)', { skip: NO_E2E_IZEROTH }, () => {
+  test('T5-16: Open/hosted RouteSheet downgrade sync on AddStop & taxi selftest preemption (P8_1A-1C), Pill NextStop res==nil & replan_failed update (P8_NEXTSTOP_FAIL_UI), and paused UpdateMultiStops immediate pauseRefresh (P8_PAUSED_REPLACE)', { skip: NO_IZEROTH }, () => {
     // 1) P8_1A: Hosted open RouteSheet owning [H.XR, H.GZ] -> external UpdateMultiStops({H.GZ}) -> immediate AddStop(H.RA) yields [H.GZ, H.RA]
-    const s = createSession({
-      mode: 'hosted',
-      faction: 'Horde',
-      pos: { map: 1, x: H.OG.x, y: H.OG.y },
-      knownTaxi: 'all',
-      epochs: 'clear',
-    });
+    const s = hordeOG({ mode: 'hosted' });
     s.exec(`__script(iZeroth.AppButton("transit"), "OnClick"); Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
     s.waitForSheet();
     s.exec(`Transit.RouteSheet.AddStop(${luaVal(H.GZ)})`);
     s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.followSheet();
     assert.equal(s.json('Transit.RouteSheet.IsShown()'), true);
 
     s.exec(`
@@ -1781,12 +1574,8 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       knownTaxi: 'all',
       epochs: 'clear',
     });
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec(`Transit.RouteSheet.AddStop(${luaVal(H.GZ)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.planSheet([H.XR, H.GZ]);
+    s.followSheet();
     s.exec('Transit.RouteSheet.ShowTrip()');
     assert.equal(s.json('Transit.RouteSheet.IsShown()'), true);
 
@@ -1815,8 +1604,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.waitForSheet();
     s.exec(`Transit.RouteSheet.AddStop(${luaVal(H.GZ)})`);
     s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.followSheet();
     assert.equal(s.json('Transit.RouteSheet.IsShown()'), true);
 
     s.exec(`
@@ -1850,13 +1638,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       knownTaxi: 'all',
       epochs: 'clear',
     });
-    s.exec(`
-      __p8NsPlan = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.RA, H.GZ])}, { mode = "ordered" }, function(p) __p8NsPlan = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__p8NsPlan)');
-    s.drainJobs();
+    s.startMulti('__p8NsPlan', [H.XR, H.RA, H.GZ]);
     s.arriveAtStop(H.XR);
     const pillPaused = s.json('{ pill = Transit.Pill.State(), nbShown = Transit.Pill.NextButton():IsShown() }');
     assert.equal(pillPaused.pill.pausedAtStop, true);
@@ -1903,13 +1685,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       knownTaxi: 'all',
       epochs: 'clear',
     });
-    s.exec(`
-      __p8PrPlan = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.RA, H.GZ])}, { mode = "ordered" }, function(p) __p8PrPlan = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__p8PrPlan)');
-    s.drainJobs();
+    s.startMulti('__p8PrPlan', [H.XR, H.RA, H.GZ]);
     s.arriveAtStop(H.XR);
     s.exec(`
       Transit.RouteSheet.ShowTrip()
@@ -1962,22 +1738,10 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T5-17: Unpaused UpdateMultiStops #raw==1 nil-res guard (P9_SINGLE_DOWNGRADE_NIL_RES), unpaused stale multi/pauseRefresh (P9_UNPAUSED_REPLACE_STALE_AND_PAUSE_REFRESH), open single->multi upgrade (P9_OPEN_SINGLE_TO_MULTI_UPGRADE), and MapLayer/PhoneMap legIt sameDest (P9_MAP_LEGIT_SAMEDEST)', { skip: NO_E2E_IZEROTH }, () => {
+  test('T5-17: Unpaused UpdateMultiStops #raw==1 nil-res guard (P9_SINGLE_DOWNGRADE_NIL_RES), unpaused stale multi/pauseRefresh (P9_UNPAUSED_REPLACE_STALE_AND_PAUSE_REFRESH), open single->multi upgrade (P9_OPEN_SINGLE_TO_MULTI_UPGRADE), and MapLayer/PhoneMap legIt sameDest (P9_MAP_LEGIT_SAMEDEST)', { skip: NO_IZEROTH }, () => {
     // 1) P9_SINGLE_DOWNGRADE_NIL_RES: NextStop() with empty cachedLeg + __mock.inst = nil -> restore __mock.inst = 1 -> UpdateMultiStops({H.TB})
-    const s = createSession({
-      mode: 'floating',
-      faction: 'Horde',
-      pos: { map: 1, x: H.OG.x, y: H.OG.y },
-      knownTaxi: 'all',
-      epochs: 'clear',
-    });
-    s.exec(`
-      __p9PlanA = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.RA])}, { mode = "ordered" }, function(p) __p9PlanA = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__p9PlanA)');
-    s.drainJobs();
+    const s = hordeOG();
+    s.startMulti('__p9PlanA', [H.XR, H.RA]);
     s.arriveAtStop(H.XR);
     s.exec(`
       Transit.Nav.UpdateMultiStops(${luaVal([H.XR, H.TB])}, "ordered", false, nil)
@@ -2021,13 +1785,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       knownTaxi: 'all',
       epochs: 'clear',
     });
-    s.exec(`
-      __p9PlanA2 = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.RA])}, { mode = "ordered" }, function(p) __p9PlanA2 = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__p9PlanA2)');
-    s.drainJobs();
+    s.startMulti('__p9PlanA2', [H.XR, H.RA]);
     s.arriveAtStop(H.XR);
     s.exec(`
       Transit.Nav.UpdateMultiStops(${luaVal([H.XR, H.TB])}, "ordered", false, nil)
@@ -2056,13 +1814,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       knownTaxi: 'all',
       epochs: 'clear',
     });
-    s.exec(`
-      __p9PlanB1 = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.RA, H.GZ])}, { mode = "ordered" }, function(p) __p9PlanB1 = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__p9PlanB1)');
-    s.drainJobs();
+    s.startMulti('__p9PlanB1', [H.XR, H.RA, H.GZ]);
     s.exec(`
       local t = Transit.Nav.Trip()
       __b1PreTot = t.multi and t.multi.totalSeconds
@@ -2149,13 +1901,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       knownTaxi: 'all',
       epochs: 'clear',
     });
-    s.exec(`
-      __p9PlanB2 = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.RA, H.GZ])}, { mode = "ordered" }, function(p) __p9PlanB2 = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__p9PlanB2)');
-    s.drainJobs();
+    s.startMulti('__p9PlanB2', [H.XR, H.RA, H.GZ]);
     s.exec(`
       Transit.Nav.UpdateMultiStops(${luaVal([H.XR, H.TB, H.GZ])}, "ordered", false, nil)
       local t = Transit.Nav.Trip()
@@ -2210,13 +1956,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       knownTaxi: 'all',
       epochs: 'clear',
     });
-    s.exec(`
-      __p10DelPlan = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.RA, H.GZ])}, { mode = "ordered" }, function(p) __p10DelPlan = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__p10DelPlan)');
-    s.drainJobs();
+    s.startMulti('__p10DelPlan', [H.XR, H.RA, H.GZ]);
     s.exec(`
       Transit.Nav.UpdateMultiStops(${luaVal([H.XR, H.GZ])}, "ordered", false, nil)
       local t = Transit.Nav.Trip()
@@ -2286,13 +2026,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       knownTaxi: 'all',
       epochs: 'clear',
     });
-    s.exec(`
-      __p10PDelPlan = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.RA, H.GZ])}, { mode = "ordered" }, function(p) __p10PDelPlan = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__p10PDelPlan)');
-    s.drainJobs();
+    s.startMulti('__p10PDelPlan', [H.XR, H.RA, H.GZ]);
     s.arriveAtStop(H.XR);
     s.exec(`
       Transit.Nav.UpdateMultiStops(${luaVal([H.XR, H.GZ])}, "ordered", false, nil)
@@ -2356,13 +2090,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       knownTaxi: 'all',
       epochs: 'clear',
     });
-    s.exec(`
-      __p10SwapPlan = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.RA, H.GZ])}, { mode = "ordered" }, function(p) __p10SwapPlan = p end)
-    `);
-    s.drainJobs();
-    s.exec('Transit.Nav.FollowMulti(__p10SwapPlan)');
-    s.drainJobs();
+    s.startMulti('__p10SwapPlan', [H.XR, H.RA, H.GZ]);
     s.exec(`
       Transit.Nav.UpdateMultiStops(${luaVal([H.XR, H.GZ, H.RA])}, "ordered", false, nil)
       local t = Transit.Nav.Trip()
@@ -2396,19 +2124,13 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
       knownTaxi: 'all',
       epochs: 'clear',
     });
-    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
-    s.waitForSheet();
-    s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
-    s.drainJobs();
+    s.planSheet([H.XR]);
+    s.followSheet();
     s.exec('Transit.RouteSheet.ShowTrip()');
     assert.equal(s.json('Transit.RouteSheet.IsShown()'), true);
     assert.equal(s.json('Transit.RouteSheet.State().multi'), false);
 
-    s.exec(`
-      __p9UpPlan = nil
-      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.RA])}, { mode = "ordered" }, function(p) __p9UpPlan = p end)
-    `);
-    s.drainJobs();
+    s.planMulti('__p9UpPlan', [H.XR, H.RA]);
     s.exec(`
       Transit.Nav.UpdateMultiStops(${luaVal([H.XR, H.RA])}, "ordered", false, __p9UpPlan)
       __p9UpSheetImm = Transit.RouteSheet.State()
@@ -2431,13 +2153,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
 
     // 3b) Hosted open single->multi immediate AddStop (before async replan finishes) + OnUpdate taxi/selftest preemption fallback
-    const sHosted = createSession({
-      mode: 'hosted',
-      faction: 'Horde',
-      pos: { map: 1, x: H.OG.x, y: H.OG.y },
-      knownTaxi: 'all',
-      epochs: 'clear',
-    });
+    const sHosted = hordeOG({ mode: 'hosted' });
     sHosted.exec(`__script(iZeroth.AppButton("transit"), "OnClick"); Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
     sHosted.waitForSheet();
     sHosted.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');

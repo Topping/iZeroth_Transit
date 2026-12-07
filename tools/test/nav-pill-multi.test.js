@@ -719,3 +719,181 @@ test('12. Regression (Bug 3): Nav.UpdateMultiStops shrinking or replacing paused
   assert.equal(oC.c2.nbShown, false);
   assertClean(hC);
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+//  Migrated from e2e/tier2-boundaries F5-F6 (WP-C3.3): instance entry, aboard-vessel replan suppression, Pill text / 6-of-6 / chevron
+// ---------------------------------------------------------------------------------------------------------------
+{
+  const { describe, before, beforeEach } = require('node:test');
+  const { createE2ESession: createSession, FIXTURES, luaVal } = require('./session');
+  const A = FIXTURES.ALLIANCE, H = FIXTURES.HORDE, S = FIXTURES.SETS;
+  const approx = (actual, expected, tol = 2.0, label = 'value') => assert.ok(
+    typeof actual === 'number' && Math.abs(actual - expected) <= tol, `${label}: expected ~${expected} (±${tol}), got ${actual}`);
+  describe("Nav multi-stop execution boundaries (F5)", () => {
+    let s;
+    before(() => { s = createSession({ faction: 'Horde', pos: { map: 1, x: H.OG.x, y: H.OG.y }, knownTaxi: 'all', epochs: 'clear' }); });
+    beforeEach(() => { s.reset({ faction: 'Horde', pos: { map: 1, x: H.OG.x, y: H.OG.y }, knownTaxi: 'all', epochs: 'clear' }); });
+
+    function start3() {
+      s.assertExists('Transit.MultiRoute.PlanAsync', 'M1 MultiRoute.PlanAsync required');
+      s.assertExists('Transit.Nav.FollowMulti', 'M2 Nav.FollowMulti required');
+      s.exec(`
+        __t2f5 = nil
+        Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.GZ, H.BB])}, { mode = "ordered", fixedEnd = false }, function(p) __t2f5 = p end)
+      `);
+      s.drainJobs();
+      s.exec('Transit.Nav.FollowMulti(__t2f5)');
+      s.drainJobs();
+    }
+
+    test('T2-F5-04: Instance entry (UnitPosition == nil) mid-leg preserves multi-stop trip', () => {
+      start3();
+      s.setPos(null, 0, 0);
+      s.advance(2.0);
+      assert.ok(s.json('Transit.Nav.Trip() ~= nil'), 'trip preserved inside instance');
+      s.setPos(1, H.OG.x, H.OG.y);
+      s.advance(1.0);
+      assert.ok(s.json('Transit.Nav.Trip().stopIdx == 1'));
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F5-05: Aboard transport suppresses active replan mid-channel', () => {
+      s.assertExists('Transit.MultiRoute.PlanAsync', 'M1 MultiRoute.PlanAsync required');
+      s.assertExists('Transit.Nav.FollowMulti', 'M2 Nav.FollowMulti required');
+      const t0 = s.now();
+      s.setEpochs({ OG_UC: { e: t0 - 110, acc: 0.3 } });
+      s.setPos(1, 1320, -4647);
+      s.exec(`
+        __t2boat = nil
+        Transit.MultiRoute.PlanAsync(${luaVal([H.UC, H.BB])}, { mode = "ordered", fixedEnd = false }, function(p) __t2boat = p end)
+      `);
+      s.drainJobs();
+      s.exec('Transit.Nav.FollowMulti(__t2boat)');
+      s.drainJobs();
+      // Position player aboard OG_UC zeppelin mid-flight (cycle = 160s > depart 60, < arrive 190.919)
+      s.exec('__replanBoat = 0; Transit.Nav.On(function(ev) if ev == "replan" then __replanBoat = __replanBoat + 1 end end)');
+      s.boardVessel('OG_UC', 160);
+      s.exec(`
+        local t = Transit.Nav.Trip()
+        if t and t.res and t.res.best then
+          for _, l in ipairs(t.res.best.legs) do
+            if l.mode == "zeppelin" then
+              l.depart = ${s.now()} - 60
+              l.wait = 10
+              l.arrive = ${s.now()} + 80
+            end
+          end
+        end
+      `);
+      s.advance(31);
+      assert.equal(s.json('__replanBoat'), 0, 'active replan suppressed while aboard vessel');
+      s.assertNoLuaErrors();
+    });
+  });
+
+  describe("Pill boundaries (F6)", () => {
+    let s;
+    before(() => { s = createSession({ faction: 'Alliance', pos: { map: 0, x: A.SW.x, y: A.SW.y }, knownTaxi: 'all', epochs: 'clear' }); });
+    beforeEach(() => { s.reset({ faction: 'Alliance', pos: { map: 0, x: A.SW.x, y: A.SW.y }, knownTaxi: 'all', epochs: 'clear' }); });
+
+    test('T2-F6-02: Pill enforces single-line truncation on long 45-char stop name', () => {
+      s.assertExists('Transit.MultiRoute.PlanAsync', 'M1 MultiRoute.PlanAsync required');
+      s.assertExists('Transit.Nav.FollowMulti', 'M2 Nav.FollowMulti required');
+      const longStop = { key: 'pt:long', name: 'Menethil Harbor to Theramore Isle Dockside Pier', map: 0, x: A.MH.x, y: A.MH.y };
+      s.exec(`
+        __t2long = nil
+        Transit.MultiRoute.PlanAsync(${luaVal([A.IF, longStop])}, { mode = "ordered" }, function(p) __t2long = p end)
+      `);
+      s.drainJobs();
+      s.exec('Transit.Nav.FollowMulti(__t2long)');
+      s.arriveAtStop(A.IF);
+      const pillInfo = s.json(`(function()
+        local st = Transit.Pill.State()
+        local line1Ok, line2Ok = false, false
+        local line1Max, line2Max = nil, nil
+        local line1Wrap, line2Wrap = nil, nil
+        local anyMax = false
+        for _, fs in ipairs(__mock.fontStrings) do
+          if fs.__parent == TransitPill then
+            if fs.__maxLines == 1 then anyMax = true end
+            if fs.__text == st.line1 then
+              line1Ok = true
+              line1Max = fs.__maxLines
+              line1Wrap = fs.__wordWrap
+            elseif fs.__text == st.line2 then
+              line2Ok = true
+              line2Max = fs.__maxLines
+              line2Wrap = fs.__wordWrap
+            end
+          end
+        end
+        return {
+          anyMax = anyMax,
+          line1Text = st.line1,
+          line2Text = st.line2,
+          line1Ok = line1Ok,
+          line2Ok = line2Ok,
+          line1Max = line1Max,
+          line2Max = line2Max,
+          line1Wrap = line1Wrap,
+          line2Wrap = line2Wrap,
+        }
+      end)()`);
+      assert.equal(pillInfo.anyMax, true, 'Pill FontStrings enforce SetMaxLines(1)');
+      assert.ok(String(pillInfo.line1Text || '').includes(longStop.name), 'line1 contains long stop name');
+      assert.equal(pillInfo.line1Ok, true, 'located line1 FontString on TransitPill');
+      assert.equal(pillInfo.line2Ok, true, 'located line2 FontString on TransitPill');
+      assert.equal(pillInfo.line1Max, 1, 'line1 FontString enforces SetMaxLines(1)');
+      assert.equal(pillInfo.line2Max, 1, 'line2 FontString enforces SetMaxLines(1)');
+      assert.equal(pillInfo.line1Wrap, false, 'line1 FontString disables word wrap');
+      assert.equal(pillInfo.line2Wrap, false, 'line2 FontString disables word wrap');
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F6-03: Pill 6/6 formatting on final leg and arrival', () => {
+      s.assertExists('Transit.MultiRoute.PlanAsync', 'M1 MultiRoute.PlanAsync required');
+      s.assertExists('Transit.Nav.FollowMulti', 'M2 Nav.FollowMulti required');
+      s.assertExists('Transit.Pill.NextButton', 'M2 Pill.NextButton required');
+      s.exec(`
+        __t2six = nil
+        Transit.MultiRoute.PlanAsync(${luaVal(S.A6.stops)}, { mode = "ordered" }, function(p) __t2six = p end)
+      `);
+      s.drainJobs();
+      s.exec('Transit.Nav.FollowMulti(__t2six)');
+      s.advance(0.2);
+      for (let i = 0; i < 5; i++) {
+        s.arriveAtStop(S.A6.stops[i]);
+        s.exec('__script(Transit.Pill.NextButton(), "OnClick", "LeftButtonUp")');
+        s.drainJobs();
+        s.advance(0.2);
+      }
+      const pill6 = s.json('Transit.Pill.State()');
+      assert.equal(pill6.stopIdx, 6);
+      assert.equal(pill6.stopCount, 6);
+      assert.match(JSON.stringify(pill6), /6\/6/);
+      s.arriveAtStop(S.A6.stops[5]);
+      const arrived = s.json('Transit.Pill.State()');
+      assert.equal(arrived.line1, 'You have arrived');
+      assert.equal(s.json('Transit.Pill.NextButton():IsShown()'), false);
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F6-05: Pill chevron button while paused reopens RouteSheet on current trip', () => {
+      s.assertExists('Transit.MultiRoute.PlanAsync', 'M1 MultiRoute.PlanAsync required');
+      s.assertExists('Transit.Nav.FollowMulti', 'M2 Nav.FollowMulti required');
+      s.exec(`
+        __t2ch = nil
+        Transit.MultiRoute.PlanAsync(${luaVal([A.IF, A.MH])}, { mode = "ordered" }, function(p) __t2ch = p end)
+      `);
+      s.drainJobs();
+      s.exec('Transit.Nav.FollowMulti(__t2ch)');
+      s.arriveAtStop(A.IF);
+      s.exec('__script(Transit.Pill.ExpandButton(), "OnClick")');
+      s.advance(0.3);
+      const rs = s.json('Transit.RouteSheet.State()');
+      assert.equal(rs.shown, true);
+      assert.equal(rs.multi, true);
+      s.assertNoLuaErrors();
+    });
+  });
+}

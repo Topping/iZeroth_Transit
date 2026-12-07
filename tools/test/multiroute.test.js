@@ -1543,3 +1543,295 @@ test('validatePlanInputs rejects malformed baseCtx.origin missing map/x/y via cb
   }
 });
 
+
+// ---------------------------------------------------------------------------------------------------------------
+//  Migrated from e2e/tier2-boundaries F2-F4 (WP-C3.3): real-graph chain / matrix / DP boundaries (E2E fixtures, golden DB2 numbers)
+// ---------------------------------------------------------------------------------------------------------------
+{
+  const { describe, before, beforeEach } = require('node:test');
+  const { createE2ESession: createSession, FIXTURES, luaVal } = require('./session');
+  const A = FIXTURES.ALLIANCE, H = FIXTURES.HORDE, S = FIXTURES.SETS;
+  const approx = (actual, expected, tol = 2.0, label = 'value') => assert.ok(
+    typeof actual === 'number' && Math.abs(actual - expected) <= tol, `${label}: expected ~${expected} (±${tol}), got ${actual}`);
+  describe("Real TransitGraph Chain / BuildMatrix / SolveAndChain boundaries", () => {
+    let s;
+    before(() => { s = createSession({ faction: 'Alliance', pos: { map: 0, x: A.SW.x, y: A.SW.y }, knownTaxi: 'all', epochs: 'clear' }); });
+    beforeEach(() => { s.reset({ faction: 'Alliance', pos: { map: 0, x: A.SW.x, y: A.SW.y }, knownTaxi: 'all', epochs: 'clear' }); });
+
+    test('T2-F2-02: Co-located intermediate stop (0.36 yd < 1 yd) produces 0s leg and preserves depart', () => {
+      s.assertExists('Transit.MultiRoute.Chain', 'M1 MultiRoute.Chain required');
+      s.reset({ faction: 'Horde', pos: { map: 1, x: H.OG.x, y: H.OG.y }, knownTaxi: 'all', epochs: 'clear' });
+      const coStop = { key: 'pt:co', name: 'Co-located', map: 1, x: S.EDGE.colocated036.x, y: S.EDGE.colocated036.y };
+      const out = s.json(`(function()
+        local ctx = Transit.State.BuildCtx(${luaVal(H.XR)})
+        local r = Transit.MultiRoute.Chain(TransitGraph, ctx, ${luaVal([coStop, H.XR])})
+        return {
+          complete = r.complete,
+          l1Sec = r.legs[1].seconds,
+          l1SubLegs = #r.legs[1].it.legs,
+          l2Depart = r.legs[2].depart,
+          now = ctx.now,
+          l2Sec = r.legs[2].seconds,
+        }
+      end)()`);
+      assert.equal(out.complete, true);
+      assert.equal(out.l1Sec, 0);
+      assert.equal(out.l1SubLegs, 0);
+      approx(out.l2Depart, out.now, 1e-6);
+      approx(out.l2Sec, 118.0, 4.0);
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F2-03: 0.99 yd vs 1.01 yd co-location boundary in chained leg', () => {
+      s.assertExists('Transit.MultiRoute.Chain', 'M1 MultiRoute.Chain required');
+      s.reset({ faction: 'Horde', pos: { map: 1, x: H.OG.x, y: H.OG.y }, knownTaxi: 'all', epochs: 'clear' });
+      const stop099 = { key: 'pt:099', name: 'Near099', map: 1, x: H.OG.x + 0.99, y: H.OG.y };
+      const stop101 = { key: 'pt:101', name: 'Near101', map: 1, x: H.OG.x + 1.01, y: H.OG.y };
+      const out = s.json(`(function()
+        local ctx = Transit.State.BuildCtx(${luaVal(H.XR)})
+        local r0 = Transit.MultiRoute.Chain(TransitGraph, ctx, ${luaVal([stop099])})
+        local r1 = Transit.MultiRoute.Chain(TransitGraph, ctx, ${luaVal([stop101])})
+        return {
+          s0 = r0.legs[1].seconds, n0 = #r0.legs[1].it.legs,
+          s1 = r1.legs[1].seconds, n1 = #r1.legs[1].it.legs,
+        }
+      end)()`);
+      assert.equal(out.s0, 0);
+      assert.equal(out.n0, 0);
+      assert.ok(out.s1 > 0 && out.n1 >= 1, '1.01 yd generates a ground leg');
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F2-04: Hearthstone readyAt exact boundary (arrive == readyAt vs arrive == readyAt - 1)', () => {
+      s.assertExists('Transit.MultiRoute.Chain', 'M1 MultiRoute.Chain required');
+      s.reset({
+        faction: 'Horde',
+        pos: { map: 1, x: H.OG.x, y: H.OG.y },
+        bindLocation: 'Undercity',
+        hearthCooldown: { remaining: 0 },
+        knownTaxi: 'all',
+        epochs: 'clear',
+      });
+      const out = s.json(`(function()
+        local ctx = Transit.State.BuildCtx(${luaVal(H.XR)})
+        local leg1 = Transit.Router.Plan(TransitGraph, ctx)
+        local arrive1 = leg1.best.arrive
+        ctx.hearth.readyAt = arrive1
+        local rExact = Transit.MultiRoute.Chain(TransitGraph, ctx, ${luaVal([H.XR, H.UC])})
+        ctx.hearth.readyAt = arrive1 + 1
+        local rWait1 = Transit.MultiRoute.Chain(TransitGraph, ctx, ${luaVal([H.XR, H.UC])})
+        local wExact, wWait1 = 0, 0
+        for _, l in ipairs(rExact.legs[2].it.legs) do if l.mode == "hearth" then wExact = l.wait or 0 end end
+        for _, l in ipairs(rWait1.legs[2].it.legs) do if l.mode == "hearth" then wWait1 = l.wait or 0 end end
+        return { wExact = wExact, wWait1 = wWait1 }
+      end)()`);
+      approx(out.wExact, 0, 1e-3, 'wait == 0 when arrive == readyAt');
+      approx(out.wWait1, 1, 1e-3, 'wait == 1 when arrive == readyAt - 1');
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F2-05: Tight transport connection across leg boundary (margin < acc)', () => {
+      s.assertExists('Transit.MultiRoute.Chain', 'M1 MultiRoute.Chain required');
+      s.reset({ faction: 'Horde', pos: { map: 1, x: 1350, y: -4650 }, knownTaxi: 'all', epochs: 'clear' });
+      const dockOG = { key: 'dk:OG_UC:1', name: 'OG Dock', map: 1, x: 1319.9, y: -4647.2 };
+      // First compute exact arrival at dockOG, then calibrate OG_UC so dep0 = arrive1 + 2 with acc = 5
+      const t0 = s.now();
+      const out = s.json(`(function()
+        local ctx0 = Transit.State.BuildCtx(${luaVal(dockOG)})
+        local pre = Transit.Router.Plan(TransitGraph, ctx0)
+        local arr1 = pre.best.arrive
+        -- OG_UC Dock 1 depart = 60; Leg 2 walks ~2.03s from (1319.9,-4647.2) to dock hub before boarding.
+        -- Set dep0 = arr1 + 4.5 so arrival at dock is ~2.47s before dep0 (< acc = 5.0).
+        Transit.Clock.Calibrate("OG_UC", arr1 + 4.5 - 60, 5.0, "ride", nil, ${t0})
+        local ctx = Transit.State.BuildCtx(${luaVal(dockOG)})
+        local r = Transit.MultiRoute.Chain(TransitGraph, ctx, ${luaVal([dockOG, H.UC])})
+        local tight, wait = false, 0
+        for _, l in ipairs(r.legs[2].it.legs) do
+          if l.mode == "zeppelin" then tight = l.tight == true; wait = l.wait or 0 end
+        end
+        return { tight = tight, wait = wait }
+      end)()`);
+      assert.equal(out.tight, true, 'tight flag set when margin < acc');
+      assert.ok(out.wait > 300, `waits for next zeppelin (~358s), got ${out.wait}`);
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F2-06: Cross-continent Hearthstone pays +8s loading screen', () => {
+      s.assertExists('Transit.MultiRoute.Chain', 'M1 MultiRoute.Chain required');
+      s.reset({
+        faction: 'Horde',
+        pos: { map: 1, x: H.OG.x, y: H.OG.y },
+        bindLocation: 'Undercity',
+        hearthCooldown: { remaining: 0 },
+        knownTaxi: 'all',
+        epochs: 'clear',
+      });
+      const out = s.json(`(function()
+        local ctx = Transit.State.BuildCtx(${luaVal(H.GZ)})
+        local r = Transit.MultiRoute.Chain(TransitGraph, ctx, ${luaVal([H.GZ, H.UC])})
+        for _, l in ipairs(r.legs[2].it.legs) do
+          if l.mode == "hearth" then return { dur = l.arrive - l.depart, wait = l.wait or 0 } end
+        end
+        return nil
+      end)()`);
+      assert.ok(out, 'hearth leg present');
+      approx(out.dur - out.wait, 18.0, 0.5, '10s cast + 8s cross-continent loading');
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F3-02: Exact N = 2 matrix budget (4 non-hearth searches, <= 6 with hearth)', () => {
+      s.assertExists('Transit.MultiRoute.BuildMatrix', 'M1 MultiRoute.BuildMatrix required');
+      s.reset({ faction: 'Horde', pos: { map: 1, x: H.OG.x, y: H.OG.y }, knownTaxi: 'all', epochs: 'clear' });
+      const out = s.json(`(function()
+        local cWith, cNo, allNoAlt = 0, 0, true
+        local orig = Transit.Router.Plan
+        local phase = "with"
+        Transit.Router.Plan = function(g, ctx)
+          if phase == "with" then cWith = cWith + 1 else cNo = cNo + 1 end
+          if not ctx.noAlternatives then allNoAlt = false end
+          return orig(g, ctx)
+        end
+        local ctx = Transit.State.BuildCtx(${luaVal(H.XR)})
+        Transit.MultiRoute.BuildMatrix(TransitGraph, ctx, ${luaVal([H.XR, H.GZ])})
+        phase = "no"
+        ctx.hearth = nil
+        Transit.MultiRoute.BuildMatrix(TransitGraph, ctx, ${luaVal([H.XR, H.GZ])})
+        Transit.Router.Plan = orig
+        return { cWith = cWith, cNo = cNo, allNoAlt = allNoAlt }
+      end)()`);
+      assert.equal(out.cNo, 4, 'non-hearth N=2 matrix runs 2 + 2*1 = 4 searches');
+      assert.ok(out.cWith >= 4 && out.cWith <= 6, `hearth-enabled N=2 matrix runs <= 6 searches (${out.cWith})`);
+      assert.equal(out.allNoAlt, true);
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F3-03: Duplicate / co-located stops in matrix yield 0 cost without loop', () => {
+      s.assertExists('Transit.MultiRoute.SolveAndChain', 'M1 MultiRoute.SolveAndChain required');
+      s.reset({ faction: 'Horde', pos: { map: 1, x: H.OG.x, y: H.OG.y }, knownTaxi: 'all', epochs: 'clear' });
+      const out = s.json(`(function()
+        local ctx = Transit.State.BuildCtx(${luaVal(H.XR)})
+        local plan = Transit.MultiRoute.SolveAndChain(TransitGraph, ctx, ${luaVal([H.XR, H.XR])}, { mode = "fastest", fixedEnd = false })
+        return { complete = plan.complete, leg2Sec = plan.legs[2].seconds }
+      end)()`);
+      assert.equal(out.complete, true);
+      assert.equal(out.leg2Sec, 0);
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F3-04: Matrix with knownTaxi = {} falls back to Tram & Boat without fly', () => {
+      s.assertExists('Transit.MultiRoute.SolveAndChain', 'M1 MultiRoute.SolveAndChain required');
+      s.reset({ faction: 'Alliance', pos: { map: 0, x: A.SW.x, y: A.SW.y }, knownTaxi: [], epochs: 'clear' });
+      const out = s.json(`(function()
+        local ctx = Transit.State.BuildCtx(${luaVal(A.IF)})
+        local plan = Transit.MultiRoute.SolveAndChain(TransitGraph, ctx, ${luaVal(S.A3_PIN.stops)}, { mode = "fastest", fixedEnd = false })
+        local modes = {}
+        for _, leg in ipairs(plan.legs) do
+          for _, l in ipairs(leg.it.legs) do modes[#modes + 1] = l.mode end
+        end
+        return { complete = plan.complete, modes = modes }
+      end)()`);
+      assert.equal(out.complete, true);
+      assert.ok(!out.modes.includes('fly'), 'no fly edges when knownTaxi is empty');
+      assert.ok(out.modes.includes('tram') && out.modes.includes('boat'), 'falls back to tram and boat');
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F3-05: Foreground coroutine cancellation mid-matrix aborts cleanly without invoking callback', () => {
+      s.assertExists('Transit.MultiRoute.PlanAsync', 'M1 MultiRoute.PlanAsync required');
+      s.exec(`
+        Transit.Jobs.sliceMs = 0.2
+        Transit.Jobs.askedMs = 0.2
+        __cancelCbCalled = false
+        Transit.MultiRoute.PlanAsync(${luaVal(S.A6.stops)}, { mode = "fastest", fixedEnd = false }, function()
+          __cancelCbCalled = true
+        end)
+        __tick(0.05)
+        Transit.Jobs.CancelForeground()
+        for i = 1, 20 do __tick(0.05) end
+      `);
+      const out = s.json('{ cb = __cancelCbCalled, busy = Transit.Jobs.ForegroundBusy() }');
+      assert.equal(out.cb, false, 'stale cancelled job callback not invoked');
+      assert.equal(out.busy, false);
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F4-01: N = 2 with fixedEnd = true preserves forced order [A, B]', () => {
+      s.assertExists('Transit.MultiRoute.SolveAndChain', 'M1 MultiRoute.SolveAndChain required');
+      // Origin SW -> [GZ (far), IF (near)]: fixedEnd forces [GZ, IF] even though [IF, GZ] is faster
+      const out = s.json(`(function()
+        local ctx = Transit.State.BuildCtx(${luaVal(A.IF)})
+        local plan = Transit.MultiRoute.SolveAndChain(TransitGraph, ctx, ${luaVal([A.GZ, A.IF])}, { mode = "fastest", fixedEnd = true })
+        local keys = {}
+        for i, st in ipairs(plan.stops) do keys[i] = st.key end
+        return keys
+      end)()`);
+      assert.deepEqual(out, ['fp39', 'fp6']);
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F4-03: N > 6 rejected or clamped cleanly at MAX_STOPS = 6', () => {
+      s.assertExists('Transit.MultiRoute.MAX_STOPS', 'M1 MultiRoute.MAX_STOPS required');
+      s.assertExists('Transit.MultiRoute.SolveAndChain', 'M1 MultiRoute.SolveAndChain required');
+      s.assertExists('Transit.MultiRoute.PlanAsync', 'M1 MultiRoute.PlanAsync required');
+      const seven = [...S.A6.stops, S.A6.extraStop];
+      s.exec(`
+        __async7Plan, __async7Err = nil, nil
+        Transit.MultiRoute.PlanAsync(${luaVal(seven)}, { mode = "fastest" }, function(p, e) __async7Plan, __async7Err = p, e end)
+      `);
+      s.drainJobs();
+      const out = s.json(`(function()
+        local maxS = Transit.MultiRoute.MAX_STOPS
+        local ctx = Transit.State.BuildCtx(${luaVal(A.IF)})
+        local ok, planOrErr = pcall(Transit.MultiRoute.SolveAndChain, TransitGraph, ctx, ${luaVal(seven)}, { mode = "fastest" })
+        return {
+          maxS = maxS,
+          ok = ok,
+          msg = not ok and tostring(planOrErr) or nil,
+          n = ok and planOrErr and planOrErr.stops and #planOrErr.stops or nil,
+          asyncPlan = __async7Plan ~= nil,
+          asyncErr = __async7Err,
+        }
+      end)()`);
+      assert.equal(out.maxS, 6);
+      assert.ok((!out.ok && /6/.test(out.msg || '')) || (out.n && out.n <= 6), 'SolveAndChain rejects > 6 stops cleanly');
+      assert.equal(out.asyncPlan, false, 'PlanAsync returns nil plan for 7 stops');
+      assert.match(out.asyncErr || '', /6/, 'PlanAsync passes max-stops error to callback');
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F4-04: All stops unreachable returns graceful failure without Lua error', () => {
+      s.assertExists('Transit.MultiRoute.SolveAndChain', 'M1 MultiRoute.SolveAndChain required');
+      s.reset({ faction: 'Horde', pos: { map: 1, x: H.OG.x, y: H.OG.y }, knownTaxi: 'all', epochs: 'clear' });
+      const out = s.json(`(function()
+        local ctx = Transit.State.BuildCtx(${luaVal(A.DN_PT)})
+        local plan, err = Transit.MultiRoute.SolveAndChain(TransitGraph, ctx, ${luaVal([A.DN_PT, S.EDGE.nowhere])}, { mode = "fastest" })
+        return { plan = plan ~= nil, complete = plan and plan.complete, err = err }
+      end)()`);
+      assert.ok(!out.plan || out.complete === false, 'gracefully indicates unreachable');
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F4-05: SolveOrder fixedEnd=false vs true flips first/last on FIX-A3-PIN', () => {
+      s.assertExists('Transit.MultiRoute.SolveOrder', 'M1 MultiRoute.SolveOrder required');
+      const out = s.json(`(function()
+        local ctx = Transit.State.BuildCtx(${luaVal(A.IF)})
+        local mat = Transit.MultiRoute.BuildMatrix(TransitGraph, ctx, ${luaVal(S.A3_PIN.stops)})
+        local free = Transit.MultiRoute.SolveOrder(mat, ${luaVal(S.A3_PIN.stops)}, { fixedEnd = false })
+        local pin = Transit.MultiRoute.SolveOrder(mat, ${luaVal(S.A3_PIN.stops)}, { fixedEnd = true })
+        local fk, pk = {}, {}
+        for i, st in ipairs(free.orderedStops) do fk[i] = st.key end
+        for i, st in ipairs(pin.orderedStops) do pk[i] = st.key end
+        return { fk = fk, pk = pk, freeEst = free.estSeconds, pinEst = pin.estSeconds }
+      end)()`);
+      assert.deepEqual(out.fk, S.A3_PIN.freeOrderKeys);
+      assert.equal(out.pk[2], 'fp6', 'fixedEnd=true pins fp6 last');
+      assert.ok(
+        JSON.stringify(out.pk) === JSON.stringify(['fp32', 'fp7', 'fp6']) ||
+        JSON.stringify(out.pk) === JSON.stringify(['fp7', 'fp32', 'fp6']),
+        `expected tied optimal pinned order, got ${JSON.stringify(out.pk)}`
+      );
+      assert.ok(out.pinEst > out.freeEst + 300, 'pinned order strictly slower than free order ' + out.pinEst + ' vs ' + out.freeEst);
+      s.assertNoLuaErrors();
+    });
+  });
+}

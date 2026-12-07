@@ -818,3 +818,100 @@ test('10. Regressions (R2-2 & R2-6): active-trip Suggest invalidation on Stop/ar
   assert.equal(o2.tripInFlight.stop2, A.GZ.key);
   assertClean(h2);
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+//  Migrated from e2e/tier2-boundaries F1 + F9 (WP-C3.3): single-stop slash / co-located / empty-palette and Suggest edge cases
+// ---------------------------------------------------------------------------------------------------------------
+{
+  const { describe, before, beforeEach } = require('node:test');
+  const { createE2ESession: createSession, FIXTURES, luaVal } = require('./session');
+  const A = FIXTURES.ALLIANCE, H = FIXTURES.HORDE, S = FIXTURES.SETS;
+  const approx = (actual, expected, tol = 2.0, label = 'value') => assert.ok(
+    typeof actual === 'number' && Math.abs(actual - expected) <= tol, `${label}: expected ~${expected} (±${tol}), got ${actual}`);
+  describe('Single-stop boundaries (F1)', () => {
+    test('T2-F1-03: Single-stop /transit <place> slash command untouched', () => {
+      const s = createSession({ faction: 'Horde', pos: { map: 1, x: 300, y: -4700 }, knownTaxi: 'all', epochs: 'clear' });
+      s.exec('SlashCmdList.TRANSIT("crossroads")');
+      s.drainJobs();
+      s.advance(0.3);
+      const t = s.json('Transit.Nav.Trip() and { dest = Transit.Nav.Trip().dest.name, stops = Transit.Nav.Trip().stops ~= nil }');
+      assert.match(t.dest, /Crossroads/);
+      assert.equal(t.stops, false);
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F1-04: Co-located single stop (< 1 yd) plans 0s and arrives immediately', () => {
+      const s = createSession({ faction: 'Horde', pos: { map: 1, x: H.OG.x, y: H.OG.y }, knownTaxi: 'all', epochs: 'clear' });
+      s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.OG)})`);
+      const st = s.waitForSheet();
+      assert.equal(st.seconds, 0);
+      assert.equal(st.legs.length, 0);
+      s.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")');
+      s.advance(0.4);
+      const pill = s.json('Transit.Pill.State()');
+      assert.equal(pill.line1, 'You have arrived');
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F1-05: Empty query in Palette shows Recent / Quick chips safely', () => {
+      const s = createSession({ faction: 'Horde', pos: { map: 1, x: H.OG.x, y: H.OG.y }, knownTaxi: 'all' });
+      s.exec(`
+        Transit.Catalog.PushRecent(${luaVal(H.XR)})
+        Transit.Palette.Open("")
+      `);
+      s.advance(0.2);
+      const pal = s.json('Transit.Palette.State()');
+      assert.equal(pal.shown, true);
+      assert.ok(pal.items.length >= 1 && pal.items.length <= 6);
+      assert.ok(pal.chips.length >= 1);
+      s.assertNoLuaErrors();
+    });
+  });
+
+  describe("Suggest order boundaries (F9)", () => {
+    let s;
+    before(() => { s = createSession({ faction: 'Alliance', pos: { map: 0, x: A.SW.x, y: A.SW.y }, knownTaxi: 'all', epochs: 'clear' }); });
+    beforeEach(() => { s.reset({ faction: 'Alliance', pos: { map: 0, x: A.SW.x, y: A.SW.y }, knownTaxi: 'all', epochs: 'clear' }); });
+
+    function loadA4() {
+      s.assertExists('Transit.RouteSheet.AddStop', 'M3 RouteSheet.AddStop required');
+      s.exec(`Transit.RouteSheet.PlanTo(${luaVal(S.A4.stops[0])})`);
+      s.waitForSheet();
+      for (let i = 1; i < S.A4.stops.length; i++) {
+        s.exec(`Transit.RouteSheet.AddStop(${luaVal(S.A4.stops[i])})`);
+        s.waitForSheet();
+      }
+    }
+
+    test('T2-F9-02: Editing stops after Suggest preview clears stale suggestion', () => {
+      s.assertExists('Transit.RouteSheet.SuggestButton', 'M3 SuggestButton required');
+      s.assertExists('Transit.RouteSheet.RemoveStopButton', 'M3 RemoveStopButton required');
+      loadA4();
+      s.exec('__script(Transit.RouteSheet.SuggestButton(), "OnClick")');
+      s.waitForSheet();
+      s.exec('__script(Transit.RouteSheet.RemoveStopButton(1), "OnClick")');
+      const st = s.waitForSheet();
+      assert.ok(!st.suggest, 'stale suggestion cleared when stops edited');
+      assert.equal(st.stopCount, 3);
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F9-03: Toggling fixedEnd while Suggest preview open updates/clears suggestion', () => {
+      s.assertExists('Transit.RouteSheet.SuggestButton', 'M3 SuggestButton required');
+      s.assertExists('Transit.RouteSheet.PinButton', 'M3 PinButton required');
+      s.exec(`Transit.RouteSheet.PlanTo(${luaVal(S.A3_PIN.stops[0])})`);
+      s.waitForSheet();
+      s.exec(`Transit.RouteSheet.AddStop(${luaVal(S.A3_PIN.stops[1])})`);
+      s.waitForSheet();
+      s.exec(`Transit.RouteSheet.AddStop(${luaVal(S.A3_PIN.stops[2])})`);
+      s.waitForSheet();
+      s.exec('__script(Transit.RouteSheet.SuggestButton(), "OnClick")');
+      const before = s.waitForSheet();
+      s.exec('__script(Transit.RouteSheet.PinButton(), "OnClick")');
+      const after = s.waitForSheet();
+      assert.ok(!after.suggest || after.suggest.savedSeconds !== before.suggest.savedSeconds,
+        'toggling fixedEnd clears or updates Suggest preview');
+      s.assertNoLuaErrors();
+    });
+  });
+}

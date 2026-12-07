@@ -510,3 +510,189 @@ test('10. MapLayer signature() includes IsShown() so hidden-to-shown Show() trig
   assert.ok(out.afterShow.stats.pins > 0 && out.afterShow.pins.length === 3, 'MapLayer draws all 3 pins after Show()');
   assertClean(h);
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+//  Migrated from e2e/tier2-boundaries F11 (WP-C3.3): continent filter on a 4-stop chain, Shift+Alt+Click at the cap, jump-leg omission
+// ---------------------------------------------------------------------------------------------------------------
+{
+  const { describe, before, beforeEach } = require('node:test');
+  const { createE2ESession: createSession, FIXTURES, luaVal } = require('./session');
+  const A = FIXTURES.ALLIANCE, H = FIXTURES.HORDE, S = FIXTURES.SETS;
+  const approx = (actual, expected, tol = 2.0, label = 'value') => assert.ok(
+    typeof actual === 'number' && Math.abs(actual - expected) <= tol, `${label}: expected ~${expected} (±${tol}), got ${actual}`);
+  const { NO_IZEROTH } = require('./session');
+  describe('MapLayer / PhoneMap boundaries (F11)', () => {
+    test('T2-F11-01: MapLayer continent filtering draws only current continent legs & pins (FIX-A4)', () => {
+      const s = createSession({
+        faction: 'Alliance',
+        pos: { map: 0, x: A.SW.x, y: A.SW.y },
+        knownTaxi: 'all',
+        epochs: 'clear',
+        worldMap: { shown: true, mapID: 1415 },
+      });
+      s.assertExists('Transit.MultiRoute.PlanAsync', 'M1 MultiRoute.PlanAsync required');
+      s.assertExists('Transit.Nav.FollowMulti', 'M2 Nav.FollowMulti required');
+      s.exec(`
+        __m11f = nil
+        Transit.MultiRoute.PlanAsync(${luaVal([A.IF, A.MH, A.TH, A.GZ])}, { mode = "ordered" }, function(p) __m11f = p end)
+      `);
+      s.drainJobs();
+      s.exec('Transit.Nav.FollowMulti(__m11f)');
+      s.drainJobs();
+
+      s.exec('Transit.MapLayer.Redraw()');
+      const ekNums = s.inspectPins('maplayer').fontStrings
+        .filter(f => /^[1-4]$/.test((f.text || '').trim()))
+        .map(f => f.text.trim());
+      assert.ok(ekNums.includes('1') && ekNums.includes('2') && !ekNums.includes('3') && !ekNums.includes('4'),
+        `EK 1415 shows pins 1,2 only; got ${JSON.stringify(ekNums)}`);
+
+      s.setWorldMap({ mapID: 1414 });
+      s.exec('Transit.MapLayer.Redraw()');
+      const kalNums = s.inspectPins('maplayer').fontStrings
+        .filter(f => /^[1-4]$/.test((f.text || '').trim()))
+        .map(f => f.text.trim());
+      assert.ok(!kalNums.includes('1') && !kalNums.includes('2') && kalNums.includes('3') && kalNums.includes('4'),
+        `Kalimdor 1414 shows pins 3,4 only; got ${JSON.stringify(kalNums)}`);
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F11-03: Shift+Alt+Click at 6-stop cap (N=6) does not exceed 6 stops', () => {
+      const s = createSession({
+        faction: 'Alliance',
+        pos: { map: 0, x: A.SW.x, y: A.SW.y },
+        knownTaxi: 'all',
+        epochs: 'clear',
+        worldMap: { shown: true, mapID: 1415 },
+      });
+      s.assertExists('Transit.RouteSheet.AddStop', 'M3 RouteSheet.AddStop required');
+      s.exec(`Transit.RouteSheet.PlanTo(${luaVal(S.A6.stops[0])})`);
+      s.waitForSheet();
+      for (let i = 1; i < 6; i++) {
+        s.exec(`Transit.RouteSheet.AddStop(${luaVal(S.A6.stops[i])})`);
+        s.waitForSheet();
+      }
+      s.mapClick({ worldX: A.SH.x, worldY: A.SH.y, shift: true, alt: true });
+      const st = s.waitForSheet();
+      assert.equal(st.stopCount, 6);
+      s.assertNoLuaErrors();
+    });
+
+    test('T2-F11-06: Hearth/Teleport jump legs omitted from map polylines while numbered pins still appear', { skip: NO_IZEROTH }, () => {
+      // 1) Same-continent Hearthstone (Kalimdor 1414): XR -> [OG_INN, OG_INN] (pure jump leg)
+      const s = createSession({
+        mode: 'hosted',
+        faction: 'Horde',
+        pos: { map: 1, x: H.XR.x, y: H.XR.y },
+        bindLocation: 'Orgrimmar',
+        hearthCooldown: { remaining: 0 },
+        knownTaxi: 'all',
+        epochs: 'clear',
+        worldMap: { shown: true, mapID: 1414 },
+      });
+      s.assertExists('Transit.MultiRoute.PlanAsync', 'M1 MultiRoute.PlanAsync required');
+      s.assertExists('Transit.Nav.FollowMulti', 'M2 Nav.FollowMulti required');
+      s.exec(`
+        __jumpH = nil
+        Transit.MultiRoute.PlanAsync(${luaVal([H.OG_INN, H.OG_INN])}, { mode = "ordered" }, function(p) __jumpH = p end)
+      `);
+      s.drainJobs();
+      const hearthLeg1 = s.json('__jumpH.legs[1].it.legs');
+      assert.equal(hearthLeg1.length, 1, 'same-continent hearth leg is a single sub-leg');
+      assert.equal(hearthLeg1[0].mode, 'hearth', 'leg 1 chose hearth mode');
+      assert.equal(hearthLeg1[0].from.map, 1, 'hearth originates on Kalimdor (map 1)');
+      assert.equal(hearthLeg1[0].to.map, 1, 'hearth lands on Kalimdor (map 1)');
+
+      s.exec('Transit.Nav.FollowMulti(__jumpH)');
+      s.drainJobs();
+      s.exec('__script(iZeroth.AppButton("map"), "OnClick"); Transit.PhoneMap.Load("continent"); Transit.MapLayer.Redraw()');
+      assert.equal(s.json('Transit.MapLayer.stats').lines, 0, 'MapLayer stats.lines == 0 for jump-only route');
+      assert.equal(s.inspectMapLines().filter(l => l.visible).length, 0, 'MapLayer omits same-continent hearth polyline');
+      assert.equal(s.json('Transit.PhoneMap.State()').lines, 0, 'PhoneMap State().lines == 0 for jump-only route');
+      assert.equal(s.inspectPhoneMapLines().filter(l => l.visible).length, 0, 'PhoneMap omits same-continent hearth polyline');
+
+      const mlJumpPins = s.inspectPins('maplayer').fontStrings.filter(f => /^[12]$/.test((f.text || '').trim())).map(f => f.text.trim());
+      const pmJumpPins = s.inspectPins('phonemap').fontStrings.filter(f => /^[12]$/.test((f.text || '').trim())).map(f => f.text.trim());
+      assert.ok(mlJumpPins.includes('1') && mlJumpPins.includes('2'), `MapLayer pins 1,2 shown on jump-only route; got ${JSON.stringify(mlJumpPins)}`);
+      assert.ok(pmJumpPins.includes('1') && pmJumpPins.includes('2'), `PhoneMap pins 1,2 shown on jump-only route; got ${JSON.stringify(pmJumpPins)}`);
+
+      // 2) Same-continent Hearth + non-jump leg (Kalimdor 1414): XR -> [OG_INN, RA]
+      s.reset({
+        faction: 'Horde',
+        pos: { map: 1, x: H.XR.x, y: H.XR.y },
+        bindLocation: 'Orgrimmar',
+        hearthCooldown: { remaining: 0 },
+        knownTaxi: 'all',
+        epochs: 'clear',
+        worldMap: { shown: true, mapID: 1414 },
+      });
+      s.exec(`
+        __jumpMix = nil
+        Transit.MultiRoute.PlanAsync(${luaVal([H.OG_INN, H.RA])}, { mode = "ordered" }, function(p) __jumpMix = p end)
+      `);
+      s.drainJobs();
+      const mixLeg1 = s.json('__jumpMix.legs[1].it.legs');
+      assert.ok(mixLeg1.some(l => l.mode === 'hearth' && l.from.map === 1 && l.to.map === 1), 'mixed leg 1 uses same-continent hearth');
+      s.exec('Transit.Nav.FollowMulti(__jumpMix)');
+      s.drainJobs();
+      s.exec('Transit.PhoneMap.Load("continent"); Transit.MapLayer.Redraw()');
+      const xrScreen = s.json(`(function()
+        local c = Transit.Catalog.MapCorners(1414)
+        return { x = (${H.XR.y} - c.y0) / (c.y1 - c.y0) * 1002, y = (${H.XR.x} - c.x0) / (c.x1 - c.x0) * 668 }
+      end)()`);
+      const mixVisLines = s.inspectMapLines().filter(l => l.visible);
+      assert.ok(mixVisLines.length > 0, 'non-jump leg 2 (OG_INN -> RA) draws MapLayer lines');
+      // Leg 2 may legitimately fly through Crossroads now (DB2 flight-path polylines), so a line touching XR is fine;
+      // what must never be drawn is the hearth jump itself: a single line from XR to the Orgrimmar inn.
+      const ogScreen = s.json(`(function()
+        local c = Transit.Catalog.MapCorners(1414)
+        return { x = (${H.OG_INN.y} - c.y0) / (c.y1 - c.y0) * 1002, y = (${H.OG_INN.x} - c.x0) / (c.x1 - c.x0) * 668 }
+      end)()`);
+      const near = (pt, t) => Math.hypot(pt.x - t.x, -pt.y - t.y) <= 1.5; // the hearth jump would be a chord between the exact two points
+      for (const l of mixVisLines) {
+        const jump = (near(l.start, xrScreen) && near(l.end, ogScreen)) || (near(l.start, ogScreen) && near(l.end, xrScreen));
+        assert.ok(!jump, `MapLayer must not draw the XR (${xrScreen.x}, ${xrScreen.y}) -> OG inn hearth jump line (${l.start.x}, ${-l.start.y}) -> (${l.end.x}, ${-l.end.y})`);
+      }
+      const mlMixPins = s.inspectPins('maplayer').fontStrings.filter(f => /^[12]$/.test((f.text || '').trim())).map(f => f.text.trim());
+      const pmMixPins = s.inspectPins('phonemap').fontStrings.filter(f => /^[12]$/.test((f.text || '').trim())).map(f => f.text.trim());
+      assert.ok(mlMixPins.includes('1') && mlMixPins.includes('2'), `MapLayer pins 1,2 shown; got ${JSON.stringify(mlMixPins)}`);
+      assert.ok(pmMixPins.includes('1') && pmMixPins.includes('2'), `PhoneMap pins 1,2 shown; got ${JSON.stringify(pmMixPins)}`);
+
+      // 3) Same-continent Mage Teleport (Eastern Kingdoms 1415): SW -> [IF, MH]
+      s.reset({
+        faction: 'Alliance',
+        class: 'MAGE',
+        knownSpells: [3562],
+        pos: { map: 0, x: A.SW.x, y: A.SW.y },
+        knownTaxi: 'all',
+        epochs: 'clear',
+        worldMap: { shown: true, mapID: 1415 },
+      });
+      s.exec(`
+        __jumpTp = nil
+        Transit.MultiRoute.PlanAsync(${luaVal([A.IF, A.MH])}, { mode = "ordered" }, function(p) __jumpTp = p end)
+      `);
+      s.drainJobs();
+      const tpLeg1 = s.json('__jumpTp.legs[1].it.legs');
+      assert.ok(tpLeg1.some(l => l.mode === 'teleport' && l.from.map === 0 && l.to.map === 0), 'Alliance Mage leg 1 uses same-continent EK teleport');
+      s.exec('Transit.Nav.FollowMulti(__jumpTp)');
+      s.drainJobs();
+      s.exec('Transit.MapLayer.Redraw()');
+      const swScreen = s.json(`(function()
+        local c = Transit.Catalog.MapCorners(1415)
+        return { x = (${A.SW.y} - c.y0) / (c.y1 - c.y0) * 1002, y = (${A.SW.x} - c.x0) / (c.x1 - c.x0) * 668 }
+      end)()`);
+      const tpVisLines = s.inspectMapLines().filter(l => l.visible);
+      assert.ok(tpVisLines.length > 0, 'non-jump ride sub-legs draw MapLayer lines on EK');
+      for (const l of tpVisLines) {
+        for (const pt of [l.start, l.end]) {
+          const d = Math.hypot(pt.x - swScreen.x, -pt.y - swScreen.y);
+          assert.ok(d > 80, `MapLayer line endpoint (${pt.x}, ${-pt.y}) must not originate at SW teleport jump (${swScreen.x}, ${swScreen.y})`);
+        }
+      }
+      const ekPins = s.inspectPins('maplayer').fontStrings.filter(f => /^[12]$/.test((f.text || '').trim())).map(f => f.text.trim());
+      assert.ok(ekPins.includes('1') && ekPins.includes('2'), `EK numbered pins 1,2 shown; got ${JSON.stringify(ekPins)}`);
+      s.assertNoLuaErrors();
+    });
+  });
+}

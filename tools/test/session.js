@@ -22,11 +22,6 @@ const { newState, ROOT, readToc, luaVal, luaStr } = require('./lua-harness');
 const IZEROTH_DIR = path.resolve(ROOT, process.env.IZEROTH_DIR || path.join('..', 'iZeroth'));
 const HAVE_IZEROTH = fs.existsSync(path.join(IZEROTH_DIR, 'iZeroth.toc'));
 const NO_IZEROTH = HAVE_IZEROTH ? false : `iZeroth host addon not found at ${IZEROTH_DIR} (set IZEROTH_DIR or check out ../iZeroth)`;
-// E2E tiers (pre-WP-C3.3 behaviour, kept so tier pass counts do not change): IZEROTH_DIR when it holds the phone,
-// else the sibling ../iZeroth checkout. WP-C3.3 decides whether the tiers switch to the strict IZEROTH_DIR above.
-const E2E_IZEROTH_DIR = HAVE_IZEROTH ? IZEROTH_DIR : path.join(ROOT, '..', 'iZeroth');
-const NO_E2E_IZEROTH = fs.existsSync(path.join(E2E_IZEROTH_DIR, 'iZeroth.toc')) ? false
-  : `iZeroth host addon not found at ${IZEROTH_DIR} or ${E2E_IZEROTH_DIR} (set IZEROTH_DIR)`;
 const TRANSIT_TOC = readToc('iZeroth_Transit.toc');
 const MODES = { standalone: 'standalone', floating: 'standalone', phone: 'phone', hosted: 'phone' };
 const CLASS_NAMES = { WARRIOR: 'Warrior', SHAMAN: 'Shaman', MAGE: 'Mage', DRUID: 'Druid', PRIEST: 'Priest', PALADIN: 'Paladin', ROGUE: 'Rogue', HUNTER: 'Hunter', WARLOCK: 'Warlock' };
@@ -430,6 +425,29 @@ function createSession(opts = {}) {
         __mock.alt = false
       `, '=mapClick');
     },
+    // --- shared trip / sheet setup (the plan -> follow -> pause boilerplate of the E2E tiers) ---
+    // PlanAsync(stops, { mode }) into the Lua global `varName`, then run the Jobs to completion.
+    planMulti(varName, stops, mode = 'ordered') {
+      h.exec(`${varName} = nil
+        Transit.MultiRoute.PlanAsync(${luaVal(stops)}, { mode = ${luaStr(mode)} }, function(p) ${varName} = p end)`, '=planMulti');
+      return session.drainJobs();
+    },
+    // Nav.FollowMulti(varName) + drain
+    followMulti(varName) { h.exec(`Transit.Nav.FollowMulti(${varName})`, '=followMulti'); return session.drainJobs(); },
+    startMulti(varName, stops, mode = 'ordered') { session.planMulti(varName, stops, mode); session.followMulti(varName); },
+    // RouteSheet.PlanTo(stops[1]) then AddStop(stops[2..]) with the sheet settled after each; returns the last sheet state
+    planSheet(stops) {
+      let st;
+      stops.forEach((stop, i) => {
+        h.exec(`Transit.RouteSheet.${i === 0 ? 'PlanTo' : 'AddStop'}(${luaVal(stop)})`, '=planSheet');
+        st = session.waitForSheet();
+      });
+      return st;
+    },
+    // click the sheet's Follow button, then drain
+    followSheet() { h.exec('__script(Transit.RouteSheet.FollowButton(), "OnClick")', '=followSheet'); return session.drainJobs(); },
+    // hosted: open an iZeroth phone app (map / transit) through its launcher button
+    openApp(id) { h.exec(`__script(iZeroth.AppButton(${luaStr(id)}), "OnClick")`, '=openApp'); },
     inspectMapLines() { return h.json('__e2e_inspectMapLines()'); },
     inspectPhoneMapLines() { return h.json('__e2e_inspectPhoneMapLines()'); },
     inspectPins(which = 'maplayer') { return h.json(`__e2e_inspectPins(${luaStr(which)})`); },
@@ -615,12 +633,12 @@ function assertClean(s, label = 'Lua error') {
   assert.equal(keys.length, 0, 'Transit.failures must be empty: ' + JSON.stringify(out.failures));
 }
 
-// E2E tier sessions: map world + E2E boot, floating by default, phone from E2E_IZEROTH_DIR (hosted tests: { skip: NO_E2E_IZEROTH })
+// E2E tier sessions: map world + E2E boot, floating by default (hosted tests: { skip: NO_IZEROTH }, strict IZEROTH_DIR)
 function createE2ESession(opts = {}) {
-  return createSession(Object.assign({ mode: 'floating', world: 'e2e', izerothDir: E2E_IZEROTH_DIR }, opts));
+  return createSession(Object.assign({ mode: 'floating', world: 'e2e' }, opts));
 }
 
 module.exports = {
   createSession, createE2ESession, assertClean, FIXTURES, TRANSIT_TOC, CLASS_NAMES, luaVal, luaStr,
-  IZEROTH_DIR, HAVE_IZEROTH, NO_IZEROTH, E2E_IZEROTH_DIR, NO_E2E_IZEROTH,
+  IZEROTH_DIR, HAVE_IZEROTH, NO_IZEROTH,
 };
