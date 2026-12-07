@@ -13,25 +13,21 @@ Transit = WS
 local M = {}
 WS.PhoneMap = M
 WS.PhoneApps = WS.PhoneApps or {}
-local K, Nav, State, Cat = WS.Kit, WS.Nav, WS.State, WS.Catalog
+local K, Nav, State, Cat, RG = WS.Kit, WS.Nav, WS.State, WS.Catalog, WS.RouteGeometry
 local C, SIZE = K.C, K.SIZE
 local Quiet, Num = WS.Quiet, WS.Num
 local floor, max, min, sqrt, ceil = math.floor, math.max, math.min, math.sqrt, math.ceil
 
 local HOLD, MAX_LINES, MAX_FP, MAX_ZOOM = 0.4, 320, 120, 5
 local ACTIVE_RESERVE = 96
-local CONTINENT_OF_INSTANCE = { [0] = 1415, [1] = 1414 }
+local CULL = 64           -- off-view margin (px) laid out so a drag can slide the canvas before relaying
+local DRAG_RELAYOUT = 48  -- drag offset (px) after which the tiles and marks are laid out again
+local CONTINENT_OF_INSTANCE = RG.CONTINENT_OF_INSTANCE
 local st = { kind = "zone", id = nil, art = nil, z = nil, cx = 0.5, cy = 0.5, follow = true, dirty = true }
 local ui = { tiles = {}, lines = {}, fps = {}, pins = {} }
 M.stats = { tiles = 0, lines = 0, fps = 0, player = false, dest = false, pins = 0 }
 
 local function now() return GetTime and GetTime() or 0 end
-local function sameDest(a, b)
-    if a == b then return true end
-    if not a or not b then return false end
-    if a.key and b.key then return a.key == b.key end
-    return a.map == b.map and a.x == b.x and a.y == b.y and a.name == b.name
-end
 
 -------------------------------------------------------------------------------
 --  Maps and art
@@ -100,8 +96,8 @@ end
 -- world (instance, x north, y west) -> map coords on the current uiMap
 local function worldToMap(inst, x, y)
     local c = st.id and Cat.MapCorners(st.id)
-    if not (c and inst == c.cont and Num(x) and Num(y)) or c.y1 == c.y0 or c.x1 == c.x0 then return nil end
-    return (y - c.y0) / (c.y1 - c.y0), (x - c.x0) / (c.x1 - c.x0)
+    if not (c and inst == c.cont and Num(x) and Num(y)) then return nil end
+    return RG.WorldToMap(c, x, y)
 end
 M.WorldToMap = function(inst, x, y) return worldToMap(inst, x, y) end
 -- the cursor in view offsets (nil when unknown)
@@ -135,14 +131,14 @@ local function layoutTiles()
             for c = 0, a.cols - 1 do
                 local id = a.tex[r * a.cols + c + 1]
                 local x, y = ox + c * tw, oy + r * th
-                if id and x < vw and y < vh and x + tw > 0 and y + th > 0 then
+                if id and x < vw + CULL and y < vh + CULL and x + tw > -CULL and y + th > -CULL then
                     n = n + 1
                     local t = ui.tiles[n]
                     if not t then t = ui.canvas:CreateTexture(nil, "BACKGROUND", nil, 0); ui.tiles[n] = t end
                     if t.__id ~= id then Quiet("tile SetTexture", t.SetTexture, t, id); t.__id = id end
                     t:SetSize(tw + 0.5, th + 0.5)
                     t:ClearAllPoints()
-                    t:SetPoint("TOPLEFT", ui.clip, "TOPLEFT", x, -y)
+                    t:SetPoint("TOPLEFT", ui.canvas, "TOPLEFT", x, -y)
                     t:Show()
                 end
             end
@@ -182,57 +178,83 @@ local function pinAt(i)
     return f
 end
 
-local function drawRoute()
-    local nl = 0
-    local trip = Nav.Trip()
-    local vw, vh = viewSize()
-    local c = st.id and Cat.MapCorners(st.id)
-    local function seg(x1, y1, x2, y2, ground, alpha, thick, cap)
-        if nl >= (cap or MAX_LINES) then return end
-        if (x1 < -40 and x2 < -40) or (x1 > vw + 40 and x2 > vw + 40) or (y1 < -40 and y2 < -40) or (y1 > vh + 40 and y2 > vh + 40) then return end
-        nl = nl + 1
-        local l = lineAt(nl)
-        if not l then return end
-        l:SetStartPoint("TOPLEFT", ui.clip, x1, -y1)
-        l:SetEndPoint("TOPLEFT", ui.clip, x2, -y2)
-        Quiet("SetThickness", l.SetThickness, l, thick or (ground and 3 or 4))
-        l:SetAlpha(alpha or (ground and 0.85 or 1))
-        l:Show()
+-- Map-space strokes of the trip, cached until the trip, its plan, its polylines,
+-- its active stop or the shown uiMap change: pan and zoom only re-project.
+local cache = {}
+local function routeGeometry(trip, c)
+    local k = cache
+    if k.trip == trip and k.rev == trip._rev and k.res == trip.res and k.polys == trip.polys
+        and k.polysByStop == trip.polysByStop and k.id == st.id and k.idx == trip.stopIdx
+        and k.multi == trip.multi and k.nStops == (trip.stops and #trip.stops) and k.c == c then
+        return k.strokes, k.pins
     end
+    k.trip, k.rev, k.res, k.polys, k.polysByStop, k.id, k.idx, k.multi, k.nStops, k.c =
+        trip, trip._rev, trip.res, trip.polys, trip.polysByStop, st.id, trip.stopIdx, trip.multi, trip.stops and #trip.stops, c
+    k.strokes = RG.Strokes(trip, c, { maxLines = MAX_LINES, reserve = ACTIVE_RESERVE })
+    k.pins = RG.Pins(trip, c)
+    return k.strokes, k.pins
+end
+M.ClearCache = function() cache = {} end
+
+-- per-role stroke style: alpha, thickness (ground, then vehicle)
+local STYLE = {
+    single = { 0.85, 1, 3, 4 }, active = { 0.90, 1.0, 3, 4 },
+    done = { 0.30, 0.30, 2, 3 }, next = { 0.60, 0.60, 2, 3 },
+}
+
+local nl, vw, vh = 0, 0, 0   -- per-draw state of seg() (hoisted: no closure per redraw)
+local function seg(x1, y1, x2, y2, alpha, thick, cap)
+    if nl >= cap then return end
+    if (x1 < -CULL and x2 < -CULL) or (x1 > vw + CULL and x2 > vw + CULL) or (y1 < -CULL and y2 < -CULL) or (y1 > vh + CULL and y2 > vh + CULL) then return end
+    nl = nl + 1
+    local l = lineAt(nl)
+    if not l then return end
+    l:SetStartPoint("TOPLEFT", ui.marks, x1, -y1)
+    l:SetEndPoint("TOPLEFT", ui.marks, x2, -y2)
+    Quiet("SetThickness", l.SetThickness, l, thick)
+    l:SetAlpha(alpha)
+    l:Show()
+end
+
+local function drawStrokes(strokes)
+    local a, z, cx, cy = st.art, st.z, st.cx, st.cy
+    local ax, ay = a.w * z, a.h * z
+    local ox, oy = vw / 2 - cx * ax, vh / 2 - cy * ay
+    for i = 1, strokes.n do
+        local k = strokes[i]
+        local sty = STYLE[k.role]
+        local alpha, thick = k.ground and sty[1] or sty[2], k.ground and sty[3] or sty[4]
+        local pts, cap = k.pts, k.cap
+        local px, py = ox + pts[1] * ax, oy + pts[2] * ay
+        for j = 3, #pts - 1, 2 do
+            local x, y = ox + pts[j] * ax, oy + pts[j + 1] * ay
+            if (x - px) ^ 2 + (y - py) ^ 2 >= 4 then seg(px, py, x, y, alpha, thick, cap); px, py = x, y end
+        end
+    end
+end
+
+local function drawRoute()
+    nl = 0
+    vw, vh = viewSize()
+    local trip = Nav.Trip()
+    local c = st.id and Cat.MapCorners(st.id)
     for _, p in pairs(ui.pins) do p:Hide() end
-    local isMulti = trip and trip.stops and type(trip.stops) == "table" and #trip.stops >= 2 and trip.multi and trip.multi.legs
-    if not isMulti then
-        local dest
+    if not RG.IsMulti(trip) then
+        local hasDest, dx, dy = false, 0, 0
         if trip and c and trip.res and trip.res.best then
-            for i, leg in ipairs(trip.res.best.legs) do
-                if leg.from.map == c.cont and leg.to.map == c.cont and leg.mode ~= "hearth" and leg.mode ~= "teleport" then
-                    local pts = {}
-                    local poly = trip.polys and trip.polys[i]
-                    if poly and #poly >= 2 then for _, p in ipairs(poly) do pts[#pts + 1] = { p.x, p.y } end
-                    else pts = { { leg.from.px or leg.from.x, leg.from.py or leg.from.y }, { leg.to.px or leg.to.x, leg.to.py or leg.to.y } } end
-                    local px, py
-                    for _, p in ipairs(pts) do
-                        local mx, my = worldToMap(c.cont, p[1], p[2])
-                        if mx then
-                            local x, y = proj(mx, my)
-                            if not px then px, py = x, y
-                            elseif (x - px) ^ 2 + (y - py) ^ 2 >= 4 then seg(px, py, x, y, leg.mode == "walk" or leg.mode == "ride"); px, py = x, y end
-                        end
-                    end
-                end
-            end
+            drawStrokes((routeGeometry(trip, c)))
             local d = trip.dest
             local mx, my
             if d then mx, my = worldToMap(d.map, d.x, d.y) end
-            if mx and my then dest = { proj(mx, my) } end
+            if mx and my then hasDest = true; dx, dy = proj(mx, my) end
         end
         for i = nl + 1, #ui.lines do if ui.lines[i] then ui.lines[i]:Hide() end end
         M.stats.lines = nl
-        if dest then
-            ui.pin:ClearAllPoints(); ui.pin:SetPoint("BOTTOM", ui.clip, "TOPLEFT", dest[1], -dest[2] - 2); ui.pin:Show()
-            ui.pinGlow:ClearAllPoints(); ui.pinGlow:SetPoint("CENTER", ui.clip, "TOPLEFT", dest[1], -dest[2]); ui.pinGlow:Show()
+        if hasDest then
+            ui.pin:ClearAllPoints(); ui.pin:SetPoint("BOTTOM", ui.marks, "TOPLEFT", dx, -dy - 2); ui.pin:Show()
+            ui.pinGlow:ClearAllPoints(); ui.pinGlow:SetPoint("CENTER", ui.marks, "TOPLEFT", dx, -dy); ui.pinGlow:Show()
         else ui.pin:Hide(); ui.pinGlow:Hide() end
-        M.stats.dest = dest ~= nil
+        M.stats.dest = hasDest
         M.stats.pins = 0
         return
     end
@@ -242,87 +264,30 @@ local function drawRoute()
         M.stats.lines = 0; M.stats.dest = false; M.stats.pins = 0
         return
     end
-    local idx = trip.stopIdx or 1
-    local nStops = #trip.stops
-    local function legIt(k)
-        if k == idx and trip.res and trip.res.best then return trip.res.best end
-        local mleg = trip.multi.legs[k]
-        if not (mleg and sameDest(mleg.dest, trip.stops[k])) then return nil end
-        return mleg.it or (mleg.res and mleg.res.best) or nil
-    end
-    local hasActiveDrawable = false
-    local activeIt = legIt(idx)
-    if activeIt and activeIt.legs then
-        for _, leg in ipairs(activeIt.legs) do
-            if leg.from.map == c.cont and leg.to.map == c.cont and leg.mode ~= "hearth" and leg.mode ~= "teleport" then
-                hasActiveDrawable = true
-                break
-            end
-        end
-    end
-    local bgCap = hasActiveDrawable and (MAX_LINES - ACTIVE_RESERVE) or MAX_LINES
-    local completedCap = (idx > 1 and idx < nStops) and floor(bgCap * 0.5) or bgCap
-    local function drawStopLegs(k, alpha, isActive, cap)
-        local it = legIt(k)
-        if not (it and it.legs) then return end
-        local legPolys = (k == idx and trip.polys) or (trip.polysByStop and trip.polysByStop[k])
-        for i, leg in ipairs(it.legs) do
-            if leg.from.map == c.cont and leg.to.map == c.cont and leg.mode ~= "hearth" and leg.mode ~= "teleport" then
-                local pts = {}
-                local poly = legPolys and legPolys[i]
-                if poly and #poly >= 2 then for _, p in ipairs(poly) do pts[#pts + 1] = { p.x, p.y } end
-                else pts = { { leg.from.px or leg.from.x, leg.from.py or leg.from.y }, { leg.to.px or leg.to.x, leg.to.py or leg.to.y } } end
-                local ground = leg.mode == "walk" or leg.mode == "ride"
-                local segAlpha = isActive and (ground and 0.90 or 1.0) or alpha
-                local segThick = isActive and (ground and 3 or 4) or (ground and 2 or 3)
-                local px, py
-                for _, p in ipairs(pts) do
-                    local mx, my = worldToMap(c.cont, p[1], p[2])
-                    if mx then
-                        local x, y = proj(mx, my)
-                        if not px then px, py = x, y
-                        elseif (x - px) ^ 2 + (y - py) ^ 2 >= 4 then seg(px, py, x, y, ground, segAlpha, segThick, cap); px, py = x, y end
-                    end
-                end
-            end
-        end
-    end
-    for k = 1, idx - 1 do drawStopLegs(k, 0.30, false, completedCap) end
-    for k = idx + 1, nStops do drawStopLegs(k, 0.60, false, bgCap) end
-    drawStopLegs(idx, nil, true, MAX_LINES)
+    local strokes, pins = routeGeometry(trip, c)
+    drawStrokes(strokes)
     for i = nl + 1, #ui.lines do if ui.lines[i] then ui.lines[i]:Hide() end end
     M.stats.lines = nl
     local np = 0
-    for k = 1, nStops do
-        local s = trip.stops[k]
-        local mx, my
-        if s then mx, my = worldToMap(s.map, s.x, s.y) end
-        if mx and my and mx >= -0.05 and mx <= 1.05 and my >= -0.05 and my <= 1.05 then
+    for _, pn in ipairs(pins) do
+        local mx, my = pn[1], pn[2]
+        if mx >= -0.05 and mx <= 1.05 and my >= -0.05 and my <= 1.05 then
             local px, py = proj(mx, my)
             np = np + 1
             local pin = pinAt(np)
-            pin.num:SetText(tostring(k))
-            if k < idx then
-                pin:SetAlpha(0.32)
-                K.Tint(pin.ring, C.black, 0.9)
-                K.Tint(pin.bg, C.text2, 1)
-                K.Color(pin.num, C.panel, 1)
-            elseif k == idx then
-                pin:SetAlpha(1)
-                K.Tint(pin.ring, C.white, 0.95)
-                K.Tint(pin.bg, C.teal, 1)
-                K.Color(pin.num, C.onTeal, 1)
+            local sty = RG.PinStyle(pn.state)
+            pin.num:SetText(tostring(pn.k))
+            pin:SetAlpha(sty.alpha)
+            K.Tint(pin.ring, C[sty.ring], sty.ringA)
+            K.Tint(pin.bg, C[sty.fill], sty.fillA)
+            K.Color(pin.num, C[sty.text], 1)
+            if sty.glow then
                 ui.pinGlow:ClearAllPoints()
-                ui.pinGlow:SetPoint("CENTER", ui.clip, "TOPLEFT", px, -py)
+                ui.pinGlow:SetPoint("CENTER", ui.marks, "TOPLEFT", px, -py)
                 ui.pinGlow:Show()
-            else
-                pin:SetAlpha(0.78)
-                K.Tint(pin.ring, C.teal, 0.9)
-                K.Tint(pin.bg, C.panel, 0.95)
-                K.Color(pin.num, C.teal, 1)
             end
             pin:ClearAllPoints()
-            pin:SetPoint("CENTER", ui.clip, "TOPLEFT", px, -py)
+            pin:SetPoint("CENTER", ui.marks, "TOPLEFT", px, -py)
             pin:Show()
         end
     end
@@ -330,33 +295,47 @@ local function drawRoute()
     M.stats.dest = np > 0
 end
 
+-- flight masters of a continent (world x, y flat), cached per continent until the
+-- catalog changes (faction / class) or a flight map opens or closes
+local fpCache, fpList = {}, nil
+local function flightMastersOf(cont)
+    local ok, list = pcall(Cat.Entries)
+    if not ok or type(list) ~= "table" then return nil end
+    if list ~= fpList then fpCache, fpList = {}, list end
+    local pts = fpCache[cont]
+    if pts then return pts end
+    pts = {}
+    for _, e in ipairs(list) do
+        if e.icon == "feather" and e.map == cont and Num(e.x) and Num(e.y) then pts[#pts + 1] = e.x; pts[#pts + 1] = e.y end
+    end
+    fpCache[cont] = pts
+    return pts
+end
+function M.ClearFlightMasters() fpCache, fpList = {}, nil end
+
 local function drawFlightMasters()
     local n = 0
     local _, cover = zoomRange()
     local c = st.id and Cat.MapCorners(st.id)
     if c and st.z >= cover * 1.6 then
-        local vw, vh = viewSize()
-        local ok, list = pcall(Cat.Entries)
-        if ok then
-            for _, e in ipairs(list) do
-                if n >= MAX_FP then break end
-                if e.icon == "feather" and e.map == c.cont then
-                    local mx, my = worldToMap(e.map, e.x, e.y)
-                    if mx then
-                        local x, y = proj(mx, my)
-                        if x > -6 and y > -6 and x < vw + 6 and y < vh + 6 then
-                            n = n + 1
-                            local d = ui.fps[n]
-                            if not d then
-                                d = CreateFrame("Frame", nil, ui.marks)
-                                d:SetSize(9, 9)
-                                local o = K.Tex(d, "circle", "ARTWORK", 0); o:SetAllPoints(); o:SetVertexColor(0.05, 0.06, 0.08, 0.9)
-                                local i = K.Tex(d, "circle", "ARTWORK", 1); i:SetSize(5, 5); i:SetPoint("CENTER"); i:SetVertexColor(1, 1, 1, 0.9)
-                                ui.fps[n] = d
-                            end
-                            d:ClearAllPoints(); d:SetPoint("CENTER", ui.clip, "TOPLEFT", x, -y); d:Show()
-                        end
+        local w, h = viewSize()
+        local pts = flightMastersOf(c.cont)
+        for j = 1, pts and #pts - 1 or 0, 2 do
+            if n >= MAX_FP then break end
+            local mx, my = RG.WorldToMap(c, pts[j], pts[j + 1])
+            if mx then
+                local x, y = proj(mx, my)
+                if x > -6 and y > -6 and x < w + 6 and y < h + 6 then
+                    n = n + 1
+                    local d = ui.fps[n]
+                    if not d then
+                        d = CreateFrame("Frame", nil, ui.marks)
+                        d:SetSize(9, 9)
+                        local o = K.Tex(d, "circle", "ARTWORK", 0); o:SetAllPoints(); o:SetVertexColor(0.05, 0.06, 0.08, 0.9)
+                        local i = K.Tex(d, "circle", "ARTWORK", 1); i:SetSize(5, 5); i:SetPoint("CENTER"); i:SetVertexColor(1, 1, 1, 0.9)
+                        ui.fps[n] = d
                     end
+                    d:ClearAllPoints(); d:SetPoint("CENTER", ui.marks, "TOPLEFT", x, -y); d:Show()
                 end
             end
         end
@@ -370,11 +349,25 @@ local function drawPlayer()
     local mx, my = worldToMap(inst, x, y)
     if not (mx and st.art) then ui.me:Hide(); M.stats.player = false; return nil end
     local px, py = proj(mx, my)
-    ui.me:ClearAllPoints(); ui.me:SetPoint("CENTER", ui.clip, "TOPLEFT", px, -py); ui.me:Show()
+    px, py = px - (st.ox or 0), py - (st.oy or 0)          -- marks may be slid mid-drag
+    ui.me:ClearAllPoints(); ui.me:SetPoint("CENTER", ui.marks, "TOPLEFT", px, -py); ui.me:Show()
     local okF, f = Quiet("GetPlayerFacing", GetPlayerFacing)
     if okF and Num(f) then ui.cone:Show(); Quiet("cone SetRotation", ui.cone.SetRotation, ui.cone, f) else ui.cone:Hide() end
     M.stats.player = true
     return mx, my
+end
+
+-- slide the laid-out canvas and marks by (ox, oy) px (a drag between relayouts)
+local function setOffset(ox, oy)
+    if st.ox == ox and st.oy == oy then return end
+    st.ox, st.oy = ox, oy
+    local f = ui.canvas
+    for _ = 1, 2 do
+        f:ClearAllPoints()
+        f:SetPoint("TOPLEFT", ui.clip, "TOPLEFT", ox, -oy)
+        f:SetPoint("BOTTOMRIGHT", ui.clip, "BOTTOMRIGHT", ox, -oy)
+        f = ui.marks
+    end
 end
 
 local function redraw()
@@ -389,13 +382,29 @@ local function redraw()
         return
     end
     clampView()
+    setOffset(0, 0)
     layoutTiles()
     drawRoute()
     drawFlightMasters()
     drawPlayer()
+    st.lay = st.lay or {}
+    st.lay.cx, st.lay.cy, st.lay.z = st.cx, st.cy, st.z
     st.dirty = false
 end
 M.Redraw = redraw
+
+-- pan without relaying when the view only moved a little since the last layout
+local function panTo()
+    local lay, a = st.lay, st.art
+    if lay and lay.z == st.z and st.cx >= 0 and st.cx <= 1 and st.cy >= 0 and st.cy <= 1 then
+        local ox, oy = (lay.cx - st.cx) * a.w * st.z, (lay.cy - st.cy) * a.h * st.z
+        if ox > -DRAG_RELAYOUT and ox < DRAG_RELAYOUT and oy > -DRAG_RELAYOUT and oy < DRAG_RELAYOUT then
+            setOffset(ox, oy)
+            return
+        end
+    end
+    redraw()
+end
 
 -------------------------------------------------------------------------------
 --  Loading a map, recentring, planning
@@ -405,6 +414,17 @@ local function centreOnPlayer()
     local mx, my = worldToMap(inst, x, y)
     if mx then st.cx, st.cy = mx, my; return true end
     return false
+end
+
+-- follow mode: recentre on the player; false when they moved under half a pixel
+local function followMoved()
+    local inst, x, y = State.PlayerPos()
+    local mx, my = worldToMap(inst, x, y)
+    if not (mx and st.art) then return false end
+    local dx, dy = (mx - st.cx) * st.art.w * st.z, (my - st.cy) * st.art.h * st.z
+    if dx * dx + dy * dy < 0.25 then return false end
+    st.cx, st.cy = mx, my
+    return true
 end
 
 function M.Load(kind)
@@ -570,6 +590,7 @@ WS.PhoneApps.map = {
         clip:SetScript("OnMouseUp", function(_, btn)
             local d = drag
             drag = nil
+            if d and d.moved and st.art then redraw() end      -- settle a slid canvas
             if btn ~= "LeftButton" or not d or d.moved or d.held then return end
             local okA, alt = Quiet("IsAltKeyDown", IsAltKeyDown)
             if okA and alt == true and d.x then
@@ -595,7 +616,7 @@ WS.PhoneApps.map = {
                     if drag.moved then
                         st.cx = drag.cx - dx / (st.art.w * st.z)
                         st.cy = drag.cy - dy / (st.art.h * st.z)
-                        redraw()
+                        panTo()
                     elseif not drag.held and now() - drag.at >= HOLD then
                         drag.held = true
                         M.PlanAt(drag.x, drag.y)
@@ -605,7 +626,7 @@ WS.PhoneApps.map = {
             acc = acc + (dt or 0)
             if acc < 0.1 or not p:IsShown() then return end
             acc = 0
-            if st.follow and not drag then centreOnPlayer() ; redraw()
+            if st.follow and not drag and followMoved() then redraw()
             elseif st.dirty then redraw()
             elseif st.art then drawPlayer() end
         end)
@@ -615,6 +636,12 @@ WS.PhoneApps.map = {
         if not st.art or st.zone ~= zone then st.zone = zone; M.Load(st.kind) else redraw() end
     end,
 }
+
+-- flight masters: a flight map opening or closing may change what is known
+local taxiEv = CreateFrame("Frame")
+taxiEv:RegisterEvent("TAXIMAP_OPENED")
+taxiEv:RegisterEvent("TAXIMAP_CLOSED")
+taxiEv:SetScript("OnEvent", function() M.ClearFlightMasters(); st.dirty = true end)
 
 Nav.On(function(ev)
     if ev == "start" or ev == "replan" or ev == "polys" or ev == "stop" or ev == "arrived"

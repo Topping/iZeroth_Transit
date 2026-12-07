@@ -79,7 +79,9 @@ function Cat.Entries()
     for _, e in ipairs(list) do
         e.lname, e.lzone = string.lower(e.name), string.lower(e.zone or "")
         e.words = {}
-        for w in string.gmatch(e.lname, "[%w']+") do e.words[#e.words + 1] = w end
+        local initials = {}
+        for w in string.gmatch(e.lname, "[%w']+") do e.words[#e.words + 1] = w; initials[#initials + 1] = string.sub(w, 1, 1) end
+        e.initials = table.concat(initials)
     end
     built[k] = list
     return list
@@ -108,8 +110,11 @@ local function score(e, q)
     if e.lname == q then return 100 end
     if string.sub(e.lname, 1, #q) == q then return 90 end
     if wordStart(e, q) then return 80 end
-    local initials = ""
-    for _, w in ipairs(e.words) do initials = initials .. string.sub(w, 1, 1) end
+    local initials = e.initials
+    if not initials then
+        initials = ""
+        for _, w in ipairs(e.words) do initials = initials .. string.sub(w, 1, 1) end
+    end
     if #q >= 2 and string.sub(initials, 1, #q) == q then return 70 end
     if string.find(e.lname, q, 1, true) then return 60 end
     if string.sub(e.lzone, 1, #q) == q then return 50 end
@@ -118,6 +123,12 @@ local function score(e, q)
         if g and string.sub(e.lname, 1, 1) == string.sub(q, 1, 1) then return 40 - math.min(20, g * 3) end
     end
     return nil
+end
+local function bySearchOrder(a, b)
+    if a.s ~= b.s then return a.s > b.s end
+    if a.e.rank ~= b.e.rank then return a.e.rank < b.e.rank end
+    if #a.e.name ~= #b.e.name then return #a.e.name < #b.e.name end
+    return a.e.name < b.e.name
 end
 function Cat.Search(text, limit)
     local q = string.lower(trim(text or ""))
@@ -132,19 +143,14 @@ function Cat.Search(text, limit)
         else
             s = 100
             for _, t in ipairs(toks) do
-                local v = score(e, t) or ((string.find(e.lzone, t, 1, true) or wordStart({ words = { e.lzone } }, t)) and 45) or nil
+                local v = score(e, t) or (string.find(e.lzone, t, 1, true) and 45) or nil
                 if not v then s = nil; break end
                 if v < s then s = v end
             end
         end
         if s then out[#out + 1] = { e = e, s = s } end
     end
-    table.sort(out, function(a, b)
-        if a.s ~= b.s then return a.s > b.s end
-        if a.e.rank ~= b.e.rank then return a.e.rank < b.e.rank end
-        if #a.e.name ~= #b.e.name then return #a.e.name < #b.e.name end
-        return a.e.name < b.e.name
-    end)
+    table.sort(out, bySearchOrder)
     local res = {}
     for i = 1, math.min(#out, limit or 6) do res[i] = out[i].e end
     return res
@@ -153,10 +159,12 @@ end
 -------------------------------------------------------------------------------
 --  Quick destinations
 -------------------------------------------------------------------------------
+local function byName(a, b) return a.name < b.name end
+local function byDist(a, b) return a.d < b.d end
 function Cat.Capitals()
     local out = {}
     for _, e in ipairs(Cat.Entries()) do if e.capital then out[#out + 1] = e end end
-    table.sort(out, function(a, b) return a.name < b.name end)
+    table.sort(out, byName)
     return out
 end
 
@@ -176,13 +184,23 @@ function Cat.MapPin()
         icon = "pin", map = d.map, x = d.x, y = d.y }
 end
 
+-- hub id -> hub, rebuilt only when the graph's hub list changes
+local hubIdx, hubIdxOf
+local function hubIndex()
+    local hubs = TransitGraph.hubs
+    if hubIdxOf ~= hubs then
+        hubIdx, hubIdxOf = {}, hubs
+        for _, h in ipairs(hubs) do hubIdx[h.id] = h end
+    end
+    return hubIdx
+end
+
 -- nearest usable flight masters by straight line (known ones on this continent when any are recorded)
 function Cat.NearestFlightMasters(n)
     local map, x, y = State.PlayerPos()
     if not map then return {} end
     local known = State.KnownTaxi()
-    local hubById = {}
-    for _, h in ipairs(TransitGraph.hubs) do hubById[h.id] = h end
+    local hubById = hubIndex()
     local l, any = {}, {}
     for _, e in ipairs(Cat.Entries()) do
         local h = hubById[e.key]
@@ -193,7 +211,7 @@ function Cat.NearestFlightMasters(n)
         end
     end
     if #l == 0 then l = any end
-    table.sort(l, function(a, b) return a.d < b.d end)
+    table.sort(l, byDist)
     local out = {}
     for i = 1, math.min(n or 3, #l) do out[i] = l[i].e end
     return out
