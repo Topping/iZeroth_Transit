@@ -1,16 +1,16 @@
 # WP-5.1: CASC ADT road-mask extractor (wowf 1.60.1.71309)
 
-Reads the split-ADT texture files (`*_tex0.adt`) of Maps 0, 1, 2991 straight from CASC and writes one bit-packed road mask per tile to `/home/nikolai/dev/trinity-extract-out/roads/` (outside git; never commit `.road` files).
+Reads the split-ADT texture files (`*_tex0.adt`) of Maps 0, 1, 2991 straight from CASC and writes one bit-packed road mask per tile to `$TRANSIT_ROADS` (default `$TRANSIT_EXTRACT_OUT/roads/`; outside git, never commit `.road` files).
 
 ## Usage
 ```
-./build.sh                       # -> /home/nikolai/dev/trinity-tools/bin/roads_extractor (links TrinityCore's prebuilt libcasc.a read-only)
-./run.sh                         # extracts maps 0, 1, 2991 + texture stats
-python3 -I probe-roads.py        # spot checks -> $OUT/wp51-roads-report.txt
+TC_SRC=<TrinityCore> TC_BIN=<bin> ./build.sh        # -> $TC_BIN/roads_extractor (links TrinityCore's prebuilt libcasc.a read-only)
+WOW=<client> TC_BIN=<bin> TRANSIT_EXTRACT_OUT=<dir> ./run.sh   # maps 0, 1, 2991 (+ texture stats); WDT ids from Map.csv
+python3 -I probe-roads.py [--roads DIR]           # spot checks -> wp51-roads-report.txt next to the roads dir
 ```
 
 ## How it works
-- WDT FileDataIDs from `Map.csv` (`WdtFileDataID`: 0 -> 775971, 1 -> 782779, 2991 -> 7198644). The WDT `MAID` chunk (32 bytes/tile) holds the `tex0` FileDataID at +12.
+- WDT FileDataIDs read by `run.sh` from `Map.csv` (`WdtFileDataID`; build 71309: 0 -> 775971, 1 -> 782779, 2991 -> 7198644; `WOW_DB2_DIR` or `tools/data/db2`). The WDT `MAID` chunk (32 bytes/tile) holds the `tex0` FileDataID at +12.
 - `tex0.adt` has `MDID` (diffuse FileDataIDs; not `MTEX` strings) and 256 `MCNK` containing `MCLY` (16-byte layers: textureId, flags, alphaOfs, effectId) and `MCAL`. Alpha: flag `0x200` = RLE, else 8-bit (layer span >= 4096) or 4-bit low-nibble-first. Layer 0 is opaque.
 - FileDataIDs in `MDID` point at the `_s` file of each texture pair. Names come from `wago_search_files`; `roadtex.txt` lists the road/cobblestone IDs (ID + name). Edit it to change what counts as road (then re-run).
 - Compositing: layer weight = alpha_l * prod_{j>l}(1 - alpha_j); a 256x256 sample (4x4 alpha texels) is road when summed road weight >= 0.5.

@@ -1,8 +1,11 @@
 'use strict';
-// heap.js - binary min-heap (cost, node) shared by the planner; Core/Heap.lua mirrors the comparisons.
+// heap.js - binary min-heap (cost, node): the one JS heap for the planner (router.js) and the nav tools
+// (nav/pack/encode.js, refsearch.js, hub-matrix.js). Core/Heap.lua mirrors the comparisons.
+//   push(cost, node); pop() -> [cost, node]; popNode() -> node (no allocation; its cost is left in .lastCost)
 class Heap {
-  constructor() { this.c = []; this.n = []; }
+  constructor() { this.c = []; this.n = []; this.lastCost = undefined; }
   get size() { return this.c.length; }
+  clear() { this.c.length = 0; this.n.length = 0; }
   push(cost, node) {
     const c = this.c, n = this.n;
     let i = c.length; c.push(cost); n.push(node);
@@ -14,6 +17,10 @@ class Heap {
     c[i] = cost; n[i] = node;
   }
   pop() {
+    const rn = this.popNode();
+    return [this.lastCost, rn];
+  }
+  popNode() {
     const c = this.c, n = this.n;
     const rc = c[0], rn = n[0];
     const lc = c.pop(), ln = n.pop();
@@ -29,7 +36,8 @@ class Heap {
       }
       c[i] = lc; n[i] = ln;
     }
-    return [rc, rn];
+    this.lastCost = rc;
+    return rn;
   }
 }
 

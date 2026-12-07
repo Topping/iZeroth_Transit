@@ -8,8 +8,10 @@
 //    map 0 indoor spike (Elwynn + Stormwind + Ironforge, area 12), map 1 spikes (Thunder Bluff lift,
 //    Crossroads / Gold Road), map 2991 (Zephras Isle), the refused --schema 1 format and the
 //    --addon-dir emitter. Outputs go to tools/out (gitignored); a report goes next to the tiles.
-//    Tiles: TRANSIT_MMAPS (default /home/nikolai/dev/trinity-extract-out/mmaps),
-//           TRANSIT_MMAPS_INDOORS (default .../spike-indoors/mmaps), roads: TRANSIT_ROADS (default .../roads).
+//    Tiles (tools/nav/bake.sh layout under TRANSIT_EXTRACT_OUT; no default - unset = these tests skip):
+//      TRANSIT_MMAPS (default $TRANSIT_EXTRACT_OUT/mmaps), TRANSIT_MMAPS_INDOORS (default
+//      $TRANSIT_EXTRACT_OUT/spike-indoors/mmaps when present, else the full mmaps), roads: TRANSIT_ROADS (default .../roads).
+// 3. Shared tools: pack/reader.js round trips, the --roads guard, and cost.js makeProfile == NavEngine profileOf.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -19,24 +21,27 @@ const zlib = require('zlib');
 const { spawnSync } = require('child_process');
 const { newState, ROOT } = require('./lua-harness');
 const { installEncodingShim } = require('./encoding-shim');
-const { parseTile, listTiles, loadMap, buildAdjacency, AREA } = require('../nav/pack/mmtile');
+const { parseTile, listTiles, buildAdjacency, AREA } = require('../nav/pack/mmtile');
 const { rasterize } = require('../nav/pack/raster');
-const { packMap, CONTINENT_TILES } = require('../nav/pack/pack');
+const { packMap, emitAddon, CONTINENT_TILES } = require('../nav/pack/pack');
+const { readPackLua, readPackDir, decodeCoarse } = require('../nav/pack/reader');
+const os = require('os');
 const { snap, dijkstra } = require('../nav/pack/refsearch');
 const { MeshIndex } = require('../nav/pack/meshindex');
 const { chooseClusterN } = require('../nav/pack/adaptive');
-const { F } = require('../nav/pack/cost');
+const { F, makeProfile } = require('../nav/pack/cost');
 const G = require('../nav/pack/grid');
 
-const EXTRACT = '/home/nikolai/dev/trinity-extract-out';
-const MMAPS = process.env.TRANSIT_MMAPS || path.join(EXTRACT, 'mmaps');
-const MMAPS_IN = process.env.TRANSIT_MMAPS_INDOORS || path.join(EXTRACT, 'spike-indoors', 'mmaps');
-const ROADS = process.env.TRANSIT_ROADS || path.join(EXTRACT, 'roads');
+const EXTRACT = process.env.TRANSIT_EXTRACT_OUT || null;
+const under = (...p) => (EXTRACT ? path.join(EXTRACT, ...p) : null);
+const MMAPS = process.env.TRANSIT_MMAPS || under('mmaps');
+const MMAPS_IN = process.env.TRANSIT_MMAPS_INDOORS || (under('spike-indoors', 'mmaps') && fs.existsSync(under('spike-indoors', 'mmaps')) ? under('spike-indoors', 'mmaps') : MMAPS);
+const ROADS = process.env.TRANSIT_ROADS || under('roads');
 const ZONES = path.join(ROOT, 'tools', 'data', 'nav-zones.json');
 const OUT = path.join(ROOT, 'tools', 'out');
-const REPORT = process.env.TRANSIT_NAV_REPORT || path.join(EXTRACT, 'wp55-pack-v2-report.txt');
-const has = (dir, map) => { try { return listTiles(dir, map).length > 0; } catch (e) { return false; } };
-const HAVE = has(MMAPS, 1) && has(MMAPS, 2991) && has(MMAPS_IN, 0) && fs.existsSync(ROADS) && fs.existsSync(ZONES);
+const REPORT = process.env.TRANSIT_NAV_REPORT || under('wp55-pack-v2-report.txt') || path.join(OUT, 'wp55-pack-v2-report.txt');
+const has = (dir, map) => { if (!dir) return false; try { return listTiles(dir, map).length > 0; } catch (e) { return false; } };
+const HAVE = has(MMAPS, 1) && has(MMAPS, 2991) && has(MMAPS_IN, 0) && !!ROADS && fs.existsSync(ROADS) && fs.existsSync(ZONES);
 const real = HAVE ? test : test.skip;
 const ADT = 533.33333;
 
@@ -412,6 +417,137 @@ test('adaptive classifier: hubs and indoor-heavy clusters dense, flat open clust
 });
 
 // ---------------------------------------------------------------------------
+//  Shared tools: pack/reader.js, the --roads guard, makeProfile == NavEngine profileOf
+// ---------------------------------------------------------------------------
+test('pack/reader.js reads emitLua() and --addon-dir output back to the packed table (fengari, no regexes)', () => {
+  const W0 = world();
+  const p = W0.pack;
+  const one = readPackLua(W0.lua, 778);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'transit-reader-'));
+  try {
+    emitAddon(p, { addonDir: tmp, addonName: 'Test_Nav', chunkKb: 1 });
+    fs.writeFileSync(path.join(tmp, 'Regions_99.lua'), '-- stale chunk from an earlier bake\n');
+    emitAddon(p, { addonDir: tmp, addonName: 'Test_Nav', chunkKb: 1 });
+    assert.ok(!fs.existsSync(path.join(tmp, 'Regions_99.lua')), 'a re-emit removes stale Regions_*.lua');
+    const toc = fs.readFileSync(path.join(tmp, 'Test_Nav.toc'), 'utf8');
+    assert.match(toc, /^## Version: @project-version@$/m, 'nav TOCs carry the packager version token');
+    const dir = readPackDir(tmp, 778);
+    for (const got of [one, dir]) {
+      for (const k of ['schema', 'build', 'map', 'encoding', 'clusterSize', 'cellSize', 'originX', 'originY', 'waterCost', 'climbCost', 'maxStepDown', 'roadDiscount', 'refMountSpeed']) {
+        assert.equal(got[k], p[k], k);
+      }
+      assert.deepEqual(got.clusterN, p.clusterN || {});
+      assert.deepEqual(got.coarse, p.coarse);
+      assert.deepEqual(got.regions, p.regions);
+      assert.equal(got.offmesh.length, (p.offmesh || []).length);
+      got.offmesh.forEach((row, i) => p.offmesh[i].forEach((v, k) => assert.equal(row[k], v === null ? undefined : v, `offmesh ${i}[${k}]`)));
+    }
+    const c = decodeCoarse(dir);
+    assert.equal(c.portals.cx.length, W0.stats.coarse.portals);
+    assert.equal(c.edges.from.length, W0.stats.coarse.edges);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('--roads: an unopenable road directory fails loudly; an existing empty one (map 2991) and "none" pack fine', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'transit-roads-'));
+  const saved = { r: process.env.TRANSIT_ROADS, e: process.env.TRANSIT_EXTRACT_OUT };
+  try {
+    fs.writeFileSync(path.join(dir, '0777_00_00.mmtile'), syntheticTile());
+    const roads = path.join(dir, 'roads');
+    fs.mkdirSync(roads);
+    const base = { mmaps: dir, map: 777, schema: 2, adaptive: 'off' };
+    assert.throws(() => packMap(Object.assign({ roads: path.join(dir, 'missing') }, base)), /cannot open the road tile directory/);
+    assert.throws(() => packMap(Object.assign({ roads: path.join(dir, '0777_00_00.mmtile') }, base)), /cannot open the road tile directory/);
+    const empty = packMap(Object.assign({ roads }, base));
+    assert.deepEqual(empty.stats.roads, { dir: roads, tilesLoaded: 0, samples: 0 }, 'zero .road tiles in an existing directory is fine');
+    assert.equal(packMap(Object.assign({ roads: 'none' }, base)).stats.roads, null);
+    delete process.env.TRANSIT_ROADS; delete process.env.TRANSIT_EXTRACT_OUT;
+    assert.throws(() => packMap(Object.assign({ requireRoads: true }, base)), /schema 2 needs road tiles/);   // pack.js CLI, --schema 2
+    assert.equal(packMap(Object.assign({ requireRoads: true, roads: 'none' }, base)).stats.roads, null);
+    process.env.TRANSIT_EXTRACT_OUT = dir;   // bake.sh layout: $TRANSIT_EXTRACT_OUT/roads
+    assert.equal(packMap(Object.assign({ requireRoads: true }, base)).stats.roads.dir, roads);
+    const cli = spawnSync(process.execPath, [path.join(ROOT, 'tools', 'nav', 'pack', 'pack.js'), '--mmaps', dir, '--map', '777', '--out', path.join(dir, 'x.lua'),
+      '--roads', path.join(dir, 'missing')], { encoding: 'utf8' });
+    assert.equal(cli.status, 1, cli.stdout);
+    assert.match(cli.stderr, /cannot open the road tile directory/);
+  } finally {
+    for (const [k, v] of [['TRANSIT_ROADS', saved.r], ['TRANSIT_EXTRACT_OUT', saved.e]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('cost.js makeProfile (packer / reference search) matches Core/NavEngine.lua profileOf for every class', () => {
+  const h = engine();
+  // profileOf is local to NavEngine.lua: find it through the upvalues of the exported functions (debug library)
+  h.exec(`
+    local function findUp(fn, name, seen)
+      if seen[fn] then return nil end
+      seen[fn] = true
+      local i = 1
+      while true do
+        local n, v = debug.getupvalue(fn, i)
+        if not n then return nil end
+        if n == name and type(v) == "function" then return v end
+        if type(v) == "function" then local r = findUp(v, name, seen); if r then return r end end
+        i = i + 1
+      end
+    end
+    local seen = {}
+    for _, f in pairs(Transit.NavEngine) do
+      if type(f) == "function" then __profileOf = findUp(f, "profileOf", seen); if __profileOf then break end end
+    end
+    function __dumpProfile(pk, opts)
+      local P = { waterCost = pk.waterCost, climbCost = pk.climbCost, roadDiscount = pk.roadDiscount, omRatio = math.huge,
+                  refMount = 2, eCost = {}, eCostM = {}, eCostW = {}, eYd = {}, eYdM = {}, eYdW = {}, prof = {}, nprof = 0 }
+      local pf = __profileOf(P, opts)
+      local out = {}
+      for cls = 256, 1023 do
+        out[#out + 1] = string.format("%.17g %.17g %d %d", pf.mul[cls], pf.cmul[cls], pf.ind[cls] and 1 or 0, pf.dl[cls] and 1 or 0)
+      end
+      return table.concat(out, ";") .. "|" .. string.format("%.17g %s %.17g", pf.dp, tostring(pf.noDrops), pf.hmul)
+    end`);
+  assert.equal(h.json('type(__profileOf)'), 'function', 'NavEngine profileOf reachable');
+  const packs = [{ schema: 2, waterCost: 1, climbCost: 1, roadDiscount: 0.9, maxStepDown: 6 }, { schema: 2, waterCost: 4, climbCost: 1.5, roadDiscount: 0.75, maxStepDown: 6 }];
+  const optsList = [{}];
+  for (const profile of [undefined, 'Alliance', 'Horde']) {
+    for (const mountSpeed of [1, 1.6, 2]) {
+      optsList.push({ profile, mountSpeed });
+      optsList.push({ profile, mountSpeed, ghost: true });
+    }
+    optsList.push({ profile, mountSpeed: 2, footSpeed: 1.3, waterWalking: true });
+    optsList.push({ profile, preferRoads: false, allowDrops: false });
+    optsList.push({ profile, swimSpeed: 1.0, hostilePenalty: 4 });
+    optsList.push({ profile, swimSpeed: 0.67, mountSpeed: 1.6, dismountPenalty: 0 });
+    optsList.push({ profile, mountSpeed: 1.6, dismountPenalty: 12, footSpeed: 1 });
+  }
+  const lv = (v) => (v === undefined ? 'nil' : typeof v === 'string' ? JSON.stringify(v) : String(v));
+  const luaTable = (o) => '{' + Object.entries(o).filter(([, v]) => v !== undefined).map(([k, v]) => `${k} = ${lv(v)}`).join(', ') + '}';
+  let n = 0;
+  for (const pk of packs) {
+    for (const opts of optsList) {
+      const [cells, tail] = h.json(`__dumpProfile(${luaTable(pk)}, ${luaTable(opts)})`).split('|');
+      const js = makeProfile(pk, opts);
+      const rows = cells.split(';');
+      assert.equal(rows.length, 768);
+      for (let k = 0; k < 768; k++) {
+        const cls = 256 + k, [mul, cmul, ind, dl] = rows[k].split(' ');
+        const ctx = `${JSON.stringify(pk)} ${JSON.stringify(opts)} class ${cls}`;
+        assert.equal(js.mul[cls], Number(mul), 'mul ' + ctx);
+        assert.equal(js.cmul[cls], Number(cmul), 'cmul ' + ctx);
+        assert.equal(js.ind[cls], Number(ind), 'ind ' + ctx);
+        assert.equal(js.dl[cls], Number(dl), 'dl ' + ctx);
+      }
+      const [dp, noDrops, hmul] = tail.split(' ');
+      assert.equal(js.dp, Number(dp), 'dp ' + JSON.stringify(opts));
+      assert.equal(String(js.noDrops), noDrops, 'noDrops ' + JSON.stringify(opts));
+      assert.equal(js.hmul, Number(hmul), 'hmul ' + JSON.stringify(opts));
+      n++;
+    }
+  }
+  assert.ok(n >= 40, n + ' option sets compared');
+});
+
+// ---------------------------------------------------------------------------
 //  Real spike maps
 // ---------------------------------------------------------------------------
 const R = { maps: {}, paths: [], many: [], notes: [], checks: [] };
@@ -419,9 +555,11 @@ const tileRange = (map, x0, x1, y0, y1) => (n) => {
   const m = new RegExp('^' + String(map).padStart(4, '0') + '_(\\d+)_(\\d+)\\.mmtile$').exec(n);
   return !!m && +m[1] >= x0 && +m[1] <= x1 && +m[2] >= y0 && +m[2] <= y1;
 };
+// map 0 indoor spike tiles (the whole spike-indoors extract, or this block of a full bake.sh extract)
+const EK_SPIKE = (n) => tileRange(0, 47, 50, 30, 32)(n) || tileRange(0, 41, 42, 33, 34)(n);
 // name -> { mmaps, map, filter }
 const SPIKES = {
-  ek: { mmaps: MMAPS_IN, map: 0, filter: undefined, title: 'map 0 indoor spike (Elwynn / Stormwind 47..50 x 30..32, Ironforge 41..42 x 33..34)' },
+  ek: { mmaps: MMAPS_IN, map: 0, filter: EK_SPIKE, title: 'map 0 indoor spike (Elwynn / Stormwind 47..50 x 30..32, Ironforge 41..42 x 33..34)' },
   tb: { mmaps: MMAPS, map: 1, filter: tileRange(1, 34, 36, 31, 32), title: 'map 1 Thunder Bluff / Bloodhoof (34..36 x 31..32)' },
   xr: { mmaps: MMAPS, map: 1, filter: tileRange(1, 31, 33, 35, 37), title: 'map 1 Crossroads / Gold Road (31..33 x 35..37)' },
   zep: { mmaps: MMAPS, map: 2991, filter: undefined, title: 'map 2991 Zephras Isle' },
@@ -445,7 +583,7 @@ function spike(name) {
 }
 let mesh0 = null;
 function meshIndex0() {
-  if (!mesh0) mesh0 = new MeshIndex(loadMap(MMAPS_IN, 0));
+  if (!mesh0) mesh0 = new MeshIndex(listTiles(MMAPS_IN, 0).filter(f => EK_SPIKE(path.basename(f))).map(f => parseTile(fs.readFileSync(f), path.basename(f))));
   return mesh0;
 }
 const check = (name, ok, detail) => { R.checks.push({ name, ok, detail }); assert.ok(ok, name + ': ' + detail); };

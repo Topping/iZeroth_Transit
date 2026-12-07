@@ -4,6 +4,7 @@
 
 const zlib = require('zlib');
 const G = require('./grid');
+const { Heap } = require('../../lib/heap');
 const { F, EF, makeProfile, stepCost, stepFlags, isRoadSpan } = require('./cost');
 
 const { DX, DY } = G;
@@ -82,40 +83,6 @@ function encodeRegion(g, ci, opts = {}) {
 // ---------------------------------------------------------------------------
 //  Coarse graph
 // ---------------------------------------------------------------------------
-class MinHeap {
-  constructor() { this.c = []; this.n = []; }
-  get size() { return this.c.length; }
-  push(cost, node) {
-    const c = this.c, n = this.n;
-    let i = c.length;
-    c.push(cost); n.push(node);
-    while (i > 0) {
-      const p = (i - 1) >> 1;
-      if (c[p] <= cost) break;
-      c[i] = c[p]; n[i] = n[p]; i = p;
-    }
-    c[i] = cost; n[i] = node;
-  }
-  pop() {
-    const c = this.c, n = this.n;
-    const rn = n[0];
-    const lc = c.pop(), ln = n.pop();
-    const size = c.length;
-    if (size > 0) {
-      let i = 0;
-      for (;;) {
-        let ch = 2 * i + 1;
-        if (ch >= size) break;
-        if (ch + 1 < size && c[ch + 1] < c[ch]) ch++;
-        if (c[ch] >= lc) break;
-        c[i] = c[ch]; n[i] = n[ch]; i = ch;
-      }
-      c[i] = lc; n[i] = ln;
-    }
-    return rn;
-  }
-}
-
 // horizontal length of the link step s -> t in direction d
 function linkH(g, s, t, d) {
   const ia = G.cellInfo(g, g.cell[s], g.sci[s]), ib = G.cellInfo(g, g.cell[t], g.sci[t]);
@@ -300,12 +267,12 @@ function buildCoarse(g, o) {
   // fills out[k] for portal slots: { c, y, fl, road, host }
   const search = (ci, src, pf, avoid, slot, P, out) => {
     const touched = [src];
-    const h = new MinHeap();
+    const h = new Heap(); // tools/lib/heap.js; popNode() avoids a [cost, node] array per pop
     const cs = g.clusterSize / g.cN[ci], csD = cs * Math.SQRT2;
     dist[src] = 0; yd[src] = 0; efl[src] = 0; road[src] = 0; host[src] = 0; h.push(0, src);
     let left = P;
     while (h.size) {
-      const s = h.pop();
+      const s = h.popNode();
       if (done[s]) continue;
       done[s] = 1; expanded++;
       const sl = slot.get(s);
@@ -477,4 +444,4 @@ function compress(buf, encoding) {
   return { str: z.toString('base64'), zbytes: z.length };
 }
 
-module.exports = { encodeRegion, buildCoarse, entrances, crossings, compress, clusterList, clusterKey, layerOf, MinHeap, linkH };
+module.exports = { encodeRegion, buildCoarse, entrances, crossings, compress, clusterList, clusterKey, layerOf, linkH };

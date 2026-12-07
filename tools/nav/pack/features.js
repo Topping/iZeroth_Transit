@@ -10,7 +10,13 @@ const path = require('path');
 const ADT = 533.3333;
 const ROAD_RES = 256;
 const ROAD_BYTES = 24 + ROAD_RES * ROAD_RES / 8;
-const DEFAULT_ROADS = '/home/nikolai/dev/trinity-extract-out/roads';
+// default road tiles: $TRANSIT_ROADS, else $TRANSIT_EXTRACT_OUT/roads (tools/nav/bake.sh layout); none otherwise
+function defaultRoads(env = process.env) {
+  if (env.TRANSIT_ROADS) return env.TRANSIT_ROADS;
+  if (env.TRANSIT_EXTRACT_OUT) return path.join(env.TRANSIT_EXTRACT_OUT, 'roads');
+  return null;
+}
+const DEFAULT_ROADS = defaultRoads();
 const DEFAULT_ZONES = path.resolve(__dirname, '../../data/nav-zones.json');
 
 class RoadMask {
@@ -53,11 +59,23 @@ class RoadMask {
   }
 }
 
-// --roads <dir> | 'none'; default DEFAULT_ROADS when it exists
-function openRoads(opt, map) {
+// --roads <dir> | 'none' -> RoadMask | null. No option: defaultRoads(). A road directory that was named (or set by
+// the environment) but cannot be opened is an error - a schema 2 pack would silently lose every F_ROAD flag.
+// An existing directory without a single .road tile for the map is fine (map 2991, Zephras Isle, has none).
+// required: true (pack.js --schema 2 on the command line) also refuses "no directory at all" unless --roads none.
+function openRoads(opt, map, { required = false } = {}) {
   if (opt === false || opt === 'none') return null;
-  const dir = opt || (fs.existsSync(DEFAULT_ROADS) ? DEFAULT_ROADS : null);
-  if (!dir || !fs.existsSync(dir)) return null;
+  const dir = opt || defaultRoads();
+  if (!dir) {
+    if (required) throw new Error('schema 2 needs road tiles: pass --roads <dir> (or set TRANSIT_ROADS / TRANSIT_EXTRACT_OUT), or --roads none to pack without roads');
+    return null;
+  }
+  try {
+    if (!fs.statSync(dir).isDirectory()) throw new Error('not a directory');
+    fs.readdirSync(dir);
+  } catch (e) {
+    throw new Error(`cannot open the road tile directory ${dir} (${e.code || e.message}); pass --roads none to pack without roads`);
+  }
   return new RoadMask(dir, map);
 }
 
@@ -93,4 +111,4 @@ const HUBS = {
   2991: [],
 };
 
-module.exports = { RoadMask, openRoads, loadZones, HUBS, ADT, DEFAULT_ROADS, DEFAULT_ZONES };
+module.exports = { RoadMask, openRoads, defaultRoads, loadZones, HUBS, ADT, DEFAULT_ROADS, DEFAULT_ZONES };

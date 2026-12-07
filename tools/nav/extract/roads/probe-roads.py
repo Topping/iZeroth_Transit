@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""WP-5.1 probe: spot-check .road masks (stdlib only). Run: python3 -I probe-roads.py"""
-import os, struct, sys, glob, math
+"""WP-5.1 probe: spot-check .road masks (stdlib only).
+Run: python3 -I probe-roads.py [--roads DIR] [--stats FILE] [--report FILE]
+Defaults: --roads $TRANSIT_ROADS, else $TRANSIT_EXTRACT_OUT/roads; --stats / --report next to the roads directory
+(roads-texture-stats.tsv from run.sh, wp51-roads-report.txt)."""
+import argparse, os, struct, sys, glob, math
 
-OUT = os.environ.get("OUT", "/home/nikolai/dev/trinity-extract-out")
-ROADS = os.path.join(OUT, "roads")
+ROADS = None   # set by main()
+STATS = None
 TILE = 533.33333333
 _cache = {}
 
@@ -65,14 +68,27 @@ def tex_report():
         if ln[0] != "#" and ln.strip():
             i, n = ln.strip().split(" ", 1); names[int(i)] = n
     stats = {}
-    sp = os.path.join(OUT, "roads-texture-stats.tsv")
-    if os.path.exists(sp):
+    sp = STATS
+    if sp and os.path.exists(sp):
         for ln in open(sp):
             if ln[0] != "#":
                 f = ln.split(); stats[int(f[0])] = (int(f[1]), int(f[2]))
     return ["  %d %s (layer uses %d, dominant samples %d)" % (i, n, stats.get(i, (0, 0))[0], stats.get(i, (0, 0))[1]) for i, n in sorted(names.items())]
 
-def main():
+def main(argv=None):
+    global ROADS, STATS
+    env_roads = os.environ.get("TRANSIT_ROADS") or (os.path.join(os.environ["TRANSIT_EXTRACT_OUT"], "roads") if os.environ.get("TRANSIT_EXTRACT_OUT") else None)
+    ap = argparse.ArgumentParser(description="WP-5.1 .road mask spot checks")
+    ap.add_argument("--roads", default=env_roads, help="directory of <map4>_<tx>_<ty>.road tiles")
+    ap.add_argument("--stats", default=None, help="roads-texture-stats.tsv (default: next to the roads directory)")
+    ap.add_argument("--report", default=None, help="report file (default: wp51-roads-report.txt next to the roads directory)")
+    a = ap.parse_args(argv)
+    if not a.roads: ap.error("--roads is required (or set TRANSIT_ROADS / TRANSIT_EXTRACT_OUT)")
+    if not os.path.isdir(a.roads): ap.error("--roads %s is not a directory" % a.roads)
+    ROADS = a.roads
+    parent = os.path.dirname(os.path.abspath(a.roads))
+    STATS = a.stats or os.path.join(parent, "roads-texture-stats.tsv")
+    report = a.report or os.path.join(parent, "wp51-roads-report.txt")
     L = []; fails = 0
     def check(name, ok):
         nonlocal fails
@@ -118,7 +134,7 @@ def main():
     L.append("Matched road textures (roadtex.txt):"); L += tex_report()
     L.append("RESULT: %s" % ("PASS" if not fails else "FAIL (%d)" % fails))
     txt = "\n".join(L); print(txt)
-    open(os.path.join(OUT, "wp51-roads-report.txt"), "w").write(txt + "\n")
+    open(report, "w").write(txt + "\n")
     return fails
 
 if __name__ == "__main__":
