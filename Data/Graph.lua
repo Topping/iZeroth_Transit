@@ -424,14 +424,14 @@ portals={
 {from="pt:tram-if-in",to="pt:tram-if",seconds=0,faction=1,approx=true}
 },
 teleports={
-{spell=3561,name="Teleport: Stormwind",class="MAGE",faction=1,level=20,cast=10,to={name="Stormwind City (Mage Quarter)",map=0,x=-9003.5,y=870,approx=true}},
-{spell=3562,name="Teleport: Ironforge",class="MAGE",faction=1,level=20,cast=10,to={name="Ironforge (Hall of Mysteries)",map=0,x=-4613.6,y=-915.4,approx=true}},
-{spell=3563,name="Teleport: Undercity",class="MAGE",faction=2,level=20,cast=10,to={name="Undercity (Magic Quarter)",map=0,x=1773.5,y=61.1,approx=true}},
-{spell=3565,name="Teleport: Darnassus",class="MAGE",faction=1,level=30,cast=10,to={name="Darnassus",map=1,x=9660.8,y=2513.6,approx=true}},
-{spell=3566,name="Teleport: Thunder Bluff",class="MAGE",faction=2,level=30,cast=10,to={name="Thunder Bluff",map=1,x=-965,y=283.4,approx=true}},
-{spell=3567,name="Teleport: Orgrimmar",class="MAGE",faction=2,level=20,cast=10,to={name="Orgrimmar",map=1,x=1469.9,y=-4221.5,approx=true}},
+{spell=3561,name="Teleport: Stormwind",class="MAGE",faction=1,level=20,cast=10,to={name="Stormwind City (Mage Quarter)",map=0,x=-9003.5,y=870}},
+{spell=3562,name="Teleport: Ironforge",class="MAGE",faction=1,level=20,cast=10,to={name="Ironforge (Hall of Mysteries)",map=0,x=-4613.6,y=-915.4}},
+{spell=3563,name="Teleport: Undercity",class="MAGE",faction=2,level=20,cast=10,to={name="Undercity (Magic Quarter)",map=0,x=1773.5,y=61.1}},
+{spell=3565,name="Teleport: Darnassus",class="MAGE",faction=1,level=30,cast=10,to={name="Darnassus",map=1,x=9660.8,y=2513.6}},
+{spell=3566,name="Teleport: Thunder Bluff",class="MAGE",faction=2,level=30,cast=10,to={name="Thunder Bluff",map=1,x=-965,y=283.4}},
+{spell=3567,name="Teleport: Orgrimmar",class="MAGE",faction=2,level=20,cast=10,to={name="Orgrimmar",map=1,x=1469.9,y=-4221.5}},
 {spell=1297659,name="Teleport: Dalaran",class="MAGE",faction=1,level=50,cast=10,to={name="Dalaran (zeppelin dock; real landing point unknown)",map=0,x=544.8,y=424.2,approx=true}},
-{spell=18960,name="Teleport: Moonglade",class="DRUID",faction=3,level=10,cast=10,to={name="Moonglade",map=1,x=7991.9,y=-2679.8,approx=true}},
+{spell=18960,name="Teleport: Moonglade",class="DRUID",faction=3,level=10,cast=10,to={name="Moonglade",map=1,x=7991.9,y=-2679.8}},
 {spell=556,name="Astral Recall",class="SHAMAN",faction=2,level=30,cast=10,hearth=true}
 },
 regions={
