@@ -121,12 +121,7 @@ function Nav.Release(trip, owner)
     if trip and (owner == nil or trip.claimedBy == owner) then trip.claimedBy = nil end
 end
 function Nav.IsClaimed(trip)
-    if not trip then return false end
-    if trip.claimedBy ~= nil then return true end
-    -- COMPAT(WP-C1.2): the RouteSheet still reports ownership via WS.UI.SheetOwnsTrip. Delete
-    -- this bridge (the only WS.UI read in Core) once UI/RouteModel calls Nav.Claim(trip, "sheet").
-    local owns = WS.UI and WS.UI["SheetOwnsTrip"]
-    return type(owns) == "function" and owns(trip) and true or false
+    return trip ~= nil and trip.claimedBy ~= nil
 end
 
 -------------------------------------------------------------------------------
