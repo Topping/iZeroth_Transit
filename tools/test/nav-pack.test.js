@@ -1,12 +1,12 @@
 'use strict';
 // WP-3C / WP-5.5: offline nav packer (tools/nav/pack) -> Core/NavEngine.lua, end to end in fengari.
 //
-// 1. Synthetic .mmtile round trips (always run): parser coordinate frame, schema 1 multi-floor raster +
-//    water flags, and a schema 2 world with mixed per-cluster N, a cliff (one-way drop links), a ramp,
+// 1. Synthetic .mmtile round trips (always run): parser coordinate frame, a flag-free schema 2
+//    multi-floor raster + water (the engine refuses the packer's legacy --schema 1), and a schema 2 world with mixed per-cluster N, a cliff (one-way drop links), a ramp,
 //    WMO indoor floor (area 12), a road mask tile, a hostile zone and an off-mesh lift.
 // 2. Real TrinityCore MMAP v16 tiles (skipped when absent), schema 2 with roads + nav-zones.json:
 //    map 0 indoor spike (Elwynn + Stormwind + Ironforge, area 12), map 1 spikes (Thunder Bluff lift,
-//    Crossroads / Gold Road), map 2991 (Zephras Isle), a schema 1 compatibility pack and the
+//    Crossroads / Gold Road), map 2991 (Zephras Isle), the refused --schema 1 format and the
 //    --addon-dir emitter. Outputs go to tools/out (gitignored); a report goes next to the tiles.
 //    Tiles: TRANSIT_MMAPS (default /home/nikolai/dev/trinity-extract-out/mmaps),
 //           TRANSIT_MMAPS_INDOORS (default .../spike-indoors/mmaps), roads: TRANSIT_ROADS (default .../roads).
@@ -233,7 +233,7 @@ test('mmtile parser: Detour (y, z, x) frame -> world (x, y, z), polys, areas (in
   assert.deepEqual(Array.from(csr.nbList.subarray(csr.nbStart[0], csr.nbStart[1])), [0, 1], 'plateau: itself + ramp, not the lowland below the cliff');
 });
 
-test('schema 1 raster + pack: water flags, separate deck layer, engine routes the synthetic pack', () => {
+test('schema 2 raster + pack (no roads / zones): water, separate deck layer, engine routes it; schema 1 refused', () => {
   const tiles = [parseTile(syntheticTile(), 'synthetic')];
   const opts = { clusterSize: 32, cellSize: 2, originX: 0, originY: 0, minComponent: 4, minPortalComponent: 0, maxRun: 4, spanner: 1 };
   const g = rasterize(tiles, buildAdjacency(tiles), opts);
@@ -253,18 +253,21 @@ test('schema 1 raster + pack: water flags, separate deck layer, engine routes th
   const dir = path.join(OUT, 'synthetic-mmaps');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, '0777_00_00.mmtile'), syntheticTile());
-  const { lua, stats, pack } = packMap(Object.assign({ mmaps: dir, map: 777, schema: 1 }, opts));
-  assert.equal(pack.schema, 1);
+  // waterCost 4: swimming at 4 / 0.67 per yard, so the channel stays clearly dearer than water walking
+  const { lua, stats, pack, grid: pg } = packMap(Object.assign({ mmaps: dir, map: 777, schema: 2, adaptive: 'off', waterCost: 4 }, opts));
+  assert.equal(pack.schema, 2);
   assert.equal(stats.clusters, 4);
-  assert.equal(stats.coarse.edgeVersion, 1);
+  assert.equal(stats.coarse.edgeVersion, 2);
   assert.ok(stats.coarse.portals > 0 && stats.coarse.edges > 0, JSON.stringify(stats.coarse));
-  assert.ok(!/clusterN|offmesh/.test(lua), 'schema 1 header has no schema 2 fields');
+  assert.equal((pack.offmesh || []).length, 0, 'no off-mesh links without zones');
+  assert.match(lua, /schema = 2, build/);
+  for (let s = 0; s < pg.zq.length; s++) assert.equal(pg.flags[s] & (F.ROAD | F.INDOORS | F.HOSTILE_A | F.HOSTILE_H), 0, 'no road / indoor / hostile flags');
   const h = engine();
   h.exec(lua);
   const a = { x: 3, y: 5 }, b = { x: 57, y: 5 };
   const dry = find(h, 777, a, b), ww = find(h, 777, a, b, '{ waterWalking = true }');
   assert.ok(dry.pts && ww.pts, `${dry.c} / ${ww.c}`);
-  const rd = ref(g, a, b), rw = ref(g, a, b, { waterMul: 1 });
+  const rd = ref(pg, a, b, {}, PK2(pack)), rw = ref(pg, a, b, { waterWalking: true }, PK2(pack));
   assert.ok(Math.abs(dry.c - rd.c) <= rd.c * 0.03 + 0.5, `dry ${dry.c} vs ${rd.c}`);
   assert.ok(Math.abs(ww.c - rw.c) <= rw.c * 0.03 + 0.5, `ww ${ww.c} vs ${rw.c}`);
   assert.ok(dry.c > ww.c * 1.5, 'swimming the channel costs extra without water walking');
@@ -272,6 +275,15 @@ test('schema 1 raster + pack: water flags, separate deck layer, engine routes th
   assert.ok(deck.pts && deck.pts.every(p => p.z === 8), 'deck route stays on the deck');
   const off = find(h, 777, { x: 20, y: 32, z: 8 }, { x: 57, y: 5 });
   assert.equal(off.pts, null, 'deck is not connected to the ground');
+  // the packer can still write the v0.4 schema 1 format; the engine no longer registers it
+  const v1 = packMap(Object.assign({ mmaps: dir, map: 777, schema: 1 }, opts));
+  assert.equal(v1.pack.schema, 1);
+  const h1 = engine();
+  h1.exec(v1.lua);
+  assert.equal(h1.json('Transit.NavEngine.Available(777)'), false);
+  const r1 = find(h1, 777, a, b);
+  assert.equal(r1.pts, null);
+  assert.match(String(r1.c), /no nav pack/);
 });
 
 let W = null;
@@ -650,7 +662,7 @@ real('map 0 frame budget respected and the region LRU stays bounded (schema 2)',
   assert.ok(r.st.cachedRegions <= 3 && r.st.peakCachedRegions <= 3 && r.st.evictions > 0, JSON.stringify(r.st));
 });
 
-real('--schema 1 still packs the v0.4 format (2991) and the engine routes it', () => {
+real('--schema 1 still packs the v0.4 format (2991); the schema-2-only engine refuses it', () => {
   const r = packMap({ mmaps: MMAPS, map: 2991, schema: 1 });
   assert.equal(r.pack.schema, 1);
   assert.equal(r.stats.coarse.edgeVersion, 1);
@@ -661,9 +673,10 @@ real('--schema 1 still packs the v0.4 format (2991) and the engine routes it', (
   if (!lc.skipped) assert.equal(lc.status, 0, lc.err);
   const h = engine();
   h.exec(r.lua);
+  assert.equal(h.json('Transit.NavEngine.Available(2991)'), false, 'no LoadOnDemand pack either: nothing to route');
   const a = find(h, 2991, { x: 3014, y: 135, z: 1161 }, { x: 2998, y: 102, z: 1184.5 });
-  const rf = ref(r.grid, { x: 3014, y: 135, z: 1161 }, { x: 2998, y: 102, z: 1184.5 });
-  assert.ok(a.pts && a.c <= rf.c * 1.1 + 1, `${a.c} vs ${rf.c}`);
+  assert.equal(a.pts, null);
+  assert.match(String(a.c), /no nav pack/);
   R.v1 = { lua: r.stats.bytes.lua, coarseB64: r.stats.bytes.coarseB64, fineZ: r.stats.bytes.fineZ };
 });
 
@@ -763,7 +776,7 @@ test.after(() => {
     L.push(`  bytes: fine deflate ${f(s.bytes.fineZ / 1024)} KB, b64 ${f(s.bytes.fineB64 / 1024)} KB; coarse deflate ${f(s.bytes.coarseZ / 1024)} KB, b64 ${f(s.bytes.coarseB64 / 1024)} KB; Lua ${f(s.bytes.lua / 1024)} KB`);
     L.push(`  pack ${m.packMs} ms (parse ${s.ms.parse}, raster ${s.ms.raster}, coarse ${s.ms.coarse}, encode ${s.ms.encode}), fengari load ${m.loadMs} ms`);
   }
-  if (R.v1) L.push(`schema 1 compatibility pack (2991): Lua ${f(R.v1.lua / 1024)} KB, coarse b64 ${f(R.v1.coarseB64 / 1024)} KB`);
+  if (R.v1) L.push(`schema 1 pack (2991, refused by the engine): Lua ${f(R.v1.lua / 1024)} KB, coarse b64 ${f(R.v1.coarseB64 / 1024)} KB`);
   L.push('');
   L.push('== Checks ==');
   for (const c of R.checks) L.push(`  ${c.ok ? 'PASS' : 'FAIL'} ${c.name}: ${c.detail}`);

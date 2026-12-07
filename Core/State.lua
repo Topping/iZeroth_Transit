@@ -103,7 +103,9 @@ function S.PlayerPos()
 end
 
 -------------------------------------------------------------------------------
---  Speeds: a sample a second while moving outdoors; median of the last 15
+--  Speeds: a sample a second while moving outdoors; median of the last 15.
+--  speeds.run / mounted / ghost are lists; speeds.form[formIndex] is one list
+--  per shapeshift form (Travel Form and Cat Form do not share a pace).
 -------------------------------------------------------------------------------
 local KEEP = 15
 local function push(list, v)
@@ -127,10 +129,33 @@ local function flag(label, func, ...)
     return v
 end
 
+-- GetUnitSpeed("player") -> current, run, flight, swim (yd/s; each nil when absent, secret or
+-- not a number: older clients and mocks return fewer values). run / swim are the paces the
+-- player would move at right now (mount, form, ghost and buffs included), even standing still.
+-- loud = WS.Try (failure printed once) for the sampler, else WS.Quiet.
+local function unitSpeeds(loud)
+    local ok, cur, run, flight, swim = (loud and WS.Try or WS.Quiet)("GetUnitSpeed", GetUnitSpeed, "player")
+    if not ok then return nil end
+    return WS.Num(cur), WS.Num(run), WS.Num(flight), WS.Num(swim)
+end
+S.UnitSpeeds = unitSpeeds
+
+-- speeds.form as { [formIndex] = samples }. Saves from before per-form buckets hold one flat
+-- list of numbers pooled over every form; those samples cannot be told apart, so they are
+-- dropped in place (a form relearns its pace within seconds of moving).
+local function formBuckets(c)
+    local f = c.speeds.form
+    if type(f) ~= "table" then f = {}; c.speeds.form = f end
+    for k, v in pairs(f) do
+        if type(v) ~= "table" or type(k) ~= "number" then f[k] = nil end
+    end
+    return f
+end
+S.FormBuckets = formBuckets
+
 function S.SampleSpeed()
     if not S.PlayerPos() then return end
-    local ok, cur = WS.Try("GetUnitSpeed", GetUnitSpeed, "player")
-    cur = ok and WS.Num(cur) or nil
+    local cur = unitSpeeds(true)
     if not cur or cur < 3 then return end             -- standing, or the walk toggle
     if flag("UnitOnTaxi", UnitOnTaxi, "player") then return end
     if flag("IsSwimming", IsSwimming) or flag("IsFlying", IsFlying) then return end
@@ -146,7 +171,14 @@ function S.SampleSpeed()
         push(c.speeds.mounted, cur)
     else
         local form = flag("GetShapeshiftForm", GetShapeshiftForm)
-        if type(form) == "number" and form > 0 then push(c.speeds.form, cur) else push(c.speeds.run, cur) end
+        if type(form) == "number" and form > 0 then
+            local buckets = formBuckets(c)
+            local list = buckets[form]
+            if not list then list = {}; buckets[form] = list end
+            push(list, cur)
+        else
+            push(c.speeds.run, cur)
+        end
     end
 end
 
@@ -163,7 +195,7 @@ function S.Speeds()
     end
     local form = flag("GetShapeshiftForm", GetShapeshiftForm)
     if type(form) == "number" and form > 0 then
-        local f = median(c.speeds.form)
+        local f = median(formBuckets(c)[form])
         if f and f > 0 then out.form = f end
     end
     return out
@@ -462,37 +494,108 @@ function S.Class()
     return nil
 end
 
--- Live options for WS.NavEngine.Find / FindMany (schema 1 and 2 packs): the player's faction, ghost
--- state, outdoor pace (x the 7 yd/s base run), swim pace and the road / ledge settings.
--- overrides (e.g. { waterWalking = true } or { ghost = true }) win over the live values.
+-------------------------------------------------------------------------------
+--  Water Walking: a helpful aura that lets the player walk on water (Water Walking,
+--  its elixir, Levitate, Path of Frost). Spell ids first, English names as a
+--  fallback; C_UnitAuras where present, else UnitBuff. The whole probe runs under
+--  WS.Quiet: any API surprise reads as "no".
+-------------------------------------------------------------------------------
+local WATER_WALK_SPELLS = { [546] = true, [11319] = true, [1706] = true, [3714] = true }
+local WATER_WALK_NAMES = { ["Water Walking"] = true, ["Levitate"] = true, ["Path of Frost"] = true }
+
+local function walksOnWater(name, spellId)
+    spellId = WS.Num(spellId)
+    if spellId and WATER_WALK_SPELLS[spellId] then return true end
+    return type(name) == "string" and not WS.IsSecret(name) and WATER_WALK_NAMES[name] == true
+end
+
+local function probeWaterWalking()
+    local CA = C_UnitAuras
+    if type(CA) == "table" and type(CA.GetPlayerAuraBySpellID) == "function" then
+        for id in pairs(WATER_WALK_SPELLS) do
+            local a = CA.GetPlayerAuraBySpellID(id)
+            if type(a) == "table" then return true end
+        end
+    end
+    if type(CA) == "table" and type(CA.GetAuraDataByIndex) == "function" then
+        for i = 1, 40 do
+            local a = CA.GetAuraDataByIndex("player", i, "HELPFUL")
+            if type(a) ~= "table" then return false end
+            if walksOnWater(a.name, a.spellId) then return true end
+        end
+        return false
+    end
+    if type(UnitBuff) == "function" then
+        for i = 1, 40 do
+            local name, _, _, _, _, _, _, _, _, spellId = UnitBuff("player", i)
+            if name == nil then return false end
+            if walksOnWater(name, spellId) then return true end
+        end
+    end
+    return false
+end
+
+function S.WaterWalking()
+    local ok, v = WS.Quiet("WaterWalkingAura", probeWaterWalking)
+    return ok and v == true
+end
+
+-------------------------------------------------------------------------------
+--  Live options for WS.NavEngine.Find / FindMany: the player's faction, ghost
+--  state, paces (x the 7 yd/s base run), Water Walking and the road / ledge
+--  settings. overrides (e.g. { waterWalking = true } or { ghost = true }) win
+--  over the live values.
+--  mountSpeed is the outdoor pace; footSpeed the pace indoors. They differ only
+--  on a mount or an outdoor-only form (Travel Form), where NavEngine charges its
+--  dismount penalty on entering a building. A ghost, an indoor-capable form
+--  (Ghost Wolf, Cat Form) or a run buff (Sprint, Aspect of the Cheetah, gear)
+--  keeps its pace indoors: footSpeed = mountSpeed, no penalty.
+-------------------------------------------------------------------------------
 local BASE_RUN = 7.0
+local BASE_SWIM = 0.67                              -- x BASE_RUN: the unbuffed swim pace
+local OUTDOOR_FORMS = { [783] = true }              -- Travel Form: cancelled indoors
+local SWIM_FORMS = { [1066] = true }                -- Aquatic Form: a swim pace (GetUnitSpeed's swim)
+
+-- spell id of shapeshift form `form` (icon, active, castable, spellID on current clients), or nil
+local function formSpell(form)
+    local ok, _, _, _, id = WS.Quiet("GetShapeshiftFormInfo", GetShapeshiftFormInfo, form)
+    if not ok then return nil end
+    return WS.Num(id)
+end
+
 function S.NavOpts(overrides)
     local ghost = flag("UnitIsGhost", UnitIsGhost, "player") and true or false
-    local mount = 1.0
-    local cur = WS.Num(flag("GetUnitSpeed", GetUnitSpeed, "player"))
+    local cur, run, _, swimNow = unitSpeeds()
+    local live = cur                                -- moving: current; standing: the run pace on offer
+    if run and (not live or run > live) then live = run end
     local mounted = flag("IsMounted", IsMounted) and true or false
     local form = flag("GetShapeshiftForm", GetShapeshiftForm)
-    local formed = type(form) == "number" and form > 0
+    local formed = not mounted and not ghost and type(form) == "number" and form > 0
+    local spell = formed and formSpell(form) or nil
+    if spell and SWIM_FORMS[spell] then formed = false end
+    local mount, indoorPace = 1.0, true
     if mounted or formed or ghost then
-        local sp = S.Speeds()
+        local sp = S.Speeds()                       -- a ghost's sp.run is its ghost pace
         local v = (mounted and sp.mounted) or (formed and sp.form) or sp.run
-        if cur and cur > v then v = cur end
+        if live and live > v then v = live end
         mount = v / BASE_RUN
-    elseif cur and cur > BASE_RUN + 0.5 then
-        mount = cur / BASE_RUN
+        if mounted or (spell and OUTDOOR_FORMS[spell] and not flag("IsIndoors", IsIndoors)) then indoorPace = false end
+    elseif live and live > BASE_RUN + 0.5 then
+        mount = live / BASE_RUN
     end
     if mount < 1.0 then mount = 1.0 end
-    local swim = 0.67
-    if flag("IsSwimming", IsSwimming) and cur and cur > 0 then
-        local v = cur / BASE_RUN
-        if v > swim then swim = v end
+    local swim = BASE_SWIM
+    local function raiseSwim(v)
+        if v and v > BASE_SWIM * BASE_RUN * 1.05 and v / BASE_RUN > swim then swim = v / BASE_RUN end
     end
+    raiseSwim(swimNow)                              -- Aquatic Form, swim-speed buffs
+    if flag("IsSwimming", IsSwimming) then raiseSwim(cur) end
     local ui = S.DB().ui
     if type(ui) ~= "table" then ui = {} end
     local o = {
         profile = S.Faction(), ghost = ghost,
-        mountSpeed = mount, footSpeed = 1.0, swimSpeed = swim,
-        waterWalking = false,
+        mountSpeed = mount, footSpeed = indoorPace and mount or 1.0, swimSpeed = swim,
+        waterWalking = S.WaterWalking(),
         preferRoads = ui.preferRoads ~= false,
         allowDrops = ui.allowDropShortcuts ~= false,
     }

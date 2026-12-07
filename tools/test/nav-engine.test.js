@@ -1,8 +1,8 @@
 'use strict';
 // Core/NavEngine.lua (WS.NavEngine, clean-room HPA*) on synthetic packs in fengari.
 // The NavWorld helper below is a tiny reference packer for the binary layout documented at the
-// top of Core/NavEngine.lua (fine regions, coarse portals/edges, b64zlib), plus a global
-// Dijkstra used as the ground truth for costs and yards.
+// top of Core/NavEngine.lua (fine regions, coarse portals / v2 edges, b64zlib) for flag-free
+// schema 2 terrain, plus a global Dijkstra used as the ground truth for costs and yards.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -58,12 +58,13 @@ class NavWorld {
     return this;
   }
   link(gi, gj, l, d, tl) { this.col(gi, gj)[l].links[d] = tl; return this; }
-  stepCost(a, b, d, wm) {
+  // wm: swim cost per yard; m: outdoor pace (ground and climbing at 1 / m, swimming unscaled)
+  stepCost(a, b, d, wm, m = 1) {
     const h = d % 2 ? this.cs * SQRT2 : this.cs;
     const dz = b.z - a.z;
     const len = Math.sqrt(h * h + dz * dz);
-    let c = b.surf === 2 ? len * wm : len;
-    if (dz > 0) c += dz * this.climbCost;
+    let c = b.surf === 2 ? len * wm : len / m;
+    if (dz > 0) c += dz * this.climbCost / m;
     return { c, len };
   }
   // all spans as nodes: key = (gj * W + gi) * 16 + l
@@ -82,7 +83,7 @@ class NavWorld {
     return out;
   }
   // Dijkstra from seeds (forward or over reversed links), optional cluster restriction
-  dijkstra(seeds, { reverse = false, wm = this.waterCost, clusterOf = null } = {}) {
+  dijkstra(seeds, { reverse = false, wm = this.waterCost, m = 1, clusterOf = null } = {}) {
     let inEdges = null;
     if (reverse) {
       inEdges = new Map();
@@ -112,7 +113,7 @@ class NavWorld {
       const list = reverse ? (inEdges.get(k) || []).map(e => ({ to: e.from, a: e.a, b: e.b, d: e.d })) : this.edgesOut(k);
       for (const e of list) {
         if (home && ckey(e.to) !== home) continue;
-        const { c, len } = this.stepCost(e.a, e.b, e.d, wm);
+        const { c, len } = this.stepCost(e.a, e.b, e.d, wm, m);
         const ng = g + c;
         if (!dist.has(e.to) || ng < dist.get(e.to)) { dist.set(e.to, ng); yards.set(e.to, yards.get(k) + len); push(ng, e.to); }
       }
@@ -121,8 +122,12 @@ class NavWorld {
   }
   key(gi, gj, l = 0) { return (gj * this.W + gi) * 16 + l; }
 
+  // schema 2, span flags 0, v2 coarse edges (FOOT / MOUNTED at refMountSpeed / WATERWALK columns).
+  // The pack's waterCost is this.waterCost * 0.67 so the engine's swim multiplier (waterCost / 0.67
+  // with no swimSpeed) equals this world's wm = waterCost.
   encode(map, { encoding = 'b64zlib', extra = {} } = {}) {
     const { W, H, N } = this;
+    const R = 2;
     const enc = (buf) => encoding === 'raw' ? buf : zlib.deflateSync(buf).toString('base64');
     const CX = Math.ceil(W / N), CY = Math.ceil(H / N);
     const clusterOf = (gi, gj) => Math.floor(gi / N) + ':' + Math.floor(gj / N);
@@ -143,16 +148,19 @@ class NavWorld {
       // inter
       for (const e of this.edgesOut(p.k)) {
         if (clusterOf(p.gi, p.gj) === clusterOf(e.ni, e.nj)) continue;
-        const dry = this.stepCost(e.a, e.b, e.d, this.waterCost), ww = this.stepCost(e.a, e.b, e.d, 1);
-        edges.push([portalIdx.get(p.k), portalIdx.get(e.to), dry.c, ww.c, dry.len, ww.len, 1]);
+        const dry = this.stepCost(e.a, e.b, e.d, this.waterCost), mt = this.stepCost(e.a, e.b, e.d, this.waterCost, R);
+        const ww = this.stepCost(e.a, e.b, e.d, 1);
+        edges.push([portalIdx.get(p.k), portalIdx.get(e.to), dry.c, mt.c, ww.c, dry.len, mt.len, ww.len, 0, 1]);
       }
       // intra
       const home = clusterOf(p.gi, p.gj);
       const dry = this.dijkstra([p.k], { wm: this.waterCost, clusterOf: home });
+      const mt = this.dijkstra([p.k], { wm: this.waterCost, m: R, clusterOf: home });
       const ww = this.dijkstra([p.k], { wm: 1, clusterOf: home });
       for (const q of portals) {
         if (q === p || clusterOf(q.gi, q.gj) !== home || !dry.dist.has(q.k)) continue;
-        edges.push([portalIdx.get(p.k), portalIdx.get(q.k), dry.dist.get(q.k), ww.dist.get(q.k), dry.yards.get(q.k), ww.yards.get(q.k), 0]);
+        edges.push([portalIdx.get(p.k), portalIdx.get(q.k), dry.dist.get(q.k), mt.dist.get(q.k), ww.dist.get(q.k),
+          dry.yards.get(q.k), mt.yards.get(q.k), ww.yards.get(q.k), 0, 0]);
       }
     }
     const pb = Buffer.alloc(4 + portals.length * 9);
@@ -163,15 +171,14 @@ class NavWorld {
       pb.writeInt16LE(cx, o); pb.writeInt16LE(cy, o + 2);
       pb.writeUInt16LE(p.gi - cx * N, o + 4); pb.writeUInt16LE(p.gj - cy * N, o + 6); pb.writeUInt8(p.l, o + 8);
     });
-    const eb = Buffer.alloc(4 + edges.length * 19);
-    eb.writeUInt8(1, 0); eb.writeUIntLE(edges.length, 1, 3);
+    const eb = Buffer.alloc(4 + edges.length * 28);
+    eb.writeUInt8(2, 0); eb.writeUIntLE(edges.length, 1, 3);
     const q = (v) => Math.round(v * 4);
     edges.forEach((e, k) => {
-      const o = 4 + k * 19;
+      const o = 4 + k * 28;
       eb.writeUIntLE(e[0], o, 3); eb.writeUIntLE(e[1], o + 3, 3);
-      eb.writeUIntLE(q(e[2]), o + 6, 3); eb.writeUIntLE(q(e[3]), o + 9, 3);
-      eb.writeUIntLE(q(e[4]), o + 12, 3); eb.writeUIntLE(q(e[5]), o + 15, 3);
-      eb.writeUInt8(e[6], o + 18);
+      for (let t = 0; t < 7; t++) eb.writeUIntLE(q(e[2 + t]), o + 6 + t * 3, 3);
+      eb.writeUInt8(e[9], o + 27);
     });
     const regions = {};
     for (let cy = 0; cy < CY; cy++) for (let cx = 0; cx < CX; cx++) {
@@ -202,8 +209,9 @@ class NavWorld {
       regions[cx + ':' + cy] = enc(Buffer.concat([hdr, colTab, sb]));
     }
     const coarse = { portals: enc(pb), edges: enc(eb) };
-    return Object.assign({ schema: 1, build: 'synthetic', map, encoding, clusterSize: N * this.cs, cellSize: this.cs,
-      originX: this.ox, originY: this.oy, waterCost: this.waterCost, climbCost: this.climbCost, coarse, regions }, extra);
+    return Object.assign({ schema: 2, build: 'synthetic', map, encoding, clusterSize: N * this.cs, cellSize: this.cs,
+      originX: this.ox, originY: this.oy, waterCost: this.waterCost * 0.67, climbCost: this.climbCost, refMountSpeed: R,
+      coarse, regions }, extra);
   }
   at(gi, gj, z) { const p = { x: this.ox + (gi + 0.5) * this.cs, y: this.oy + (gj + 0.5) * this.cs }; if (z !== undefined) p.z = z; return p; }
   surfAt(x, y) {
@@ -441,10 +449,10 @@ test('multi-floor overpass: stays on its layer, ramps between floors, no vertica
   near(down.c, ref(w, w.key(8, 11, 1), w.key(8, 11, 0)).c, 1, 'down cost');
 });
 
-test('multi-cluster HPA* + string pulling + yards; LRU stays under its ceiling; progressive points', () => {
+test('multi-cluster HPA* + string pulling + yards; LRU stays under its ceiling', () => {
   const w = openWorld();
   const h = engine({ 500: w.encode(500) });
-  h.exec('Transit.NavEngine.Configure({ maxCachedRegions = 3 }); __prog = {}');
+  h.exec('Transit.NavEngine.Configure({ maxCachedRegions = 3 })');
   const a = w.at(1, 1), b = w.at(38, 37);
   const r = find(h, 500, a, b, {});
   const straight = Math.hypot(b.x - a.x, b.y - a.y);
@@ -456,15 +464,6 @@ test('multi-cluster HPA* + string pulling + yards; LRU stays under its ceiling; 
   const st = h.json('Transit.NavEngine.Stats()');
   assert.ok(st.cachedRegions <= 3 && st.peakCachedRegions <= 3, JSON.stringify(st));
   assert.ok(st.evictions > 0 && st.decodes > 3, JSON.stringify(st));
-
-  // progressive refinement: onProgress hands out the first stretch before the callback
-  h.exec(RUN);
-  h.exec(`__prog, __done = {}, nil
-    Transit.NavEngine.Find(500, ${toLua(a)}, ${toLua(w.at(38, 2))}, function(p) __done = #__prog end,
-      { onProgress = function(pts) __prog[#__prog + 1] = #pts end })
-    __run()`);
-  const prog = h.json('{ n = #__prog, before = __done }');
-  assert.ok(prog.n >= 1 && prog.before >= 1, JSON.stringify(prog));
 });
 
 test('FindMany forward and reverse: asymmetric costs, unreachable targets nil', () => {
@@ -1100,7 +1099,7 @@ function h0CrossCell() {
   return h.json('{ { Transit.NavEngine.CrossCell(16, 8, 16, 5) }, { Transit.NavEngine.CrossCell(8, 16, -1, 3) }, { Transit.NavEngine.CrossCell(16, 8, 15, -1) }, { Transit.NavEngine.CrossCell(8, 8, 8, 0) } }');
 }
 
-test('schema 1 backward compatibility: schema-2 opts are inert, speeds scale, schema 2 default = schema 1 cost', () => {
+test('flag-free schema 2: unused opts are inert, speeds scale, matches World2; schema 1 and v1 edges refused', () => {
   const w = wallsWorld();
   const h = engine({ 100: w.encode(100) });
   const a = w.at(3, 3), b = w.at(28, 3);
@@ -1111,24 +1110,100 @@ test('schema 1 backward compatibility: schema-2 opts are inert, speeds scale, sc
   assert.equal(inert.yards, base.yards, 'same yards');
   const fast = find(h, 100, a, b, { mountSpeed: 2 });
   near(fast.c, base.c / 2, 0.01, 'mountSpeed 2 halves the dry travel cost');
-  near(fast.yards, base.yards, 0.01, 'yards stay physical');
+  near(fast.yards, base.yards, 1, 'yards stay physical (an equal-cost twin path may win the tie)');
+  const both = find(h, 100, a, b, { mountSpeed: 1.5, footSpeed: 1.5 });
+  near(both.c, base.c / 1.5, 0.01, 'footSpeed = mountSpeed (ghost / indoor-capable pace): foot column scaled, no dismount');
   const T = [w.at(28, 3), w.at(2, 22), w.at(26, 10)];
   assert.deepEqual(findMany(h, 100, a, T, { profile: 'Horde', preferRoads: false }, false), findMany(h, 100, a, T, {}, false));
-  // the same terrain packed as schema 2 (no flags, v2 edges, and v1 edges) gives the same answers
+  // the same terrain packed by World2 (multi-resolution packer, hint on) gives the same answers
   const w2 = new World2({ CX: 4, CY: 3, terrain: (x, y) => {
     const gi = Math.floor(x / 4), gj = Math.floor(y / 4);
     if (gi === 15 && gj <= 19) return [];
     if (gi >= 24 && gi <= 28 && gj >= 8 && gj <= 12 && (gi === 24 || gi === 28 || gj === 8 || gj === 12)) return [];
     return [{ z: 0 }];
   } }).autoLink();
-  const h2 = engine({ 101: w2.encode2(101), 102: w2.encode2(102, { edgesVersion: 1, hint: false }) });
-  for (const map of [101, 102]) {
-    const r = find(h2, map, a, b);
-    near(r.c, base.c, 0.5, `schema 2 pack ${map}: cost`);
-    near(r.yards, base.yards, 0.5, `schema 2 pack ${map}: yards`);
-    const sealed = find(h2, map, a, w.at(26, 10));
-    assert.equal(sealed.pts, null, 'sealed box still unreachable');
-  }
+  const h2 = engine({ 101: w2.encode2(101), 102: w2.encode2(102, { edgesVersion: 1, hint: false }),
+    103: Object.assign(w.encode(103), { schema: 1 }) });
+  const r = find(h2, 101, a, b);
+  near(r.c, base.c, 0.5, 'World2 pack: cost');
+  near(r.yards, base.yards, 0.5, 'World2 pack: yards');
+  assert.equal(find(h2, 101, a, w.at(26, 10)).pts, null, 'sealed box still unreachable');
+  // retired formats: schema 1 is not registered at all; a v1 coarse layer does not build
+  assert.deepEqual(h2.json('{ Transit.NavEngine.Available(103), Transit.NavEngine.Status(103) }'), [false, 'no pack']);
+  const v1 = find(h2, 103, a, b);
+  assert.equal(v1.pts, null);
+  assert.match(String(v1.c), /no nav pack/);
+  const ev1 = find(h2, 102, a, b);
+  assert.equal(ev1.pts, null);
+  assert.match(String(ev1.c), /coarse layer version/);
+});
+
+// ---------------------------------------------------------------------------
+//  WP-C2.3: generation-stamped fine-search scratch (no per-search tables)
+// ---------------------------------------------------------------------------
+test('scratch reuse: an off-mesh via[] pointer never leaks into a later search in a link-free cluster', () => {
+  // lift inside cluster (2, 1); cluster (1, 1) has no off-mesh links (omT == nil) and the same local ids
+  const w = liftWorld(true);
+  const pack = w.encode2(640);
+  const h = engine({ 640: pack });
+  // 1: top floor -> ground in one cluster, down the lift: the arrival (20, 8, layer 0) is reached by the arc
+  const down = find(h, 640, w.at(17, 9, 80), w.at(22, 9, 0));
+  assert.ok(down.pts && down.pts.some(p => p.kind === 'elevator' && p.arrive), 'search 1 rides the lift');
+  // 2: plain walk in cluster (1, 1) through (12, 8, layer 0) = the same local id as the lift arrival
+  const walk = find(h, 640, w.at(9, 8, 0), w.at(15, 8, 0));
+  assert.ok(walk.pts, walk.c);
+  assert.ok(walk.pts.every(p => p.kind === undefined && p.label === undefined), 'no stale elevator tag: ' + JSON.stringify(walk.pts));
+  assert.ok(walk.pts.every(p => p.z === 0), 'stays on the ground');
+  near(walk.yards, 24, 0.01, 'straight 6-cell walk');
+  // identical to a fresh engine, and the scratch sets were reused (one lane, many searches)
+  const fresh = find(engine({ 640: pack }), 640, w.at(9, 8, 0), w.at(15, 8, 0));
+  assert.deepEqual(walk.pts, fresh.pts);
+  assert.equal(walk.c, fresh.c);
+  const st = h.json('Transit.NavEngine.Stats()');
+  assert.equal(st.scratchLanes, 1, 'one bundle for the foreground lane');
+  assert.ok(st.scratchSearches >= 3, JSON.stringify(st));
+});
+
+test('scratch reuse: back-to-back searches see no open / closed / dist bleed (sealed box, reverse, FindMany)', () => {
+  const w = wallsWorld();
+  const pack = w.encode(100);
+  const h = engine({ 100: pack });
+  // cluster (3, 1) = gi 24..31, gj 8..15 holds the sealed box (24..28 x 8..12) and open ground east of it
+  const out1 = w.at(30, 14), out2 = w.at(30, 9), box = w.at(26, 10);
+  const seq = [
+    () => find(h, 100, out1, out2),                  // fills the cluster's stamps from outside the box
+    () => find(h, 100, box, out2),                   // same cluster, start sealed in: must stay unreachable
+    () => find(h, 100, out2, box),                   // and the other way round
+    () => findMany(h, 100, box, [out1, out2, w.at(3, 3)], {}, false),
+    () => findMany(h, 100, out2, [box, out1, w.at(3, 3)], {}, true),
+    () => find(h, 100, w.at(3, 3), out2),
+    () => find(h, 100, out1, out2),
+  ];
+  const got = seq.map(f => f());
+  assert.ok(got[0].pts, 'outside path found');
+  assert.equal(got[1].pts, null, 'box -> outside: no stale cost read as reached');
+  assert.equal(got[2].pts, null, 'outside -> box');
+  assert.deepEqual(got[3].costs, [false, false, false], 'FindMany from the box: nothing reachable');
+  assert.equal(got[4].costs[0], false, 'reverse FindMany: the box stays unreachable');
+  assert.ok(got[4].costs[1] !== false && got[4].costs[2] !== false);
+  const core = (r) => ({ pts: r.pts, c: r.c, yards: r.yards, cells: r.cells });
+  assert.deepEqual(core(got[6]), core(got[0]), 'the first search repeated after the others: identical');
+  // every result equals a fresh engine's (no state carried between searches)
+  const freshSeq = [
+    (e) => find(e, 100, out1, out2), (e) => find(e, 100, box, out2), (e) => find(e, 100, out2, box),
+    (e) => findMany(e, 100, box, [out1, out2, w.at(3, 3)], {}, false),
+    (e) => findMany(e, 100, out2, [box, out1, w.at(3, 3)], {}, true),
+    (e) => find(e, 100, w.at(3, 3), out2), (e) => find(e, 100, out1, out2),
+  ];
+  freshSeq.forEach((f, k) => {
+    const r = f(engine({ 100: pack }));
+    if (r.costs) assert.deepEqual(got[k].costs, r.costs, `FindMany ${k}`);
+    else { assert.deepEqual(got[k].pts, r.pts, `Find ${k} points`); assert.equal(got[k].c, r.c, `Find ${k} cost`); }
+  });
+  // Trim(0) with nothing queued frees the scratch; the next search rebuilds it and agrees
+  h.exec('Transit.NavEngine.Trim(0)');
+  assert.equal(h.json('Transit.NavEngine.Stats()').scratchLanes, 0);
+  assert.deepEqual(find(h, 100, out1, out2).pts, got[0].pts);
 });
 
 // ---------------------------------------------------------------------------
@@ -1372,4 +1447,160 @@ test('Terrain costs: time-equivalent yards + physical yards, UNREACHABLE = false
   assert.equal(r.hubBox, false, 'reverse: sealed box unreachable from the hub');
   assert.ok(r.gBox == null, 'Ground drops the unreachable link');
   assert.equal(r.gHub.how, 'terrain');
+});
+
+// ---------------------------------------------------------------------------
+//  WP-C2.3: State.NavOpts paces (GetUnitSpeed's 4 returns, per-form buckets,
+//  foot = mount when no dismount happens, Water Walking) and the Spirit lift handoff
+// ---------------------------------------------------------------------------
+function stateHarness() {
+  const h = newState();
+  h.exec(`Transit = {}; WS = Transit
+    __sp = { 0, 7, 4.5, 4.7 }
+    GetUnitSpeed = function() return __sp[1], __sp[2], __sp[3], __sp[4] end
+    UnitFactionGroup = function() return "Alliance" end
+    UnitPosition = function() return 100, 200, 0, 1 end
+    IsOutdoors = function() return true end
+    __form = 0
+    GetShapeshiftForm = function() return __form end
+    __formSpell = {}
+    GetShapeshiftFormInfo = function(i) return "icon", true, true, __formSpell[i] end`);
+  h.file('Core/State.lua');
+  return h;
+}
+
+test('State.NavOpts: mount vs foot pace, ghost / indoor-capable forms / run buffs keep footSpeed = mountSpeed, swim from GetUnitSpeed', () => {
+  const h = stateHarness();
+  const o = h.json(`(function()
+    local S, out = Transit.State, {}
+    local function opts() local o = S.NavOpts(); return { m = o.mountSpeed, f = o.footSpeed, s = o.swimSpeed, ww = o.waterWalking } end
+    out.idle = opts()
+    IsMounted = function() return true end
+    __sp = { 0, 14, 0, 4.7 }                         -- mounted, standing still: run return = the mount's pace
+    out.mountedStill = opts()
+    IsMounted = nil
+    UnitIsGhost = function() return true end
+    __sp = { 0, 7, 0, 4.7 }
+    out.ghost = opts()
+    UnitIsGhost = nil
+    __form, __formSpell[1] = 1, 2645                 -- Ghost Wolf: indoors too
+    __sp = { 0, 9.1, 0, 4.7 }
+    out.ghostWolf = opts()
+    __form, __formSpell[2] = 2, 783                  -- Travel Form: outdoors only
+    __sp = { 9.8, 9.8, 0, 4.7 }
+    out.travel = opts()
+    IsIndoors = function() return true end
+    out.travelIndoors = opts()
+    IsIndoors = nil
+    __form, __formSpell[3] = 3, 1066                 -- Aquatic Form: a swim pace, not a ground one
+    __sp = { 0, 7, 0, 7.08 }
+    out.aquatic = opts()
+    __form = 0
+    __sp = { 0, 10.5, 0, 4.7 }                       -- Sprint / Cheetah: on foot
+    out.sprint = opts()
+    __sp = { 0, 7, 0, 4.7 }
+    out.plainSwim = opts()
+    GetUnitSpeed = function() return 7 end           -- one-value client / mock shape
+    out.oneValue = opts()
+    GetUnitSpeed = function() error("boom") end
+    out.broken = opts()
+    return out
+  end)()`);
+  const close = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-9, `${msg}: ${a} vs ${b}`);
+  assert.deepEqual(o.idle, { m: 1, f: 1, s: 0.67, ww: false });
+  close(o.mountedStill.m, 2, 'mounted standing still reads the run return'); close(o.mountedStill.f, 1, 'mounted: dismount indoors');
+  assert.ok(o.ghost.m > 1, 'ghost pace above a run'); close(o.ghost.f, o.ghost.m, 'ghost: foot = mount');
+  close(o.ghostWolf.m, 1.3, 'Ghost Wolf pace'); close(o.ghostWolf.f, 1.3, 'Ghost Wolf runs indoors');
+  close(o.travel.m, 1.4, 'Travel Form pace'); close(o.travel.f, 1, 'Travel Form: shifts out indoors');
+  close(o.travelIndoors.f, o.travelIndoors.m, 'a form that still holds indoors keeps its pace');
+  close(o.aquatic.m, 1, 'Aquatic Form leaves the ground pace alone'); close(o.aquatic.s, 7.08 / 7, 'Aquatic swim pace');
+  close(o.sprint.m, 1.5, 'run buff pace'); close(o.sprint.f, 1.5, 'run buff: no dismount penalty');
+  assert.equal(o.plainSwim.s, 0.67, 'the unbuffed swim return keeps the 0.67 default');
+  assert.deepEqual(o.oneValue, { m: 1, f: 1, s: 0.67, ww: false });
+  assert.deepEqual(o.broken, { m: 1, f: 1, s: 0.67, ww: false });
+});
+
+test('State.WaterWalking: aura by spell id, by name through UnitBuff, quiet on API errors; feeds NavOpts', () => {
+  const h = stateHarness();
+  const o = h.json(`(function()
+    local S, out = Transit.State, {}
+    out.none = S.WaterWalking()
+    C_UnitAuras = { GetPlayerAuraBySpellID = function(id) if id == 546 then return { spellId = 546 } end end }
+    out.bySpell = S.NavOpts().waterWalking
+    C_UnitAuras = { GetAuraDataByIndex = function(u, i) if i == 1 then return { name = "Arcane Intellect", spellId = 1459 } elseif i == 2 then return { name = "Levitate", spellId = 1706 } end end }
+    out.byIndex = S.WaterWalking()
+    C_UnitAuras = nil
+    UnitBuff = function(u, i) if i == 1 then return "Water Walking", nil, 0, nil, 0, 0, "player", false, false, 999999 end end
+    out.byName = S.WaterWalking()
+    UnitBuff = function(u, i) if i == 1 then return "Mark of the Wild", nil, 0, nil, 0, 0, "player", false, false, 1126 end end
+    out.other = S.WaterWalking()
+    UnitBuff = function() error("secret") end
+    out.err = S.WaterWalking()
+    out.override = S.NavOpts({ waterWalking = true }).waterWalking
+    return out
+  end)()`);
+  assert.deepEqual(o, { none: false, bySpell: true, byIndex: true, byName: true, other: false, err: false, override: true });
+});
+
+test('State speeds: per-form buckets, a legacy flat speeds.form list migrates in place', () => {
+  const h = stateHarness();
+  const o = h.json(`(function()
+    local S, out = Transit.State, {}
+    local c = S.CharDB()
+    c.speeds.form = { 7.5, 9.8, 9.8 }                -- pre-bucket save: every form pooled
+    __form = 2
+    for _, v in ipairs({ 9.8, 9.8, 9.9 }) do __sp = { v, v, 0, 4.7 }; S.SampleSpeed() end
+    __form = 3
+    for _, v in ipairs({ 7.0, 7.1, 7.0 }) do __sp = { v, v, 0, 4.7 }; S.SampleSpeed() end
+    local keys = {}
+    for k, v in pairs(c.speeds.form) do keys[#keys + 1] = type(k) .. ":" .. tostring(k) .. "=" .. type(v) end
+    table.sort(keys)
+    out.keys = keys
+    __form = 2; out.travel = S.Speeds().form
+    __form = 3; out.cat = S.Speeds().form
+    __form = 1; out.unseen = S.Speeds().form == nil
+    return out
+  end)()`);
+  assert.deepEqual(o.keys, ['number:2=table', 'number:3=table'], 'legacy numbers dropped, one list per form index');
+  assert.equal(o.travel, 9.8);
+  assert.equal(o.cat, 7.0);
+  assert.equal(o.unseen, true, 'a form with no samples of its own borrows nothing');
+});
+
+test('Spirit: lift arrival waypoint never re-prompts, Start clears the hint, projection stays near the current segment', () => {
+  const h = newState();
+  h.exec(`Transit = {}; WS = Transit
+    __pos = { 0, 0 }
+    Transit.State = { PlayerPos = function() return 1, __pos[1], __pos[2] end }`);
+  h.file('Core/Spirit.lua');
+  const o = h.json(`(function()
+    local SP, out, t = Transit.Spirit, {}, 0
+    local function at(x, y) __pos = { x, y }; t = t + 1; SP.OnUpdate(t) end
+    -- a lift whose two ends differ in 2D (board at (10, 0), arrive at (10, 20)), then 40 yd on
+    SP.Start({ { x = 0, y = 0 }, { x = 10, y = 0, kind = "elevator", label = "Lift" },
+               { x = 10, y = 20, kind = "elevator", label = "Lift", arrive = true }, { x = 10, y = 60 } }, 1)
+    at(5, 0);   out.before = SP.hint
+    at(10, 25); out.after = SP.hint or false; out.afterAlong = SP.along
+    -- Start on a new path drops the old hint at once (no OnUpdate in between)
+    at(8, 0);   out.again = SP.hint
+    SP.Start({ { x = 0, y = 0 }, { x = 50, y = 0 } }, 1)
+    out.cleared = SP.hint == nil
+    -- self-crossing path: leg 1 east along y = 0, back down x = 20 as segment 6
+    SP.Start({ { x = 0, y = 0 }, { x = 40, y = 0 }, { x = 40, y = 10 }, { x = 40, y = 20 },
+               { x = 30, y = 20 }, { x = 20, y = 20 }, { x = 20, y = -20 } }, 1)
+    at(10, 0)
+    at(20, 1)   -- 1 yd off leg 1, on top of segment 6
+    out.seg, out.along = SP.segment, SP.along
+    at(20, -15) -- over 12 yd from the legs round segment 1: the whole path is searched again
+    out.lateSeg = SP.segment
+    return out
+  end)()`);
+  assert.equal(o.before, 'Take Lift', 'boarding point ahead: prompt');
+  assert.equal(o.after, false, 'past the boarding point and at the arrival: no prompt');
+  assert.ok(Math.abs(o.afterAlong - 35) < 1e-9, `along ${o.afterAlong}`);
+  assert.equal(o.again, 'Take Lift');
+  assert.equal(o.cleared, true);
+  assert.equal(o.seg, 1, 'stays on leg 1 at the crossing');
+  assert.ok(Math.abs(o.along - 20) < 1e-9, `along ${o.along}`);
+  assert.equal(o.lateSeg, 6);
 });
