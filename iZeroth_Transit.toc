@@ -37,6 +37,8 @@ Core\Corpse.lua
 Core\Friends.lua
 UI\Kit.lua
 UI\Catalog.lua
+UI\Surface.lua
+UI\RouteModel.lua
 UI\Palette.lua
 UI\RouteSheet.lua
 UI\Friends.lua

@@ -81,31 +81,36 @@ Ph.RegisterApp({
         content.measure = transitHeight
         content.SetContentHeight(Ph.SH)
         transit.content = content
-        WS.Palette.Host({ parent = content, width = Ph.SW, active = Ph.ModeOn,
+        -- the search, the route and Find a friend share one page: each surface (UI/Surface.lua)
+        -- gets the same typed host contract { parent, width, active, onShow, onBack, onEscape, onLayout, onToggle }
+        local function host(h)
+            h.parent, h.width, h.active = content, Ph.SW, Ph.ModeOn
+            return h
+        end
+        local function backToSearch(close)
+            return function()
+                close()
+                WS.Palette.Open()
+                content.Reset()
+            end
+        end
+        WS.Palette.Surface:Host(host({
             onShow = function() Ph.Show("transit"); Ph.SyncBack() end,
             onEscape = function() Ph.Home() end,
             onToggle = function()
                 if Ph.IsShown() and Ph.App() == "transit" then Ph.Hide() else Ph.Open("transit") end
-            end })
-        WS.RouteSheet.Host({ parent = content, width = Ph.SW, active = Ph.ModeOn,
+            end }))
+        WS.RouteSheet.Surface:Host(host({
             onShow = function() Ph.Show("transit"); Ph.SyncBack() end,
             onLayout = function(h)
                 content.SetContentHeight(h)
                 content.Scroll(0)
             end,
-            onBack = function()
-                WS.RouteSheet.Close()
-                WS.Palette.Open()
-                content.Reset()
-            end })
+            onBack = backToSearch(function() WS.RouteSheet.Close() end) }))
         if WS.FriendsUI then
-            WS.FriendsUI.Host({ parent = content, width = Ph.SW, active = Ph.ModeOn,
+            WS.FriendsUI.Surface:Host(host({
                 onShow = function() Ph.Show("transit") end,
-                onBack = function()
-                    WS.FriendsUI.Close()
-                    WS.Palette.Open()
-                    content.Reset()
-                end })
+                onBack = backToSearch(function() WS.FriendsUI.Close() end) }))
         end
     end,
     OnShow = function() if transit.content then transit.content.Reset() end end,
@@ -272,8 +277,8 @@ end
 -------------------------------------------------------------------------------
 Ph.OnMode(function(on)
     if on then Ph.EnsureApp("transit") end
-    WS.Palette.Sync(); WS.RouteSheet.Sync()
-    if WS.FriendsUI then WS.FriendsUI.Sync() end
+    WS.Palette.Surface:Sync(); WS.RouteSheet.Surface:Sync()
+    if WS.FriendsUI then WS.FriendsUI.Surface:Sync() end
 end)
 
 -- Friend location request notifications, Dynamic Island pill, and badge
