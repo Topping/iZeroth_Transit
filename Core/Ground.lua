@@ -63,7 +63,6 @@ local function makeGround(graph, params)
     end
     G.regionOf = regionOf
     function G.region(side, p) local r = regionOf(side, p); if r then return "r" .. r.id end; return "m" .. p.map end
-    -- the optional anchor argument is accepted for the router's call sites and ignored
     function G.yards(side, a, b)
         if a.map ~= b.map then return nil end
         local ra, rb = regionOf(side, a), regionOf(side, b)
@@ -81,12 +80,6 @@ local function makeGround(graph, params)
             end
         end
         return { yards = straight * detour, how = "nonet", straight = straight }
-    end
-    -- no net, so no hub is "off the net": every ground link is kept
-    function G.hubLinkOk() return true end
-    -- polyline {{x,y},...} a -> b
-    function G.path(side, a, b)
-        return { { x = a.x, y = a.y }, { x = b.x, y = b.y } }
     end
     return G
 end

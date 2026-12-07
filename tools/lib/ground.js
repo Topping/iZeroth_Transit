@@ -1,21 +1,22 @@
 'use strict';
-// ground.js - walking/riding distance between two points on one map, shared by build-data.js (hub matrix)
-// and router.js (origin/destination/hearth/teleport attachments), so both use the same rules.
+// ground.js - walking/riding distance between two points on one map, shared by build-data.js (hub matrix),
+// hub-matrix.js and router.js (origin/destination/hearth/teleport attachments). Core/Ground.lua mirrors it.
 //
-//   makeGround(unused, regions, params) -> { region(side, p), regionOf(side, p), yards(side, a, b), path(side, a, b) }
+//   makeGround(regions, params) -> { region(side, p), regionOf(side, p), yards(side, a, b) }
 //
 // regions: graph.regions: [{id, map, x0, x1, y0, y1, faction?}] - places the ground cannot leave
 //          (Teldrassil top, Rut'theran Village, Sardor Isle for the Alliance), from tools/data/world-facts.json.
-// params:  { detour = 1.3, terrain?(a, b) -> yards | null }
+// params:  { detour = 1.3, terrain?(a, b) -> yards | [yards, physical] | false | null }
 // Points: {map, x, y} in the UnitPosition frame.
 //
 // yards() rules, in order:
-//   different map or different region -> null (no ground way)
-//   params.terrain(a, b) gives yards  -> those yards                  (how: 'terrain')
-//   otherwise                         -> straight line x detour       (how: 'nonet')
-// path() is the polyline {a, b}.
+//   different map or different region   -> null (no ground way)
+//   params.terrain(a, b) === false       -> null (the terrain search proved b unreachable on foot)
+//   params.terrain(a, b) gives yards     -> those yards (+ physical yards when given)   (how: 'terrain')
+//   otherwise                            -> straight line x detour                       (how: 'nonet')
+// `yards` weighs the search (time-equivalent over terrain); `physical` is what legs show (defaults to yards).
 
-function makeGround(_unused, regions, params) {
+function makeGround(regions, params) {
   const detour = (params && params.detour) || 1.3;
   const terrain = params && params.terrain;
   function regionOf(side, p) {
@@ -33,15 +34,14 @@ function makeGround(_unused, regions, params) {
     if ((ra ? ra.id : null) !== (rb ? rb.id : null)) return null;
     const straight = Math.hypot(a.x - b.x, a.y - b.y);
     if (terrain) {
-      const ty = terrain(a, b);
-      if (ty) return { yards: ty, how: 'terrain', straight };
+      let ty = terrain(a, b), phys;
+      if (Array.isArray(ty)) [ty, phys] = ty;
+      if (ty === false) return null;
+      if (typeof ty === 'number') return { yards: ty, physical: typeof phys === 'number' ? phys : ty, how: 'terrain', straight };
     }
     return { yards: straight * detour, how: 'nonet', straight };
   }
-  function path(side, a, b) { return [{ x: a.x, y: a.y }, { x: b.x, y: b.y }]; }
-  // no net, so no hub that is "off the net": every ground link is kept (router.js still calls this)
-  function hubLinkOk() { return true; }
-  return { region: regionKey, regionOf, yards, path, hubLinkOk };
+  return { region: regionKey, regionOf, yards };
 }
 
 module.exports = { makeGround };

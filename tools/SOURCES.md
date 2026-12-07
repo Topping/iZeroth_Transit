@@ -32,7 +32,7 @@ refers to game data.
 | File | Contents |
 |---|---|
 | `tools/data/world-facts.json` | ground regions (`regions`), portal and inn hubs, and the world-facts used to place them |
-| `tools/data/teleports.json` | class teleport and portal spells (spell id, class, faction, level, cast time) and their landing points; landing points marked `approx: true` are unverified and should be replaced with in-game readings |
+| `tools/data/teleports.json` | class teleport and portal spells (spell id, class, faction, level, cast time) and their landing points; a row marked `approx: true` (today only the Dalaran dock fallback) has an unverified landing point, and only those rows carry `approx` into `Data/Graph.lua` |
 | `tools/data/transport-ids.json` | ids that select the boat, zeppelin and tram entries from the DB2 tables (`tools/lib/transports.js`) |
 | `tools/data/flight-times.json` | own flight-time measurements, keyed per direct hop; empty by default, so every hop uses the DB2 yards estimate |
 
@@ -40,13 +40,17 @@ refers to game data.
 
 | Path | Role |
 |---|---|
-| `tools/build-data.js` | the build: reads `tools/data/db2/` and `tools/data/*.json`, writes `Data/Graph.lua`, `Data/Routes.lua`, `Data/Zones.lua`, `Data/SelfTest.lua`, and the intermediate `tools/out/graph.json`, `tools/out/walknet.json` |
+| `tools/build-data.js` | the build: reads `tools/data/db2/` and `tools/data/*.json`, writes `Data/Graph.lua`, `Data/Routes.lua`, `Data/Zones.lua`, `Data/SelfTest.lua`, and the intermediate `tools/out/graph.json`, `tools/out/walknet.json` (zone rectangles only; there is no baked walk net) |
 | `tools/lib/transports.js` | boats, zeppelins and the Deeprun Tram from `TaxiPath`, `TaxiPathNode`, `TransportAnimation`, `AreaTrigger` (writes `Data/Routes.lua`) |
 | `tools/lib/flights.js` | direct flight hops from `TaxiNodes`, `TaxiPath`, `TaxiPathNode` (writes `Data/FlightPaths.lua`) |
 | `tools/lib/zones.js` | zone rectangles from `UiMap` and `UiMapAssignment` (writes `Data/Zones.lua`) |
 
 Supporting modules in `tools/lib/` (`db2.js`, `heap.js`, `ground.js`, `router.js`, `lua-emit.js`,
-`luasv.js`, `selftest-cases.js`) are our own code and contain no external data.
+`luasv.js`, `selftest-cases.js`) are our own code and contain no external data. `tools/lib/router.js` +
+`ground.js` are the JS reference planner: a differential oracle for `Core/Router.lua` + `Core/Ground.lua`
+(same rules, `ctx.bans`, split tickets and `noAlternatives`; `tools/test/router.test.js` and `lua-run.test.js`
+hold them to the same answers) and the generator of `Data/SelfTest.lua`. `tools/lib/heap.js` is the one JS
+binary heap (planner and nav tools; `popNode()` pops without allocating).
 
 ## 4. Clean-room navmesh pipeline
 
@@ -55,9 +59,10 @@ packed into our own format; the shipped data is our output, not a third-party du
 
 | Path | Role |
 |---|---|
-| `tools/nav/extract/` | extraction from the client with TrinityCore's extractors and `mmaps_generator`, built with `trinitycore-wowf.patch` (the `Map.db2` layout fix and the agent-size settings for this client). `config.json` records the effective values and the command line. Extracted output lives outside the repository and is never committed. |
-| `tools/nav/pack/` | our offline packer (`cellSize = 5.0 yd`): converts the `.mmtile` navmesh into `b64zlib` HPA* packs for Maps `0` (Eastern Kingdoms), `1` (Kalimdor) and `2991` (Zephras Isle). The packs ship as the LoadOnDemand addons `iZeroth_Transit_Nav_EK`, `iZeroth_Transit_Nav_Kalimdor` and `iZeroth_Transit_Nav_Zephras` (MIT). |
-| `tools/nav/hub-matrix.js` | terrain-true hub-to-hub walking yards from the packs, written to `tools/out/hub-walk.json`; used by `tools/build-data.js` for the walk matrix of maps `0`, `1` and `2991` |
+| `tools/nav/bake.sh` | the reproducible bake, end to end: `check extract vmaps roads mmaps pack` for maps `0`, `1`, `2991`. Environment only, no machine paths: `WOW` (client), `TC_BIN` (TrinityCore tools), `TRANSIT_EXTRACT_OUT` (scratch output outside the repo), optional `TRANSIT_ROADS`, `TC_SRC` (verifies the patch is applied), `WOW_DB2_DIR`. |
+| `tools/nav/extract/` | extraction from the client with TrinityCore (master `358d514239ff`) extractors and `mmaps_generator`, built with `trinitycore-wowf.patch` (the `Map.db2` layout fix, agent height / radius / climb 2.0 / 0.6 / 1.0 yd and the indoor area `12`). `config.json` records the effective values and the command line. `probe.py` (`probe.py indoors`) and `roads/probe-roads.py` are extract-level checks. `roads/` builds and runs the `.road` mask extractor (road textures of the client terrain; WDT ids from `Map.csv`). Extracted output lives outside the repository and is never committed. |
+| `tools/nav/pack/` | our offline packer: converts the `.mmtile` navmesh into schema 2 `b64zlib` HPA* packs for Maps `0` (Eastern Kingdoms), `1` (Kalimdor) and `2991` (Zephras Isle) - adaptive per-cluster `clusterN` around `cellSize = 5` yd, `clusterSize = 1066.66666` yd (`--preset continent`), span flags (road, indoors, hostile, drop landing), off-mesh lifts from `tools/data/nav-zones.json`, coarse edges v2. `--schema 2` refuses to run without road tiles (`--roads <dir>`, or `--roads none`); a road directory that cannot be opened is an error. The packs ship as the LoadOnDemand addons `iZeroth_Transit_Nav_EK`, `iZeroth_Transit_Nav_Kalimdor` and `iZeroth_Transit_Nav_Zephras` (MIT). `pack/cost.js` mirrors `Core/NavEngine.lua` `profileOf` (checked class by class in `tools/test/nav-pack.test.js`); `pack/reader.js` reads emitted packs back for the tools. |
+| `tools/nav/hub-matrix.js` | terrain-true hub-to-hub walking yards from the packs (read with `pack/reader.js`), written to `tools/out/hub-walk.json`; used by `tools/build-data.js` for the walk matrix of maps `0`, `1` and `2991` |
 
 ## 5. Derived values (no external source)
 
@@ -76,7 +81,11 @@ generated; do not edit them by hand. `tools/out/` and `tools/data/db2/` are giti
 
 ## 7. Rebuilding
 
+Dev dependencies live in the root `package.json` (`npm ci` installs `fengari` into `./node_modules`).
+
 ```bash
-npm run build:data       # rebuild Data/*.lua from tools/data/db2/ and tools/data/*.json
+npm run build:data             # rebuild Data/*.lua from tools/data/db2/ and tools/data/*.json
+WOW=... TC_BIN=... TRANSIT_EXTRACT_OUT=... tools/nav/bake.sh   # re-bake the three nav packs from the client
 node tools/nav/hub-matrix.js   # refresh tools/out/hub-walk.json from the nav packs
+npm run build:data             # again, to fold the terrain-true walk matrix into Data/Graph.lua
 ```

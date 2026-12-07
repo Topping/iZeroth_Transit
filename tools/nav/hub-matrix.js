@@ -1,8 +1,8 @@
 'use strict';
 // hub-matrix.js - WP-3E: terrain-true hub-to-hub walking yards from our clean-room nav packs.
 //   node tools/nav/hub-matrix.js [--graph tools/out/graph.json] [--out tools/out/hub-walk.json] [--spot 5] [--report file]
-// Native Node port of Core/NavEngine.lua's FindMany (HPA*): reads the packs' Map<id>.lua / Regions_*.lua
-// text directly, zlib-inflates the coarse portal/edge graph and fine regions, then for every hub runs
+// Native Node port of Core/NavEngine.lua's FindMany (HPA*): reads the packs through pack/reader.js, takes the step
+// costs from pack/cost.js makeProfile (NavEngine profileOf), then for every hub runs
 //   fine Dijkstra in its cluster -> coarse portal Dijkstra -> fine Dijkstra in each target cluster.
 // Output (Contract 4D): walk[map] = [[from, to, yardsAlliance, yardsHorde]]; -1 = no way / > walkMaxYards /
 // different region bucket for that faction. Yards are walked yards (job.yards of NavEngine.FindMany).
@@ -11,8 +11,11 @@
 
 const fs = require('fs');
 const path = require('path');
-const zlib = require('zlib');
 const { makeGround } = require('../lib/ground');
+const { Heap } = require('../lib/heap');
+const { readPackDir, decodeCoarse, decodeRegion } = require('./pack/reader');
+const { makeProfile, EF } = require('./pack/cost');
+const { crossAxis } = require('./pack/grid');
 
 const ROOT = path.join(__dirname, '..', '..');
 const PACKS = { 0: 'iZeroth_Transit_Nav_EK', 1: 'iZeroth_Transit_Nav_Kalimdor', 2991: 'iZeroth_Transit_Nav_Zephras' };
@@ -23,74 +26,22 @@ const OUT = path.resolve(ROOT, arg('--out', 'tools/out/hub-walk.json'));
 const SPOT = Number(arg('--spot', 5));
 const REPORT = arg('--report', null);
 
-const SQRT2 = Math.SQRT2, DIAG = SQRT2 - 1;
+const SQRT2 = Math.SQRT2;
 const DX = [1, 1, 0, -1, -1, -1, 0, 1], DY = [0, 1, 1, 1, 0, -1, -1, -1];
 
-// ------------------------------------------------------------------ heap
-class Heap {
-  constructor() { this.k = []; this.v = []; }
-  get size() { return this.k.length; }
-  push(key, val) {
-    const K = this.k, V = this.v; let i = K.length; K.push(key); V.push(val);
-    while (i > 0) { const p = (i - 1) >> 1; if (K[p] <= key) break; K[i] = K[p]; V[i] = V[p]; i = p; }
-    K[i] = key; V[i] = val;
-  }
-  pop() {
-    const K = this.k, V = this.v, rk = K[0], rv = V[0], lk = K.pop(), lv = V.pop(), n = K.length;
-    if (n) {
-      let i = 0;
-      for (;;) {
-        let c = 2 * i + 1; if (c >= n) break;
-        if (c + 1 < n && K[c + 1] < K[c]) c++;
-        if (K[c] >= lk) break;
-        K[i] = K[c]; V[i] = V[c]; i = c;
-      }
-      K[i] = lk; V[i] = lv;
-    }
-    return [rk, rv];
-  }
-}
-
-// ------------------------------------------------------------------ pack loading (schema 1 and 2)
-const num = (txt, name) => { const m = new RegExp('(?:^|[\\s,{])' + name + '\\s*=\\s*(-?[0-9.eE+-]+)').exec(txt); return m ? Number(m[1]) : undefined; };
-const inflate = (s) => zlib.inflateSync(Buffer.from(s, 'base64'));
-const F_ROAD = 1, F_INDOORS = 2, F_HOSTILE_A = 4, F_HOSTILE_H = 8;
-const EF_HOSTILE_A = 2, EF_HOSTILE_H = 4;
-const HOSTILE_PENALTY = 6, SWIM_SPEED = 0.67;
-
-function crossAxis(c, n, nb) {
-  if (c < 0) return nb - 1;
-  if (c >= n) return 0;
-  if (n === nb) return c;
-  const v = Math.floor((c + 0.5) * nb / n);
-  return v < 0 ? 0 : v > nb - 1 ? nb - 1 : v;
-}
-
+// ------------------------------------------------------------------ pack loading (schema 2, via pack/reader.js)
 function loadPack(addon, mapId) {
-  const dir = path.join(ROOT, addon);
-  const head = fs.readFileSync(path.join(dir, `Map${mapId}.lua`), 'latin1');
-  if (!/encoding\s*=\s*"b64zlib"/.test(head)) throw new Error(addon + ': only b64zlib packs are supported');
-  const schema = num(head, 'schema');
-  if (schema !== 2) throw new Error(addon + ': hub-matrix needs a schema 2 pack (got ' + schema + ')');
-  const portals = /portals\s*=\s*"([^"]+)"/.exec(head)[1], edges = /edges\s*=\s*"([^"]+)"/.exec(head)[1];
-  const size = num(head, 'clusterSize'), want = num(head, 'cellSize');
-  const n = Math.max(1, Math.round(size / want));
+  const pk = readPackDir(path.join(ROOT, addon), mapId);
+  if (pk.encoding !== 'b64zlib') throw new Error(addon + ': only b64zlib packs are supported');
+  if (pk.schema !== 2) throw new Error(addon + ': hub-matrix needs a schema 2 pack (got ' + pk.schema + ')');
+  const size = pk.clusterSize, n = Math.max(1, Math.round(size / pk.cellSize));
   const P = {
-    map: mapId, n, size, ox: num(head, 'originX') ?? -32 * 533.33333, oy: num(head, 'originY') ?? -32 * 533.33333,
-    waterCost: num(head, 'waterCost') ?? 1, climb: num(head, 'climbCost') ?? 1,
-    maxDown: num(head, 'maxStepDown') ?? 6, roadDiscount: num(head, 'roadDiscount') ?? 0.9,
+    pk, map: mapId, n, size, ox: pk.originX ?? -32 * 533.33333, oy: pk.originY ?? -32 * 533.33333,
     raw: new Map(), live: new Map(), cN: new Map(), prof: {},
   };
-  const cn = /clusterN\s*=\s*\{([^}]*)\}/.exec(head);
-  if (cn) { const re = /\["(-?\d+:-?\d+)"\]\s*=\s*(\d+)/g; let m; while ((m = re.exec(cn[1]))) P.cN.set(m[1], +m[2]); }
-  for (const f of fs.readdirSync(dir)) {
-    if (!/^Regions_\d+\.lua$/.test(f)) continue;
-    const re = /R\["(-?\d+):(-?\d+)"\]\s*=\s*"([^"]*)"/g; const txt = fs.readFileSync(path.join(dir, f), 'latin1'); let m;
-    while ((m = re.exec(txt))) P.raw.set(+m[1] + ':' + +m[2], m[3]);
-  }
-  const ps = inflate(portals), es = inflate(edges);
-  if (ps[0] !== 1 || es[0] !== 2) throw new Error(addon + ': coarse layer version (need portals v1, edges v2)');
-  const np0 = ps.readUIntLE(1, 3), ne0 = es.readUIntLE(1, 3);
+  for (const [k, v] of Object.entries(pk.clusterN)) P.cN.set(k, v);
+  for (const [k, v] of Object.entries(pk.regions)) { const [cx, cy] = k.split(':').map(Number); P.raw.set(cx + ':' + cy, v); }
+  const { portals: cp, edges: ce } = decodeCoarse(pk);
   P.pCx = []; P.pCy = []; P.pI = []; P.pJ = []; P.pL = []; P.pKey = []; P.pLid = []; P.cports = new Map(); P.cpos = new Map();
   const addPortal = (cx, cy, i, j, l) => {
     const k = P.pCx.length, key = cx + ':' + cy;
@@ -99,39 +50,27 @@ function loadPack(addon, mapId) {
     list.push(k); P.cpos.get(key).set((j * 65536 + i) * 16 + l, k);
     return k;
   };
-  for (let k = 0; k < np0; k++) {
-    const o = 4 + k * 9;
-    addPortal(ps.readInt16LE(o), ps.readInt16LE(o + 2), ps.readUInt16LE(o + 4), ps.readUInt16LE(o + 6), ps[o + 8]);
-  }
-  const eF = [], eT = [], eC = [], eY = [], eH = [], eFl = [], eArc = [];
-  for (let e = 0; e < ne0; e++) {
-    const o = 4 + e * 28;
-    eF.push(es.readUIntLE(o, 3)); eT.push(es.readUIntLE(o + 3, 3));
-    eC.push(es.readUIntLE(o + 6, 3) / 4); eY.push(es.readUIntLE(o + 15, 3) / 4);
-    eH.push(es.readUIntLE(o + 24, 3) / 4); eFl.push(es[o + 27]); eArc.push(-1);
-  }
+  for (let k = 0; k < cp.cx.length; k++) addPortal(cp.cx[k], cp.cy[k], cp.i[k], cp.j[k], cp.l[k]);
+  const eF = Array.from(ce.from), eT = Array.from(ce.to), eC = Array.from(ce.c[0]), eY = Array.from(ce.y[0]);
+  const eH = Array.from(ce.host), eFl = Array.from(ce.fl), eArc = eF.map(() => -1);
   // off-mesh links: each direction is an arc + a coarse edge (NavEngine.buildPack)
+  // row: { cxA, cyA, iA, jA, lA, xA, yA, zA, cxB, cyB, iB, jB, lB, xB, yB, zB, cost, yards, bidir, kind, name }
   P.aCost = []; P.aYd = []; P.aKind = []; P.aFrom = []; P.aTo = []; P.omOut = new Map(); P.omRatio = Infinity;
-  const ob = /offmesh\s*=\s*\{([\s\S]*?)\n  \},/.exec(head);
-  if (ob) {
-    const lre = /\{([^{}]+)\}/g; let lm;
-    while ((lm = lre.exec(ob[1]))) {
-      const f = lm[1].split(',').map(s => s.trim());
-      const v = f.slice(0, 18).map(Number);
-      if (v.length < 18 || v.some(Number.isNaN)) continue;
-      const bidir = f[18] === 'true', kind = Number(f[19]) || 1;
-      const ends = [0, 1].map(side => {
-        const b = side * 8, cx = v[b], cy = v[b + 1], i = v[b + 2], j = v[b + 3], l = v[b + 4], key = cx + ':' + cy;
-        const k = P.cpos.get(key) && P.cpos.get(key).get((j * 65536 + i) * 16 + l);
-        return k !== undefined ? k : addPortal(cx, cy, i, j, l);
-      });
-      const hd = Math.hypot(v[13] - v[5], v[14] - v[6]);
-      const dir = bidir ? [[ends[0], ends[1]], [ends[1], ends[0]]] : [[ends[0], ends[1]]];
-      for (const [fk, tk] of dir) {
-        const a = P.aCost.length; P.aCost.push(v[16]); P.aYd.push(v[17]); P.aKind.push(kind); P.aFrom.push(fk); P.aTo.push(tk);
-        if (hd > 0.5 && v[16] / hd < P.omRatio) P.omRatio = v[16] / hd;
-        eF.push(fk); eT.push(tk); eC.push(v[16]); eY.push(v[17]); eH.push(0); eFl.push(0); eArc.push(a);
-      }
+  for (const row of pk.offmesh) {
+    const v = row.slice(0, 18).map(Number);
+    if (v.length < 18 || v.some(Number.isNaN)) continue;
+    const bidir = row[18] === true, kind = Number(row[19]) || 1;
+    const ends = [0, 1].map(side => {
+      const b = side * 8, cx = v[b], cy = v[b + 1], i = v[b + 2], j = v[b + 3], l = v[b + 4], key = cx + ':' + cy;
+      const k = P.cpos.get(key) && P.cpos.get(key).get((j * 65536 + i) * 16 + l);
+      return k !== undefined ? k : addPortal(cx, cy, i, j, l);
+    });
+    const hd = Math.hypot(v[13] - v[5], v[14] - v[6]);
+    const dir = bidir ? [[ends[0], ends[1]], [ends[1], ends[0]]] : [[ends[0], ends[1]]];
+    for (const [fk, tk] of dir) {
+      const a = P.aCost.length; P.aCost.push(v[16]); P.aYd.push(v[17]); P.aKind.push(kind); P.aFrom.push(fk); P.aTo.push(tk);
+      if (hd > 0.5 && v[16] / hd < P.omRatio) P.omRatio = v[16] / hd;
+      eF.push(fk); eT.push(tk); eC.push(v[16]); eY.push(v[17]); eH.push(0); eFl.push(0); eArc.push(a);
     }
   }
   const np = P.pCx.length, ne = eF.length;
@@ -149,14 +88,8 @@ function region(P, cx, cy) {
   const key = cx + ':' + cy;
   let r = P.live.get(key);
   if (r !== undefined) return r;
-  const raw = P.raw.get(key); r = null;
-  if (raw) {
-    const s = inflate(raw);
-    if (s.length >= 8 && s[0] === 1) {
-      const n = s.readUInt16LE(1);
-      if (n >= 1) r = { s, n, cs: P.size / n, base: 8 + n * n * 4 };
-    }
-  }
+  r = decodeRegion(P.raw.get(key));
+  if (r) r.cs = P.size / r.n;
   P.live.set(key, r);
   return r;
 }
@@ -187,22 +120,13 @@ function omOut(P, key) {
   return m;
 }
 
-// ------------------------------------------------------------------ cost profile (NavEngine.profileOf, defaults)
-// profile 'Alliance' | 'Horde', preferRoads, allowDrops, mountSpeed = footSpeed = 1, swimSpeed 0.67, hostilePenalty 6
+// ------------------------------------------------------------------ cost profile (cost.js makeProfile = NavEngine profileOf)
+// profile 'Alliance' | 'Horde', preferRoads, allowDrops, default speeds (mount = foot = 1, swim 0.67), hostilePenalty 6
 function profileOf(P, faction) {
   let pf = P.prof[faction];
   if (pf) return pf;
-  const hostBit = faction === 'Alliance' ? F_HOSTILE_A : F_HOSTILE_H;
-  const swimMul = P.waterCost / SWIM_SPEED, mul = new Float64Array(1024);
-  for (let surf = 1; surf <= 3; surf++) for (let fl = 0; fl < 256; fl++) {
-    const indoor = surf !== 2 && (fl & F_INDOORS) !== 0;
-    let base;
-    if (surf === 2) base = swimMul;
-    else { base = 1; if (!indoor && (fl & F_ROAD)) base *= P.roadDiscount; }
-    if (fl & hostBit) base *= HOSTILE_PENALTY;
-    mul[surf * 256 + fl] = base;
-  }
-  pf = P.prof[faction] = { mul, hostEdge: faction === 'Alliance' ? EF_HOSTILE_A : EF_HOSTILE_H, hxs: HOSTILE_PENALTY - 1 };
+  const mp = makeProfile(P.pk, { profile: faction, preferRoads: true, allowDrops: true });
+  pf = P.prof[faction] = { mul: mp.mul, cmul: mp.cmul, hostEdge: faction === 'Alliance' ? EF.HOSTILE_A : EF.HOSTILE_H, hxs: (mp.hp - 1) / mp.m };
   return pf;
 }
 
@@ -251,7 +175,7 @@ function fineSearch(P, pf, cx, cy, seedId, seedCost, seedYards, want, wantCount)
   const { dist, yd, seen, closed } = sc;
   const view = { has: (id) => seen[id] === gen, get: (id) => dist[id], yds: (id) => yd[id] };
   if (!r) return { dist: { has: () => false }, yd: view };
-  const { s, base, n, cs } = r, climb = P.climb, mul = pf.mul, h = new Heap();
+  const { s, base, n, cs } = r, mul = pf.mul, cmul = pf.cmul, h = new Heap();
   const key = cx + ':' + cy, om = omOut(P, key);
   for (let k = 0; k < seedId.length; k++) {
     const id = seedId[k], c = seedCost[k];
@@ -259,7 +183,7 @@ function fineSearch(P, pf, cx, cy, seedId, seedCost, seedYards, want, wantCount)
   }
   let settled = 0;
   while (h.size) {
-    const id = h.pop()[1];
+    const id = h.popNode();
     if (closed[id] === gen) continue;
     closed[id] = gen;
     if (want && want.has(id)) { if (++settled >= wantCount) break; }
@@ -280,8 +204,9 @@ function fineSearch(P, pf, cx, cy, seedId, seedCost, seedYards, want, wantCount)
       const nid = nc * 16 + nl;
       if (closed[nid] === gen) continue;
       const hz = (d & 1) ? cs * SQRT2 : cs, dz = s.readInt16LE(o2) / 4 - z, len = Math.sqrt(hz * hz + dz * dz);
-      let cost = len * mul[surf * 256 + s[o2 + 3]];
-      if (dz > 0) cost += dz * climb; // cmul = climbCost / mountSpeed(1) = climbCost
+      const cls = surf * 256 + s[o2 + 3];
+      let cost = len * mul[cls];
+      if (dz > 0) cost += dz * cmul[cls];
       const ng = g + cost;
       if (seen[nid] !== gen || ng < dist[nid]) { seen[nid] = gen; dist[nid] = ng; yd[nid] = y + len; h.push(ng, nid); }
     }
@@ -304,7 +229,7 @@ function coarseSearch(P, pf, seeds, seedCost, seedYards, want, wantCount) {
   }
   let settled = 0;
   while (h.size) {
-    const p = h.pop()[1];
+    const p = h.popNode();
     if (closed.has(p)) continue;
     closed.add(p);
     if (want.has(p) && ++settled >= wantCount) break;
@@ -360,7 +285,7 @@ function main() {
   const t0 = Date.now();
   const graph = JSON.parse(fs.readFileSync(GRAPH, 'utf8'));
   const walkMax = graph.meta.walkMaxYards, build = graph.meta.db2Build;
-  const ground = makeGround(null, graph.regions, { detour: 1 });
+  const ground = makeGround(graph.regions, { detour: 1 });
   const stats = { build, walkMaxYards: walkMax, maps: {}, spot: [] };
   const walk = {}, packs = {}, samples = [];
   const FACTIONS = [[1, 'Alliance'], [2, 'Horde']];

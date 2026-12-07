@@ -23,12 +23,17 @@
 ## 3. Shared-File Lockout & Clean-Room Hygiene
 
 - **Wave-boundary files (do not edit mid-wave across parallel workers):** `iZeroth_Transit.toc`, generated `Data/*.lua` (`Graph.lua`, `Routes.lua`, `Zones.lua`, `SelfTest.lua`), and shared integration glue in `tools/build-data.js`. Keep new offline compilers modular in `tools/lib/*.js` and `tools/nav/*`, converging only at wave joins (`WP-1/2-INT`, `WP-3E`, `WP-3F`).
-- **DB2 data via `wago-tools` MCP:** Never `curl`/`wget` or ask the user to download DB2 CSVs manually; pin an exact `wowf` `1.60.1.*` build, store CSVs in gitignored `tools/data/db2/`, and query large tables via `wago_query_db2`.
-- **Clean-room boundary:** Zero third-party addon code or baked data dumps. Runtime interop with external addons is permitted **only** inside isolated read-only adapters under `Core/Adapters/` (`QuestiePOI.lua`, `TripviewClockSync.lua`), with zero `OptionalDeps`.
+- **DB2 data via `wago-tools` MCP:** Never `curl`/`wget` or ask the user to download DB2 CSVs manually; pin the exact `wowf` build `1.60.1.71309` (every `Data/*.lua` and nav pack header carries it), store CSVs in gitignored `tools/data/db2/` (or point `WOW_DB2_DIR` at them), and query large tables via `wago_query_db2`.
+- **Clean-room boundary:** Zero third-party addon code or baked data dumps. Runtime interop with external addons is permitted **only** inside isolated read-only adapters under `Core/Adapters/` (`QuestiePOI.lua`, `TripviewClockSync.lua`). No third-party addon names in runtime code, TOCs or `README.md` (CI clean-room gate).
+- **Standalone first (D1-B):** Transit runs without iZeroth (floating panels, own `Media/`). The only `OptionalDeps` is the first-party `iZeroth` phone; the only hard dependency is `iZeroth_Transit`, and only from the `iZeroth_Transit_Nav_*` pack TOCs (CI enforces this ACL).
 - **Lua 5.1 compatibility:** All addon `.lua` files must parse cleanly with `luac5.1 -p` and preserve `WS.Nav` ownership in `Core/Main.lua` (navmesh router is `Core/NavEngine.lua` / `WS.NavEngine`).
+- **Nav packs are schema 2 only:** `Core/NavEngine.lua` registers schema 2 packs (adaptive `clusterN`, span flags, off-mesh, coarse edges v2); the packer's `--schema 1` output is refused. Re-bake with `tools/nav/bake.sh` (env `WOW`, `TC_BIN`, `TRANSIT_EXTRACT_OUT`, optional `TRANSIT_ROADS`); never hardcode machine paths in `tools/` (`grep -rn '/home/' tools/` must stay empty outside wave-owned legacy tests).
+- **JS oracle (D6-A):** keep `tools/lib/router.js` (+ `ground.js`, `heap.js`) in lockstep with `Core/Router.lua` / `Core/Ground.lua` - it is the differential oracle and the `Data/SelfTest.lua` generator. A Lua planner change lands with the matching JS change and a parity case in `tools/test/router.test.js`. Likewise `tools/nav/pack/cost.js` `makeProfile` mirrors NavEngine `profileOf` (parity test in `nav-pack.test.js`).
 
 ## 4. Verification Gate Discipline
 
+- **Dev setup:** one root `package.json` + `package-lock.json` (dev dependency `fengari`); `npm ci` at the repo root. Scripts: `test` (all of `tools/test`), `test:ci` (the standalone CI list), `build:data`, `build:media`. `package.json`, `package-lock.json`, `node_modules`, `tools/` and the docs are excluded from the release by `.pkgmeta`.
+- **CI jobs (`.github/workflows/ci.yml`):** `lint-lua` (TOC entries + `luac5.1 -p`), `clean-room` (names, adapter isolation, TOC dependency ACL), `node-tests-standalone` (`npm ci` + `npm run test:ci`, no iZeroth reachable), `node-tests-izeroth-integration` (hosted-phone tests next to an `iZeroth` checkout).
 - **Worker inner loop (required before returning):**
   - Lua syntax check on touched files: `luac5.1 -p <touched .lua files>`
   - Targeted unit test(s): `node --test tools/test/<spec>.test.js`

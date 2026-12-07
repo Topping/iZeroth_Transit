@@ -1,16 +1,18 @@
 {
-  "_note": "mmaps_generator (TrinityCore master 358d514239ff) has no config.json; Recast params are compiled in (TileBuilder.cpp). This records the effective values + CLI used by extract-spike.sh.",
-  "client": { "product": "wowf", "build": "1.60.1.71309", "casc": "/mnt/f/blizzard/World of Warcraft", "mapDb2LayoutHash": "0xD43AFAC3" },
+  "_note": "mmaps_generator (TrinityCore master 358d514239ff + trinitycore-wowf.patch) has no config.json; Recast params are compiled in (TileBuilder.cpp). This records the effective values and the CLI tools/nav/bake.sh uses. Agent dimensions come from the patch (2.0 / 0.6 / 1.0 yd, converted to 0.26667 yd voxels) and match the walkH/walkR/walkC of the baked .mmtile headers (probe.py).",
+  "client": { "product": "wowf", "build": "1.60.1.71309", "casc": "$WOW", "mapDb2LayoutHash": "0xD43AFAC3" },
+  "patch": "trinitycore-wowf.patch",
   "cli": { "maxAngle": 50, "skipLiquid": false, "bigBaseUnit": false, "debugOutput": false },
   "recast": {
     "baseUnitYards": 0.26667,
     "cellSize": 0.26667, "cellHeight": 0.26667,
-    "agentHeightYards": 1.6, "agentRadiusYards": 0.5333, "maxClimbYards": 1.6,
+    "agentTargetYards": { "height": 2.0, "radius": 0.6, "maxClimb": 1.0 },
+    "agentVoxels": { "height": 8, "radius": 2, "maxClimb": 4 },
+    "agentHeightYards": 2.1333, "agentRadiusYards": 0.5333, "maxClimbYards": 1.0667,
     "walkableSlopeDeg": 50, "walkableSlopeNotSteepDeg": 55,
     "maxSimplificationError": 1.8, "minRegionArea": 3600, "mergeRegionArea": 2500,
     "detailSampleDistYards": 4.27, "maxVertsPerPoly": 6
   },
-  "areas": { "8": "magma_slime", "9": "water (flag 0x04 NAV_WATER)", "10": "ground_steep (flag 0x02)", "11": "ground (flag 0x01)" },
-  "deviationFromWP3ATarget": "TC bakes agentHeight 1.6/radius 0.533/climb 1.6 (6/2/6 base units); target 2.0/0.6/1.0 needs a TileBuilder.cpp edit (not done in spike, out of minimal-patch scope).",
-  "spikeTiles": { "map0": { "x": [47, 50], "y": [30, 32], "filename": "0000_<x>_<y>.mmtile" }, "map2991": "all (tile files 2991_x_y)" }
+  "areas": { "8": "magma_slime", "9": "water (flag 0x04 NAV_WATER)", "10": "ground_steep (flag 0x02)", "11": "ground (flag 0x01)", "12": "ground_indoors (WMO indoor groups; flag 0x01, NAV_AREA_GROUND_INDOORS)" },
+  "maps": { "0": "Eastern Kingdoms (all tiles)", "1": "Kalimdor (all tiles)", "2991": "Zephras Isle (all tiles; map id explicit => bypasses the junk-map filter)" }
 }

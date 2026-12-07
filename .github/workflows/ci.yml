@@ -91,7 +91,7 @@ jobs:
             "$(printf '%s\n' "$deps" | awk -F'|' 'NF == 4 && $3 != "optionaldeps" && !($4 == "iZeroth_Transit" && $1 ~ /^iZeroth_Transit_Nav_[^\/]+\/[^\/]+\.toc$/)' || true)"
 
           check "Third-party attribution files must not exist" \
-            "$(find . -path ./.git -prune -o -path ./tools/node_modules -prune -o \( -name 'CREDITS.md' -o -name 'NOTICE-Wayspirit.md' \) -print)"
+            "$(find . -path ./.git -prune -o -path ./node_modules -prune -o -path ./tools/node_modules -prune -o \( -name 'CREDITS.md' -o -name 'NOTICE-Wayspirit.md' \) -print)"
 
           if [ "$fail" -ne 0 ]; then exit 1; fi
           echo "Clean-room hygiene OK."
@@ -112,35 +112,13 @@ jobs:
       - name: Install Lua 5.1
         # nav-bake-*.test.js shells out to luac5.1 -p on the baked packs.
         run: sudo apt-get update && sudo apt-get install -y lua5.1
-      - name: Install tools dependencies
-        run: npm ci --prefix tools
+      - name: Install dev dependencies (root package.json)
+        run: npm ci
       - name: Assert no iZeroth host addon is reachable
         run: test ! -e ../iZeroth && test ! -e "$IZEROTH_DIR"
       - name: Run standalone tests
-        # Not here: phone, izeroth-yell and e2e/tier1..5 (host-addon or full local build suites).
-        run: >
-          node --test
-          tools/test/clock.test.js
-          tools/test/lua-port.test.js
-          tools/test/poi.test.js
-          tools/test/nav-engine.test.js
-          tools/test/nav-pack.test.js
-          tools/test/nav-bake-ek.test.js
-          tools/test/nav-bake-kal.test.js
-          tools/test/nav-bake-zep.test.js
-          tools/test/nav-zones.test.js
-          tools/test/smart-nav-runtime.test.js
-          tools/test/taxi.test.js
-          tools/test/transports.test.js
-          tools/test/graph.test.js
-          tools/test/router.test.js
-          tools/test/lua-run.test.js
-          tools/test/multiroute.test.js
-          tools/test/nav-pill-multi.test.js
-          tools/test/ui-flow.test.js
-          tools/test/friends.test.js
-          tools/test/routesheet-palette-multi.test.js
-          tools/test/maps-multi.test.js
+        # Test list lives in package.json "test:ci". Not here: phone, izeroth-yell and e2e/tier1..5 (host-addon or full local build suites).
+        run: npm run test:ci
 
   node-tests-izeroth-integration:
     # Hosted phone mode: Transit + the first-party iZeroth phone side by side (../iZeroth), as players run it.
@@ -161,8 +139,8 @@ jobs:
           node-version: 20
       - name: Install Lua 5.1
         run: sudo apt-get update && sudo apt-get install -y lua5.1
-      - name: Install tools dependencies
-        run: npm ci --prefix tools
+      - name: Install dev dependencies (root package.json)
+        run: npm ci
         working-directory: iZeroth_Transit
       - name: Run hosted integration tests
         working-directory: iZeroth_Transit

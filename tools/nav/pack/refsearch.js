@@ -2,7 +2,8 @@
 // refsearch.js - reference Dijkstra over a packed grid (raster.js output, mixed N) with Core/NavEngine.lua's
 // step-cost model (cost.js). Ground truth for tests and benchmarks (not used by the packer itself).
 
-const { MinHeap, linkH } = require('./encode');
+const { linkH } = require('./encode');
+const { Heap } = require('../../lib/heap');
 const { makeProfile, stepCost } = require('./cost');
 const G = require('./grid');
 
@@ -71,11 +72,11 @@ function dijkstra(g, src, opts = {}, pk = null) {
   const S = g.zq.length;
   const dist = new Float64Array(S).fill(Infinity), yards = new Float64Array(S), prev = new Int32Array(S).fill(-1);
   const done = new Uint8Array(S);
-  const h = new MinHeap();
+  const h = new Heap();
   const tmp = { len: 0 };
   dist[src] = 0; h.push(0, src);
   while (h.size) {
-    const s = h.pop();
+    const s = h.popNode();
     if (done[s]) continue;
     done[s] = 1;
     if (s === opts.goal) break;

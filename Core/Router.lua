@@ -2,11 +2,8 @@
 --  Transit Core/Router.lua - time-dependent earliest-arrival planner.
 --  Faithful port of tools/lib/router.js (ground.js: Core/Ground.lua; same params,
 --  states, relax order and tie-breaks). Differences, all deliberate:
---    * ground legs out of the origin / a hearth or teleport landing use one
---      forward walk-net field from that point (anchor "from"); legs into the
---      destination use one backward field from it (anchor "to", as the JS);
---    * ground legs carry `parts` (from, to, anchor) so the spirit can draw the
---      leg's polyline (R.LegPolyline);
+--    * ground legs carry `parts` (from, to) so the map can draw the leg's
+--      polyline (R.LegPolyline);
 --    * ctx.noAlternatives skips the alternative searches (periodic re-plans);
 --    * flights follow Blizzard's TaxiPathGraph: one click = the Dijkstra route (weight straightYards, tie-break
 --      cost, hop count) over the known direct hops, landing at the destination; a second flight from there is a
@@ -303,14 +300,14 @@ local function search(graph, ctx, params, bans)
         for i = 1, math.min(#list, params.attachHubs) do out[i] = list[i].h end
         return out
     end
-    -- destination attachments: hub id -> yards (one backward field at the destination).
+    -- destination attachments: hub id -> yards.
     -- g.yards weighs the search (time-equivalent over terrain); g.physical is what legs show.
     local toDest, toDestPhys = {}, {}
     for _, h in ipairs(nearestHubs(dest, active)) do
-        local g = ground.yards(side, h, dest, "to")
-        if g and ground.hubLinkOk(side, h, dest, g, true, false) then toDest[h.id] = g.yards; toDestPhys[h.id] = g.physical end
+        local g = ground.yards(side, h, dest)
+        if g then toDest[h.id] = g.yards; toDestPhys[h.id] = g.physical end
     end
-    -- start, hearth and teleport landings (one forward field at the point)
+    -- start, hearth and teleport landings
     local attachCache = {}
     local function attach(st)
         local a = attachCache[st]
@@ -318,10 +315,10 @@ local function search(graph, ctx, params, bans)
         local p = pos[st]
         a = {}
         for _, h in ipairs(nearestHubs(p, active)) do
-            local g = ground.yards(side, p, h, "from")
-            if g and ground.hubLinkOk(side, p, h, g, false, true) then a[#a + 1] = { to = h.id, yards = g.yards, phys = g.physical } end
+            local g = ground.yards(side, p, h)
+            if g then a[#a + 1] = { to = h.id, yards = g.yards, phys = g.physical } end
         end
-        local gd = ground.yards(side, p, dest, "to")
+        local gd = ground.yards(side, p, dest)
         if gd then a[#a + 1] = { to = "D", yards = gd.yards, phys = gd.physical } end
         attachCache[st] = a
         return a
@@ -334,7 +331,7 @@ local function search(graph, ctx, params, bans)
             l = {}
             for _, o in ipairs(P.hubsByMap[h.map] or {}) do
                 if o ~= h and usable(o) then
-                    local g = ground.yards(side, h, o, "to")
+                    local g = ground.yards(side, h, o)
                     if g then l[#l + 1] = { to = o.id, yards = g.yards, phys = g.physical } end
                 end
             end
@@ -383,8 +380,7 @@ local function search(graph, ctx, params, bans)
         local k = string.sub(from, 1, 1)
         local nofly = noSplit and (k == "f" or k == "v") and yards <= params.rebookWalkYards
         local target = (to == "D") and "D" or ((nofly and (useMount and "v:" or "f:") or (useMount and "w:" or "g:")) .. to)
-        local anchor = ((k == "O" or k == "X") and to ~= "D") and "from" or "to"
-        relax(from, target, arr, { mode = useMount and "ride" or "walk", from = fromPos, to = toPos, depart = t, arrive = arr, yards = phys or yards, anchor = anchor })
+        relax(from, target, arr, { mode = useMount and "ride" or "walk", from = fromPos, to = toPos, depart = t, arrive = arr, yards = phys or yards })
     end
 
     local pops = 0
@@ -509,7 +505,7 @@ function R.FinishLegs(raw, hubName)
             last.via = last.via or {}
             last.via[#last.via + 1] = last.to.name
             last.to = placeOf(l.to); last.arrive = l.arrive; last.yards = last.yards + l.yards
-            last.parts[#last.parts + 1] = { from = l.from, to = l.to, anchor = l.anchor }
+            last.parts[#last.parts + 1] = { from = l.from, to = l.to }
         else
             local o = { mode = l.mode, from = placeOf(l.from), to = placeOf(l.to), depart = l.depart, arrive = l.arrive }
             if l.yards ~= nil then o.yards = l.yards end
@@ -531,7 +527,7 @@ function R.FinishLegs(raw, hubName)
                 if ok then o.hops = {}; for k, f in ipairs(hops) do o.hops[k] = f.pathId end end
                 if est then o.estimatedTime = true end
             end
-            if isGround then o.parts = { { from = l.from, to = l.to, anchor = l.anchor } } end
+            if isGround then o.parts = { { from = l.from, to = l.to } } end
             o._key = l.key
             out[#out + 1] = o
         end
@@ -703,18 +699,15 @@ function R.Plan(graph, ctx)
     return { best = best, alternatives = alternatives }
 end
 
--- Polyline {{x,y},...} of a ground leg (all its merged parts), on the leg's map.
+-- Polyline {{x,y},...} of a ground leg (all its merged parts, straight segments), on the leg's map.
+-- graph and side are unused (no baked walk net) and kept for the callers' signature.
 function R.LegPolyline(graph, side, leg)
-    local params = {}
-    for k, v in pairs(R.DEFAULT_PARAMS) do params[k] = v end
-    local ground = makeGround(graph, params)
     local out = {}
     for _, part in ipairs(leg.parts or {}) do
-        local pts = ground.path(side, part.from, part.to, part.anchor)
-        for i, p in ipairs(pts) do
-            local l = out[#out]
-            if not (i == 1 and l and hyp(l.x, l.y, p.x, p.y) < 0.05) then out[#out + 1] = p end
-        end
+        local a, b = part.from, part.to
+        local l = out[#out]
+        if not (l and hyp(l.x, l.y, a.x, a.y) < 0.05) then out[#out + 1] = { x = a.x, y = a.y } end
+        out[#out + 1] = { x = b.x, y = b.y }
     end
     return out
 end

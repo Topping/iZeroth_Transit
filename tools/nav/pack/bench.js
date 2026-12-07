@@ -12,9 +12,9 @@
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
-const { packMap } = require('./pack');
+const { packMap, PRESETS } = require('./pack');
 
-const CONTINENT = { clusterSize: 1066.66666, spanner: 1.3, maxRun: 60 };
+const CONTINENT = PRESETS.continent;   // the shipped packs' flags (pack.js --preset continent, tools/nav/bake.sh)
 
 function main() {
   const argv = process.argv.slice(2);

@@ -9,14 +9,18 @@
 //        [--roads <dir>|none] [--zones <nav-zones.json>|none] [--drops on|off]
 //        [--min-component 12] [--max-run 40] [--spanner 1.2] [--z-quant 0.5] [--gap 3] [--reach 6] [--min-portal-component 1000]
 //        [--water-cost 1 (schema 2) | 4 (schema 1)] [--climb-cost 1] [--road-discount 0.9] [--max-step-down 6] [--ref-mount-speed 2]
+//        [--preset continent]   (named flag set, see PRESETS; explicit flags win)
 //   LoadOnDemand sub-addon mode (instead of / in addition to --out):
 //        --addon-dir <dir> --addon-name <name> [--title <title>] [--chunk-kb 1200]
+//        (--addon-name / --title default to the shipped pack of --map, see SHIPPED)
 //        -> <dir>/<name>.toc, Map<id>.lua (header, empty regions), Regions_<nn>.lua (~chunk-kb each)
 //
 // Stages: A parse tiles (mmtile.js) -> A2 per-cluster N (adaptive.js) -> B multi-floor raster + drops + span
 // flags (raster.js, features.js) -> C coarse portal graph + region encoding (encode.js) -> D Lua pack + stats.
-// Defaults for --roads / --zones: /home/nikolai/dev/trinity-extract-out/roads and tools/data/nav-zones.json
-// when present.
+// Defaults for --roads / --zones: $TRANSIT_ROADS (else $TRANSIT_EXTRACT_OUT/roads) and tools/data/nav-zones.json
+// when present. On the command line --schema 2 refuses to pack without roads unless --roads none is given, and a
+// --roads directory that cannot be opened is always an error (an existing one may hold no tile for the map).
+// tools/nav/bake.sh runs the whole extract -> mmaps -> pack pipeline for the three shipped packs.
 
 const fs = require('fs');
 const path = require('path');
@@ -36,6 +40,15 @@ const DEFAULTS = {
   minComponent: 12, maxRun: 40, spanner: 1.2, zQuant: 0.5, gap: 3, reach: 6, minPortalComponent: 1000,
   roadDiscount: 0.9, maxStepDown: 6, refMountSpeed: 2.0,
 };
+// named flag sets (--preset <name>; explicit flags still win). 'continent' = the shipped EK / Kalimdor / Zephras
+// packs: 1066.67 yd clusters keep the coarse layer of EK / Kalimdor under 500 KB. bench.js and tools/nav/bake.sh use it.
+const PRESETS = { continent: { clusterSize: 1066.66666, spanner: 1.3, maxRun: 60 } };
+// the three shipped LoadOnDemand nav sub-addons (Core/NavEngine.lua E.packAddOns)
+const SHIPPED = {
+  0: { addonName: 'iZeroth_Transit_Nav_EK', title: 'iZeroth: Transit — Nav (Eastern Kingdoms)' },
+  1: { addonName: 'iZeroth_Transit_Nav_Kalimdor', title: 'iZeroth: Transit — Nav (Kalimdor)' },
+  2991: { addonName: 'iZeroth_Transit_Nav_Zephras', title: 'iZeroth: Transit — Nav (Zephras Isle)' },
+};
 // tiles with navmesh per continent (mmtile counts of the 1.60.1 extract), for size extrapolation
 const CONTINENT_TILES = { EK: 736, Kalimdor: 988, Zephras: 33 };
 
@@ -44,12 +57,16 @@ const onOff = (v, def) => (v === undefined ? def : !(v === false || v === 'off' 
 
 // -> { pack (plain object in the TransitNavPacks shape), lua, stats, grid, offmesh }
 function packMap(opts) {
-  const o = Object.assign({}, DEFAULTS, opts);
+  const preset = opts && opts.preset ? PRESETS[opts.preset] : null;
+  if (opts && opts.preset && !preset) throw new Error('unknown --preset ' + opts.preset + ' (known: ' + Object.keys(PRESETS).join(', ') + ')');
+  const o = Object.assign({}, DEFAULTS, preset, opts);
   o.schema = Number(o.schema) === 1 ? 1 : 2;
   const v2 = o.schema === 2;
   if (o.waterCost === undefined) o.waterCost = v2 ? 1 : 4;
   const adaptive = v2 && onOff(o.adaptive, true);
   if (!v2) delete o.nOf;   // schema 1 packs have one N everywhere
+  // road tiles first: a road directory that cannot be opened fails before minutes of rasterizing
+  const roads = v2 ? openRoads(o.roads, o.map, { required: !!o.requireRoads }) : null;
   const t0 = Date.now();
   // optional o.tileFilter(basename) -> bool: restrict to a tile subset (spike tests) before parsing
   const tiles = typeof o.tileFilter === 'function'
@@ -73,10 +90,9 @@ function packMap(opts) {
   const t2 = Date.now();
   // schema 2 side inputs: drops, span flags, off-mesh links
   const offmesh = [];
-  let zones = { hostile: [], offmesh: [] }, roads = null;
+  let zones = { hostile: [], offmesh: [] };
   if (v2) {
     zones = loadZones(o.zones, o.map);
-    roads = openRoads(o.roads, o.map);
     if (onOff(o.drops, true)) addDrops(grid, o);
     stampFlags(grid, { roads, hostile: zones.hostile });
     for (const L of zones.offmesh) {
@@ -244,13 +260,15 @@ function emitAddon(pack, o) {
     write(f, pre + c.join(''));
     return f;
   });
+  // a re-bake with fewer chunks must not leave stale Regions_*.lua behind
+  for (const f of fs.readdirSync(dir)) if (/^Regions_\d+\.lua$/.test(f) && !names.includes(f)) fs.unlinkSync(path.join(dir, f));
   const rootToc = fs.readFileSync(path.resolve(__dirname, '../../../iZeroth_Transit.toc'), 'utf8');
   const iface = (rootToc.match(/^## Interface:\s*(.+?)\s*$/m) || [])[1];
   if (!iface) throw new Error('cannot read Interface from root iZeroth_Transit.toc');
   write(`${name}.toc`, [
     `## Interface: ${iface}`, `## Title: ${title}`,
     '## Notes: Clean-room MIT navmesh data for iZeroth: Transit',
-    '## Author: Topping', '## Dependencies: iZeroth_Transit', '## LoadOnDemand: 1', '',
+    '## Author: Topping', '## Version: @project-version@', '## Dependencies: iZeroth_Transit', '## LoadOnDemand: 1', '',
     `Map${pack.map}.lua`, ...names, ''].join('\n'));
   return { files, chunks: chunks.length };
 }
@@ -281,11 +299,15 @@ function parseArgs(argv) {
 
 function main() {
   const o = parseArgs(process.argv.slice(2));
+  if (o.addonDir && SHIPPED[o.map]) { o.addonName = o.addonName || SHIPPED[o.map].addonName; o.title = o.title || SHIPPED[o.map].title; }
   if (!o.mmaps || o.map === undefined || (!o.out && !o.addonDir) || (o.addonDir && !o.addonName)) {
     console.error('usage: pack.js --mmaps <dir> --map <id> (--out <file.lua> | --addon-dir <dir> --addon-name <name> [--title <t>] [--chunk-kb 1200]) [--stats <file.json>] [--schema 2] [--adaptive on|off] [--roads <dir>|none] [--zones <json>|none] [--cell-size 5] ...');
     process.exit(2);
   }
-  const { pack, lua, stats } = packMap(o);
+  if (Number(o.schema === undefined ? DEFAULTS.schema : o.schema) === 2) o.requireRoads = true;
+  let res;
+  try { res = packMap(o); } catch (e) { console.error('pack.js: ' + e.message); process.exit(1); }
+  const { pack, lua, stats } = res;
   if (o.out) {
     fs.mkdirSync(path.dirname(path.resolve(o.out)), { recursive: true });
     fs.writeFileSync(o.out, lua);
@@ -297,4 +319,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { packMap, emitLua, emitAddon, headerLines, DEFAULTS, CONTINENT_TILES, RUN_SPEED };
+module.exports = { packMap, emitLua, emitAddon, headerLines, DEFAULTS, PRESETS, SHIPPED, CONTINENT_TILES, RUN_SPEED };
