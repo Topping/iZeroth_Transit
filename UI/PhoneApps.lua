@@ -151,6 +151,9 @@ Z.RegisterApp({
         navSwitch("Use hearthstone", "useHearth", true), navSwitch("Use class teleports", "useTeleports", true),
         navSwitch("Route on the minimap", "minimapRoute"), navSwitch("Route to corpse when dead", "corpseRoute"),
         navSwitch("Allow friend location requests", "allowFriendLoc"),
+        navSwitch("Prefer roads", "preferRoads", true), navSwitch("Safe ledge shortcuts", "allowDropShortcuts", true),
+        navSwitch("Suggest land & re-book flights", "allowSplitFlights", true),
+        navSwitch("Flight pill outside a trip", "adHocFlightPill"),
     },
 })
 

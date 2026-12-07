@@ -165,7 +165,7 @@ test('stale v1 SavedVariables taxi cache is cleared on migration', () => {
   `);
   const o = h.json('__out');
   assert.equal(o.count, 0, 'polluted v1 taxi table must be cleared');
-  assert.equal(o.ver, 2);
+  assert.equal(o.ver, 3);
   assert.equal(o.has40, false);
 });
 

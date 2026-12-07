@@ -377,6 +377,10 @@ local function addonLoadable(name)
         local ok, r = pcall(isLoaded, name)
         if ok and r then return false end          -- loaded, yet no pack registered
     end
+    if CA and type(CA.IsAddOnLoadable) == "function" then
+        local okL, can = pcall(CA.IsAddOnLoadable, name)
+        if okL and can then return true end
+    end
     local info = (CA and CA.GetAddOnInfo) or GetAddOnInfo
     if not info then return false end
     local ok, _, _, _, loadable, reason = pcall(info, name)
@@ -392,6 +396,23 @@ function E.Available(map)
     local name = E.packAddOns[map]
     if not name or loadTried[map] then return false end
     return addonLoadable(name) and true or false
+end
+
+local CONT_NAMES = { [0] = "EK", [1] = "Kalimdor", [2991] = "Zephras" }
+-- one-line pack / decoder status for a map (diagnostics)
+function E.Status(map)
+    local label = CONT_NAMES[map] or tostring(map)
+    local p = registered(map)
+    if p then
+        if not decoderReady(p.encoding) then return label .. " pack present, C_EncodingUtil unavailable" end
+        return label .. " v" .. tostring(p.schema) .. " loaded"
+    end
+    local name = E.packAddOns[map]
+    if not name then return "no pack" end
+    if not decoderReady("b64zlib") then return "C_EncodingUtil unavailable" end
+    if loadTried[map] then return label .. " pack load attempted, not registered" end
+    if addonLoadable(name) then return label .. " ready (LoadOnDemand)" end
+    return "no pack"
 end
 
 local function clusterKey(cx, cy) return (cx + 32768) * 65536 + (cy + 32768) end

@@ -452,6 +452,7 @@ end
 
 -- hearthstone / teleport switches changed: the trip keeps its alternative's bans with the new settings, re-plans soon
 function Nav.SettingsChanged()
+    if WS.Terrain and WS.Terrain.Forget then WS.Terrain.Forget() end
     settingsSeq = settingsSeq + 1
     pendingSettingsSeq = nil
     if cur then
@@ -960,6 +961,7 @@ local function status()
     if WS.Clock and WS.Clock.Status then Print("clocks: " .. tostring(WS.Clock.Status())) end
     if WS.timing.planWall then Print(string.format("last plan: %.0f ms wall", WS.timing.planWall)) end
     local s = Nav.Settings()
+    Print(string.format("smart nav: prefer roads %s, safe drops %s", s.preferRoads ~= false and "on" or "off", s.allowDropShortcuts ~= false and "on" or "off"))
     Print(string.format("settings: hearthstone %s, class teleports %s; jobs: %s, %d queued", s.useHearth and "on" or "off", s.useTeleports and "on" or "off",
         Jobs.ForegroundName() or "idle", Jobs.BackgroundCount()))
     local n = 0
