@@ -1,7 +1,7 @@
 -------------------------------------------------------------------------------
 --  Transit UI/Palette.lua - the search palette (centre of the screen).
 --  Search field, then "Places" (fuzzy results with live travel times),
---  "Quick" (chips) and "Recent". Up/Down move the selection, Enter plans and
+--  "Quick" (chips: home, map pin, the Departures board) and "Recent". Up/Down move the selection, Enter plans and
 --  opens the route sheet, Esc closes; hover selects, click plans. Travel times
 --  come from background planner jobs (Core/Jobs.lua) that are cancelled when
 --  the rows they were for are no longer shown.
@@ -127,12 +127,20 @@ function View:updateFriendBadge()
     if btn.icon then K.Tint(btn.icon, n > 0 and C.teal or C.text2) end
 end
 
+-- the Departures board (UI/Departures.lua): floating standalone, the phone's app in phone mode
+local function openDepartures()
+    P.Close(true)
+    if WS.Departures then WS.Departures.Open() end
+end
+
 local function shortcutChips()
     local out = {}
     local home = Cat.Home()
     if home then out[#out + 1] = { label = home.label, icon = "home", entry = home } end
     local pin = Cat.MapPin()
     if pin then out[#out + 1] = { label = "Map pin", icon = "pin", entry = pin } end
+    -- not while picking a stop: the board is not a place
+    if not st.pick and WS.Departures then out[#out + 1] = { label = "Departures", icon = "board", action = openDepartures } end
     return out
 end
 

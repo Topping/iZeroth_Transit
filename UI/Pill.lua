@@ -10,7 +10,7 @@ local WS = Transit or {}
 Transit = WS
 local PL = {}
 WS.Pill = PL
-local K, Nav, State, Spirit, RS = WS.Kit, WS.Nav, WS.State, WS.Spirit, WS.RouteSheet
+local K, Nav, State, Spirit, RS, Copy = WS.Kit, WS.Nav, WS.State, WS.Spirit, WS.RouteSheet, WS.Copy
 local C, A, SIZE = K.C, K.A, K.SIZE
 local floor = math.floor
 
@@ -42,17 +42,17 @@ end
 function PL.Describe(it, t, trip)
     local l, nxt = Nav.CurrentLeg(it, t)
     if not l then return "Almost there", destName(trip), 0, 1, C.teal end
-    local m, town, M = l.mode, RS.TownOf(l.to), RS.MODE[l.mode]
+    local m, town, M = l.mode, Copy.TownOf(l.to), Copy.MODE[l.mode]
     local dur = math.max(1, l.arrive - l.depart)
     if m == "walk" or m == "ride" then
         local yards = l.yards and l.yards * math.max(0, l.arrive - t) / dur or 0
         if trip and trip.res and trip.res.best and trip.res.best.legs[1] == l and Spirit.IsActive() and Spirit.remaining then yards = Spirit.remaining end
-        local second = (m == "ride" and "Ride " or "Run ") .. RS.Yards(yards) .. " yd"
-        if nxt and RS.TRANSPORT[nxt.mode] then
+        local second = (m == "ride" and "Ride " or "Run ") .. Copy.Yards(yards) .. " yd"
+        if nxt and Copy.TRANSPORT[nxt.mode] then
             second = second .. " · " .. (nxt.tight and "tight" or (spare(nxt.wait or 0) .. " to spare"))
         end
-        return "Head to " .. RS.PlaceName(l.to, nxt), second, l.arrive - t, dur, C.teal
-    elseif RS.TRANSPORT[m] then
+        return "Head to " .. Copy.PlaceName(l.to, nxt), second, l.arrive - t, dur, C.teal
+    elseif Copy.TRANSPORT[m] then
         local dep = l.depart + (l.wait or 0)
         local word = ({ zeppelin = "tower", boat = "dock", tram = "platform" })[m]
         if t < dep then
@@ -77,7 +77,7 @@ function PL.Describe(it, t, trip)
         return "Fly to " .. town, second, l.arrive - t, dur, C.teal
     elseif m == "hearth" or m == "teleport" then
         local ready = l.depart + (l.wait or 0)
-        local first = m == "hearth" and "Use your hearthstone" or ("Cast " .. RS.LegText(l))
+        local first = m == "hearth" and "Use your hearthstone" or ("Cast " .. Copy.LegText(l))
         if t < ready then return first, "Ready in " .. K.Dur(ready - t), ready - t, math.max(1, l.wait), C.teal end
         return first, "To " .. town, l.arrive - t, dur, C.teal
     elseif m == "portal" then
@@ -102,13 +102,13 @@ local function nextLegPreview(trip, t)
         primary = primary or it.legs[1]
     end
     local badge, col
-    if primary then badge, col = RS.Badge(primary, t) end
+    if primary then badge, col = Copy.Badge(primary, t) end
     local modeStr
     if primary then
-        if RS.TRANSPORT[primary.mode] or primary.mode == "fly" or primary.mode == "portal" or primary.mode == "hearth" or primary.mode == "teleport" then
-            modeStr = RS.MODE[primary.mode] or primary.mode
+        if Copy.TRANSPORT[primary.mode] or primary.mode == "fly" or primary.mode == "portal" or primary.mode == "hearth" or primary.mode == "teleport" then
+            modeStr = Copy.MODE[primary.mode] or primary.mode
         else
-            modeStr = RS.LegText(primary)
+            modeStr = Copy.LegText(primary)
         end
     else
         modeStr = "Right here"
@@ -325,6 +325,7 @@ function PL.Arrived(name)
 end
 function PL.IsShown() return frame ~= nil and frame:IsShown() and not frame.__closing end
 function PL.NextButton() build(); return nextBtn end
+function PL.Frame() return frame end   -- UI/Alerts.lua stacks its toasts under it
 function PL.State()
     local o = {}
     for k, v in pairs(view) do o[k] = v end

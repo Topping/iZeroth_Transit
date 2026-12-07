@@ -1,7 +1,8 @@
 -------------------------------------------------------------------------------
 --  Transit Core/Commands.lua - the /transit slash command: open the search,
 --  `/transit <place>` (plan, print the itinerary to chat, follow: debugging),
---  pin / rest / mail / friend, stop, status and the planner self-test.
+--  pin / rest / mail / friend / departures / minimap, stop, status and the
+--  planner self-test.
 --  Loaded right after Core/Main.lua; drives the trip only through WS.Nav.
 -------------------------------------------------------------------------------
 local WS = Transit or {}
@@ -175,6 +176,8 @@ local HELP = {
     "/transit #<n>  - pick from the last list;  /transit pin  - go to my map pin",
     "/transit rest  |  /transit mail  - route to the nearest faction-safe rest area or mailbox",
     "/transit friend [name]  - find a friend (opens picker, or requests location from <name>)",
+    "/transit departures  - the live board of boats, zeppelins and trams (Esc closes it)",
+    "/transit minimap  - show or hide the minimap button",
     "/transit stop  |  /transit status  |  /transit selftest  |  /transit ui (component gallery)",
 }
 
@@ -205,6 +208,8 @@ local function command(msg)
         if WS.POI and WS.POI.HasCategory and WS.POI.HasCategory("mail", State.Class()) then ui("PlanNearest", "mail")
         else Print("nearest mailbox is unavailable: no POI provider is loaded") end
     elseif cmd == "friend" then ui("OpenFriends", arg)
+    elseif cmd == "departures" or cmd == "board" then ui("ToggleDepartures")
+    elseif cmd == "minimap" then ui("ToggleMinimapButton")
     elseif string.match(msg, "^#%d+$") then
         local c = lastCands and lastCands[tonumber(string.sub(msg, 2))]
         if not c then Print("no such choice"); return end
