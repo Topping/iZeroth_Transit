@@ -264,3 +264,188 @@ test('NavEngine.Status / Terrain.Status report pack and decoder state', () => {
   assert.equal(o.ready, 'EK ready (LoadOnDemand)');
   assert.match(o.terrain, /terrain router \[/);
 });
+
+// ---------------------------------------------------------------------------
+//  WP-C3.3: real end-to-end Main -> Terrain -> NavEngine on the committed Zephras Isle pack (map 2991, schema 2,
+//  b64zlib): Nav.Plan / Nav.Follow / Nav.SettingsChanged with nothing stubbed. Standalone: no ../iZeroth.
+//  (Would have caught S4-G-01 / S4-G-02: the planner falling back to straight x 1.3 when terrain said "unreachable".)
+// ---------------------------------------------------------------------------
+const { createSession, luaVal, assertClean } = require('./session');
+
+const ZEP = 2991;
+const DOCK_DA = { key: 'dk:ZI_DA:2', name: 'Zephras dock (Dalaran)', map: ZEP, x: 1848.3, y: 569.1 };
+const DOCK_MU = { key: 'dk:ZI_MU:2', name: 'Zephras dock (Mulgore)', map: ZEP, x: 1952.1, y: 1017.1 };
+const TAXI = { x: 3014, y: 135 };                      // an isolated platform: not walkable from the docks (nav-bake.test.js)
+const straight = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+function bootZephras({ at = DOCK_DA, faction = 'Alliance' } = {}) {
+  const s = createSession({ faction, pos: { map: ZEP, x: at.x, y: at.y }, sliceMs: 250, askedMs: false, bootTicks: 20 });
+  s.h.installEncoding();
+  for (const f of readToc(path.join(ROOT, 'iZeroth_Transit_Nav_Zephras'), 'iZeroth_Transit_Nav_Zephras.toc').filter(f => f.endsWith('.lua'))) {
+    s.h.file('iZeroth_Transit_Nav_Zephras/' + f);
+  }
+  s.exec(`
+    -- Nav.Plan with the walking router stepped generously each frame (the search is real; only the per-frame budget is lifted)
+    function __planReal(dest)
+      __plan = nil
+      Transit.Nav.Plan(dest, function(res, ctx, info) __plan = { res = res, ctx = ctx, info = info, reason = (res == nil) and ctx or nil } end)
+      for i = 1, 4000 do
+        Transit.NavEngine.Step(200)
+        __tick(0.05)
+        if __plan then return i end
+      end
+    end
+    function __pump(n) for i = 1, n do Transit.NavEngine.Step(200); __tick(0.05) end end
+    -- spies: every FindMany / Find the router is asked, and every Terrain.Forget
+    __calls = { many = {}, find = {}, forgets = 0 }
+    local ne, T = Transit.NavEngine, Transit.Terrain
+    local fm, fd, fg = ne.FindMany, ne.Find, T.Forget
+    ne.FindMany = function(map, p, t, cb, opts, rev) __calls.many[#__calls.many + 1] = { map = map, n = #t, preferRoads = opts and opts.preferRoads, allowDrops = opts and opts.allowDrops, reverse = rev and true or false }; return fm(map, p, t, cb, opts, rev) end
+    ne.Find = function(map, a, b, cb, opts) __calls.find[#__calls.find + 1] = { map = map, preferRoads = opts and opts.preferRoads, allowDrops = opts and opts.allowDrops }; return fd(map, a, b, cb, opts) end
+    T.Forget = function(...) __calls.forgets = __calls.forgets + 1; return fg(...) end
+  `);
+  return s;
+}
+
+test('Smart Nav e2e: Nav.Plan prices the walk through Terrain -> NavEngine (time-equivalent cost, physical yards), not straight x 1.3', () => {
+  const s = bootZephras();
+  assert.deepEqual(s.json('{ avail = Transit.Terrain.Available(2991), status = Transit.NavEngine.Status(2991) }'), { avail: true, status: 'Zephras v2 loaded' });
+  s.exec(`__planReal(${luaVal(DOCK_MU)})`);
+  const o = s.json(`(function()
+    local b = __plan.res and __plan.res.best
+    if not b then return { reason = tostring(__plan.reason) } end
+    local leg = b.legs[1]
+    -- the same search made directly on the engine, with the live options Main hands over
+    local direct
+    Transit.NavEngine.Find(${ZEP}, { x = ${DOCK_DA.x}, y = ${DOCK_DA.y} }, { x = ${DOCK_MU.x}, y = ${DOCK_MU.y} }, function(p, c, j) direct = { n = p and #p, cost = c, yards = j.yards } end, Transit.State.NavOpts())
+    for i = 1, 100000 do if not Transit.NavEngine.Step(1000) then break end end
+    return { n = #b.legs, mode = leg.mode, yards = leg.yards, seconds = leg.arrive - leg.depart, run = __plan.ctx.speeds.run, direct = direct,
+      many = __calls.many, hubsAsked = #__calls.many }
+  end)()`);
+  assert.ok(!o.reason, 'a route is found: ' + o.reason);
+  assert.equal(o.n, 1); assert.equal(o.mode, 'walk');
+  const d = straight(DOCK_DA, DOCK_MU);
+  assert.ok(o.many.length >= 1 && o.many.every(c => c.map === ZEP), 'Terrain asked the engine (FindMany) for the walking costs on map 2991');
+  // time-equivalent cost / run speed = travel time; physical yards are the display number
+  assert.ok(Math.abs(o.seconds - o.direct.cost / o.run) / o.seconds < 0.02, `seconds ${o.seconds} ~ engine cost ${o.direct.cost} / ${o.run}`);
+  assert.ok(Math.abs(o.yards - o.direct.yards) / o.direct.yards < 0.05, `leg yards ${o.yards} ~ engine physical yards ${o.direct.yards}`);
+  assert.ok(o.yards >= d - 1, `terrain yards ${o.yards} are not shorter than the straight line ${d}`);
+  assert.ok(Math.abs(o.yards - d * 1.3) > 10, `not the straight x 1.3 estimate (${d * 1.3}): ${o.yards}`);
+  assert.ok(Math.abs(o.seconds - d * 1.3 / o.run) > 2, 'travel time is the terrain time, not the straight estimate');
+  assert.ok(o.direct.n >= 3, 'the walk is a curved polyline, not a straight segment');
+  assertClean(s);
+});
+
+test('Smart Nav e2e: Nav.Follow leads along the curved terrain path (Spirit + Terrain.LedPath) and Terrain.Status reports it', () => {
+  const s = bootZephras();
+  s.exec(`__planReal(${luaVal(DOCK_MU)}); Transit.Nav.Follow(${luaVal(DOCK_MU)}, __plan.res, 1, __plan.ctx); __pump(80)`);
+  const o = s.json(`(function()
+    local poly = Transit.Spirit.Path()
+    local led = Transit.Terrain.LedPath(${ZEP}, ${DOCK_MU.x}, ${DOCK_MU.y})
+    local len = 0
+    for i = 2, #(led or {}) do len = len + math.sqrt((led[i].x - led[i-1].x) ^ 2 + (led[i].y - led[i-1].y) ^ 2) end
+    local yards = Transit.Terrain.lastYards
+    -- Terrain.Status formats lastYards with %d: WoW's Lua 5.1 truncates a fractional count, fengari (5.3) refuses it
+    Transit.Terrain.lastYards = math.floor(yards)
+    return { active = Transit.Spirit.IsActive(), polyN = poly and #poly or 0, ledN = led and #led or 0, len = len,
+      first = led and led[1], last = led and led[#led], lastYards = yards, status = Transit.Terrain.Status(${ZEP}),
+      polys = Transit.Nav.Trip() and Transit.Nav.Trip().polys and Transit.Nav.Trip().polys[1] and #Transit.Nav.Trip().polys[1] or 0 }
+  end)()`);
+  assert.equal(o.active, true, 'the spirit leads');
+  assert.ok(o.ledN >= 3 && o.polyN >= 3, `terrain path is curved (${o.ledN} points)`);
+  assert.ok(o.len >= straight(DOCK_DA, DOCK_MU) - 1, 'longer than the straight line');
+  assert.ok(Math.abs(o.len - o.lastYards) / o.lastYards < 0.1, `polyline length ${o.len} ~ engine yards ${o.lastYards}`);
+  assert.ok(Math.hypot(o.last.x - DOCK_MU.x, o.last.y - DOCK_MU.y) < 10, 'ends at the dock');
+  assert.ok(o.polys >= 3, 'the trip polyline for the map is the terrain path');
+  assert.match(o.status, /^terrain router \[Zephras v2 loaded\], last path \d+ yd$/);
+  assertClean(s);
+});
+
+test('Smart Nav e2e: preferRoads / allowDropShortcuts -> Nav.SettingsChanged() -> Terrain.Forget() -> a fresh search with the new options', () => {
+  const s = bootZephras();
+  s.exec(`__planReal(${luaVal(DOCK_MU)}); Transit.Nav.Follow(${luaVal(DOCK_MU)}, __plan.res, 1, __plan.ctx); __pump(60)`);
+  const before = s.json('{ many = #__calls.many, find = #__calls.find, forgets = __calls.forgets, batches = Transit.Terrain.Stats().batches, roads = __calls.many[1].preferRoads, drops = __calls.many[1].allowDrops }');
+  assert.equal(before.roads, true); assert.equal(before.drops, true);
+  assert.equal(before.forgets, 0);
+  // the RouteSheet popover toggles are the user-facing switches; both are replan switches
+  const flip = (label) => s.json(`(function()
+    Transit.RouteSheet.ToggleSettings()
+    local pop = Transit.RouteSheet.Popover()
+    local f0 = __calls.forgets
+    for _, t in ipairs(pop.toggles) do if t.text:GetText() == ${luaVal(label)} then __script(t, "OnClick") end end
+    __pump(120)
+    return { forgets = __calls.forgets - f0, roads = Transit.Nav.Settings().preferRoads, drops = Transit.Nav.Settings().allowDropShortcuts,
+      many = #__calls.many, last = __calls.many[#__calls.many], find = #__calls.find, lastFind = __calls.find[#__calls.find], batches = Transit.Terrain.Stats().batches }
+  end)()`);
+  const a = flip('Prefer roads');
+  assert.equal(a.forgets, 1, 'Nav.SettingsChanged -> Terrain.Forget exactly once');
+  assert.equal(a.roads, false);
+  assert.ok(a.many > before.many, 'a fresh FindMany batch ran (the old cache is not reused for a changed profile)');
+  assert.equal(a.last.preferRoads, false, 'the new batch carries preferRoads = false');
+  assert.ok(a.batches > before.batches, 'a new batch key, not the stale one');
+  const b = flip('Safe ledge shortcuts');
+  assert.equal(b.forgets, 1);
+  assert.equal(b.drops, false);
+  assert.ok(b.many > a.many, 'allowDropShortcuts also searches again');
+  assert.equal(b.last.allowDrops, false, 'the new batch carries allowDrops = false');
+  assert.equal(b.last.preferRoads, false, 'and keeps the earlier switch');
+  // the followed trip re-plans on the next update after SettingsChanged (cur.lastPlan reset)
+  assert.ok(s.json('Transit.Nav.Trip() ~= nil'), 'the trip is still followed after the replans');
+  assertClean(s);
+});
+
+test('Smart Nav e2e: an unreachable target settles to the Terrain `false` sentinel and Ground never falls back to straight x 1.3', () => {
+  const s = bootZephras({ at: TAXI });
+  const o = s.json(`(function()
+    local ctx = Transit.Nav.PlanCtx(${luaVal(DOCK_DA)}, {})
+    local lookup, pending = Transit.Terrain.Costs(TransitGraph, ctx)
+    local first = lookup(ctx.origin, ctx.dest)               -- not settled yet: nil, the caller keeps its own estimate
+    for i = 1, 100000 do if not Transit.NavEngine.Step(1000) then break end end
+    local settled = lookup(ctx.origin, ctx.dest)
+    return { first = first == nil and "nil" or tostring(first), settled = settled, settledType = type(settled), stillPending = pending("dest") }
+  end)()`);
+  assert.equal(o.first, 'nil', 'before the search settles the lookup is nil (unknown)');
+  assert.equal(o.settled, false, 'settled: unreachable is the false sentinel, not nil / a number');
+  assert.equal(o.settledType, 'boolean');
+  assert.equal(o.stillPending, false);
+  s.exec(`__planReal(${luaVal(DOCK_DA)})`);
+  const plan = s.json('{ reason = __plan.reason, has = __plan.res ~= nil }');
+  const d = straight(TAXI, DOCK_DA);
+  assert.equal(plan.has, false, `no ground link over unreachable terrain (a straight x 1.3 walk of ${Math.round(d * 1.3)} yd would be the S4-G regression)`);
+  assert.equal(plan.reason, 'no way found');
+  // ... while the reachable dock pair still plans over the same session's pack
+  s.setPos(ZEP, DOCK_DA.x, DOCK_DA.y);
+  s.exec(`__planReal(${luaVal(DOCK_MU)})`);
+  assert.equal(s.json('__plan.res ~= nil'), true);
+  assertClean(s);
+});
+
+test('Smart Nav e2e: NavEngine.Status / Terrain.Status report the loaded pack and the decoder state', () => {
+  const s = bootZephras();
+  s.exec('function GetInstanceInfo() return "Zephras", nil, nil, nil, nil, nil, nil, 2991 end');
+  const o = s.json(`(function()
+    local E, T, out = Transit.NavEngine, Transit.Terrain, {}
+    out.loaded = E.Status(${ZEP})
+    out.terrain = T.Status(${ZEP})
+    out.terrainNoArg = T.Status()
+    out.unknown = E.Status(12345)
+    out.available = { zep = E.Available(${ZEP}), ek = E.Available(0) }
+    local saved = C_EncodingUtil
+    C_EncodingUtil = nil
+    out.noDecoder = E.Status(${ZEP})
+    out.availNoDecoder = E.Available(${ZEP})
+    C_EncodingUtil = saved
+    out.pack = { schema = TransitNavPacks[${ZEP}].schema, map = TransitNavPacks[${ZEP}].map, enc = TransitNavPacks[${ZEP}].encoding }
+    return out
+  end)()`);
+  assert.equal(o.loaded, 'Zephras v2 loaded');
+  assert.equal(o.terrain, 'terrain router [Zephras v2 loaded]');
+  assert.equal(o.terrainNoArg, o.terrain, 'Terrain.Status() without a map uses the instance map id');
+  assert.equal(o.unknown, 'no pack');
+  assert.equal(o.available.zep, true);
+  assert.equal(o.available.ek, false, 'only the Zephras pack is loaded');
+  assert.equal(o.noDecoder, 'Zephras pack present, C_EncodingUtil unavailable');
+  assert.equal(o.availNoDecoder, false, 'without a decoder the pack is not available (the planner keeps its estimates)');
+  assert.deepEqual(o.pack, { schema: 2, map: ZEP, enc: 'b64zlib' });
+  assertClean(s);
+});

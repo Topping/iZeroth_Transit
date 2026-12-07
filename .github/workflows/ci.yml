@@ -117,7 +117,7 @@ jobs:
       - name: Assert no iZeroth host addon is reachable
         run: test ! -e ../iZeroth && test ! -e "$IZEROTH_DIR"
       - name: Run standalone tests
-        # Test list lives in package.json "test:ci". Not here: phone, izeroth-yell and e2e/tier1..5 (host-addon or full local build suites).
+        # Test list lives in package.json "test:ci" (explicit files: Node 20 has no --test globs). Hosted-phone subtests skip cleanly here.
         run: npm run test:ci
 
   node-tests-izeroth-integration:
@@ -153,6 +153,5 @@ jobs:
           tools/test/routesheet-palette-multi.test.js
           tools/test/ui-flow.test.js
           tools/test/smart-nav-runtime.test.js
-          tools/test/phone.test.js
           tools/test/e2e/tier4-scenarios.test.js
           tools/test/e2e/tier5-adversarial.test.js

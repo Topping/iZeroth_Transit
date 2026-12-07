@@ -1,10 +1,10 @@
 'use strict';
-// tools/test/e2e/tier4-scenarios.test.js - Tier 4 Real-World Azeroth Journeys (7 dedicated VM scenarios)
+// tools/test/e2e/tier4-scenarios.test.js - Tier 4 Real-World Azeroth Journeys (7 dedicated VM scenarios + 5 cross-feature combos folded from the former tier3, WP-C3.3)
 
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 // E2E world sessions (tools/test/session.js); hosted (phone) tests skip when no iZeroth checkout is found
-const { createE2ESession: createSession, FIXTURES, luaVal, NO_E2E_IZEROTH } = require('../session');
+const { createE2ESession: createSession, FIXTURES, luaVal, NO_IZEROTH } = require('../session');
 
 const A = FIXTURES.ALLIANCE;
 const H = FIXTURES.HORDE;
@@ -149,7 +149,7 @@ describe('Tier 4 — Real-World Azeroth Journeys', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T4-02: Horde Multi-Modal Expedition in iZeroth Phone (W=280, Mode 2 + fixedEnd + Missing Zeppelin)', { skip: NO_E2E_IZEROTH }, () => {
+  test('T4-02: Horde Multi-Modal Expedition in iZeroth Phone (W=280, Mode 2 + fixedEnd + Missing Zeppelin)', { skip: NO_IZEROTH }, () => {
     const s = createSession({
       mode: 'hosted',
       faction: 'Horde',
@@ -521,7 +521,7 @@ describe('Tier 4 — Real-World Azeroth Journeys', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T4-05: World Map Shift+Alt+Click + Phone Map Tracking + OnBack Cancel Flow', { skip: NO_E2E_IZEROTH }, () => {
+  test('T4-05: World Map Shift+Alt+Click + Phone Map Tracking + OnBack Cancel Flow', { skip: NO_IZEROTH }, () => {
     const s = createSession({
       mode: 'hosted',
       faction: 'Alliance',
@@ -983,4 +983,250 @@ describe('Tier 4 — Real-World Azeroth Journeys', () => {
     assert.equal(s.json('Transit.Pill.IsShown()'), false);
     s.assertNoLuaErrors();
   });
+  test('T4-08 (was T3-04): F5 x F6 x F7 — Active-leg replan() vs paused auto-refresh nextDep - 5', () => {
+    const s = createSession({ faction: 'Alliance', pos: { map: 0, x: A.IF.x, y: A.IF.y }, knownTaxi: 'all', epochs: 'clear' });
+    s.assertExists('Transit.MultiRoute.PlanAsync', 'M1 MultiRoute.PlanAsync required');
+    s.assertExists('Transit.Nav.FollowMulti', 'M2 Nav.FollowMulti required');
+    const t0 = s.now();
+    s.setEpochs({ MH_TH: { e: t0 - 50, acc: 5.5 } });
+    s.exec(`
+      __t304 = nil
+      Transit.MultiRoute.PlanAsync(${luaVal([A.MH_DOCK, A.TH])}, { mode = "ordered" }, function(p) __t304 = p end)
+    `);
+    s.drainJobs();
+    s.exec('Transit.Nav.FollowMulti(__t304)');
+    s.drainJobs();
+    // En-route replan on leg 1 updates leg 1 while leaving leg 2 untouched
+    const leg1Pre = s.json('{ x = Transit.Nav.Trip().multi.legs[1].origin.x, sec = Transit.Nav.Trip().multi.legs[1].seconds }');
+    const leg2Pre = s.json('Transit.Nav.Trip().multi.legs[2].arrive');
+    s.setPos(0, A.MH_DOCK.x + 120, A.MH_DOCK.y);
+    s.advance(31);
+    s.drainJobs();
+    const leg1Post = s.json('{ x = Transit.Nav.Trip().multi.legs[1].origin.x, sec = Transit.Nav.Trip().multi.legs[1].seconds }');
+    assert.ok(leg1Post.sec < leg1Pre.sec, `en-route replan reduces leg 1 seconds (${leg1Post.sec} < ${leg1Pre.sec})`);
+    assert.ok(Math.abs(leg1Post.x - (A.MH_DOCK.x + 120)) < 1, `en-route replan updates leg 1 origin.x (${leg1Post.x})`);
+    assert.equal(s.json('Transit.Nav.Trip().multi.legs[2].arrive'), leg2Pre, 'en-route replan only touches leg 1');
+
+    // Now pause at Menethil dock with nextDep = T_pause + 10s (acc=5.5 misses at +5.2s)
+    s.arriveAtStop(A.MH_DOCK);
+    const tPause = s.now();
+    s.setEpochs({ MH_TH: { e: tPause - 50, acc: 5.5 } });
+    s.exec(`
+      local t = Transit.Nav.Trip()
+      for _, l in ipairs(t.multi.legs[2].it.legs) do
+        if l.mode == "boat" then l.depart = ${tPause}; l.wait = 10; l.estimatedWait = nil end
+      end
+    `);
+    const prePause = s.json('{ lr = Transit.Nav.Trip().lastRefresh or 0, l2Arr = Transit.Nav.Trip().multi.legs[2].arrive }');
+    s.advance(5.2);
+    s.drainJobs();
+    const after = s.json('{ paused = Transit.Nav.Trip().pausedAtStop, spirit = Transit.Spirit.IsActive(), lr = Transit.Nav.Trip().lastRefresh or 0, l2Arr = Transit.Nav.Trip().multi.legs[2].arrive }');
+    assert.equal(after.paused, true);
+    assert.equal(after.spirit, false);
+    assert.ok(after.lr > prePause.lr, `paused refresh advanced lastRefresh (${after.lr} > ${prePause.lr})`);
+    assert.ok(after.l2Arr > prePause.l2Arr, `paused refresh replanned leg 2 onto later boat (${after.l2Arr} > ${prePause.l2Arr})`);
+    assert.ok(after.l2Arr > tPause + 300, 'paused refresh updates leg 2 to next boat');
+    s.assertNoLuaErrors();
+  });
+
+  test('T4-09 (was T3-05): F6 x F7 x F4 — Mode 2 pause refresh (moved > 60 yd) re-optimizes remaining stops', () => {
+    const s = createSession({
+      faction: 'Horde',
+      pos: { map: 1, x: H.OG.x, y: H.OG.y },
+      bindLocation: 'Undercity',
+      hearthCooldown: { remaining: 0 },
+      knownTaxi: 'all',
+      epochs: 'clear',
+    });
+    s.assertExists('Transit.MultiRoute.PlanAsync', 'M1 MultiRoute.PlanAsync required');
+    s.assertExists('Transit.Nav.FollowMulti', 'M2 Nav.FollowMulti required');
+    s.exec(`
+      __t305 = nil
+      Transit.MultiRoute.PlanAsync(${luaVal([H.OG, H.UC, H.GG, H.GZ])}, { mode = "fastest" }, function(p) __t305 = p end)
+    `);
+    s.drainJobs();
+    s.exec('Transit.Nav.FollowMulti(__t305)');
+    s.arriveAtStop(s.json('Transit.Nav.Trip().stops[1]'));
+    const before = s.json('(function() local k={} for i,v in ipairs(Transit.Nav.Trip().stops) do k[i]=v.key end return k end)()');
+    // Disable hearth and move > 60 yd while paused
+    s.setCooldowns({ hearth: { remaining: 3600 } });
+    const p0 = s.json('Transit.Nav.Trip().pausePos');
+    s.setPos(p0.map, p0.x + 80, p0.y);
+    s.advance(0.4);
+    s.drainJobs();
+    const stateCheck = s.json(`(function()
+      local t = Transit.Nav.Trip()
+      local k = {}
+      local legsSynced = true
+      for i, v in ipairs(t.stops) do
+        k[i] = v.key
+        if i >= 2 and (not t.multi.legs[i] or t.multi.legs[i].dest.key ~= v.key) then legsSynced = false end
+      end
+      return { keys = k, pausedAtStop = t.pausedAtStop, stopIdx = t.stopIdx, legsSynced = legsSynced }
+    end)()`);
+    assert.equal(stateCheck.pausedAtStop, true);
+    assert.equal(stateCheck.stopIdx, 1);
+    assert.equal(stateCheck.legsSynced, true, 'multi.legs[2..4] destinations stay synced with stops[2..4]');
+    assert.equal(stateCheck.keys[0], before[0], 'stop 1 stays fixed');
+    assert.notDeepEqual(stateCheck.keys.slice(1), before.slice(1), 'remaining stops re-optimized on >60 yd move');
+    s.assertNoLuaErrors();
+  });
+
+  test('T4-10 (was T3-09): F3 x F5 x F7 — Jobs coroutine non-interference between pause refresh and map polylines', () => {
+    const s = createSession({ faction: 'Horde', pos: { map: 1, x: H.OG.x, y: H.OG.y }, knownTaxi: 'all', epochs: 'clear' });
+    s.assertExists('Transit.MultiRoute.PlanAsync', 'M1 MultiRoute.PlanAsync required');
+    s.assertExists('Transit.Nav.FollowMulti', 'M2 Nav.FollowMulti required');
+    s.exec(`
+      Transit.Jobs.sliceMs = 2
+      Transit.Jobs.askedMs = 2
+      __t309 = nil
+      Transit.MultiRoute.PlanAsync(${luaVal(S.H4.stops)}, { mode = "fastest" }, function(p) __t309 = p end)
+    `);
+    s.drainJobs();
+    s.exec('Transit.Nav.FollowMulti(__t309)');
+    s.arriveAtStop(s.json('Transit.Nav.Trip().stops[1]'));
+    // Advance close to the 30.0s pauseRefresh threshold, then queue background Estimate so both contend inside Jobs
+    s.advance(29.6);
+    const lr0 = s.json('Transit.Nav.Trip().lastRefresh');
+    s.exec('__t309est = nil; Transit.Nav.Estimate(' + luaVal(H.BB) + ', "t309bg", function(sec) __t309est = sec end)');
+    s.advance(0.6);
+    s.drainJobs();
+    const res = s.json(`(function()
+      local t = Transit.Nav.Trip()
+      local np = 0
+      if t and t.polysByStop then for _ in pairs(t.polysByStop) do np = np + 1 end end
+      return {
+        fgBusy = Transit.Jobs.ForegroundBusy(),
+        bgCount = Transit.Jobs.BackgroundCount(),
+        est = __t309est,
+        lastRefresh = t and t.lastRefresh,
+        pausedAtStop = t and t.pausedAtStop,
+        polysCount = np,
+      }
+    end)()`);
+    assert.equal(res.fgBusy, false);
+    assert.equal(res.bgCount, 0);
+    assert.ok(typeof res.est === 'number' && res.est > 0, `background Estimate completed (${res.est})`);
+    assert.ok(res.lastRefresh > lr0, `pauseRefresh advanced lastRefresh (${res.lastRefresh} > ${lr0})`);
+    assert.equal(res.pausedAtStop, true);
+    assert.equal(res.polysCount, 4, 'polysByStop populated for all 4 stops');
+    s.assertNoLuaErrors();
+  });
+
+  test('T4-11 (was T3-12): F6 x F10 x F8 — Phone Widget() + Hosted RouteSheet + Banner notifications across pause & Next ->', { skip: NO_IZEROTH }, () => {
+    const s = createSession({ mode: 'hosted', faction: 'Horde', pos: { map: 1, x: H.OG.x, y: H.OG.y }, knownTaxi: 'all', epochs: 'clear' });
+    s.assertExists('Transit.MultiRoute.PlanAsync', 'M1 MultiRoute.PlanAsync required');
+    s.assertExists('Transit.Nav.FollowMulti', 'M2 Nav.FollowMulti required');
+    s.assertExists('Transit.Pill.NextButton', 'M2 Pill.NextButton required');
+    s.exec(`
+      __notifs = {}
+      local origNotify = iZeroth.Notify
+      iZeroth.Notify = function(id, title, text, glyph, payload)
+        __notifs[#__notifs + 1] = { id = id, title = title, text = text }
+        return origNotify(id, title, text, glyph, payload)
+      end
+      __t312 = nil
+      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.GZ, H.BB])}, { mode = "ordered" }, function(p) __t312 = p end)
+    `);
+    s.drainJobs();
+    s.exec('Transit.Nav.FollowMulti(__t312)');
+    s.exec('__script(iZeroth.AppButton("transit"), "OnClick")');
+    s.advance(0.3);
+    assert.equal(s.json('Transit.RouteSheet.Hosted()'), true);
+    const rsStart = s.json('Transit.RouteSheet.State()');
+    assert.equal(rsStart.shown, true);
+    assert.equal(rsStart.stopIdx, 1);
+    assert.equal(rsStart.stopCount, 3);
+    assert.match(JSON.stringify(s.json('iZeroth.GetApp("transit").Widget()')), /1\/3/);
+
+    s.arriveAtStop(H.XR);
+    s.advance(0.3);
+    const wPause = s.json('iZeroth.GetApp("transit").Widget()');
+    assert.ok(wPause && /next|wait|pause|Gadgetzan/i.test(JSON.stringify(wPause)));
+    const rsPause = s.json('Transit.RouteSheet.State()');
+    assert.equal(rsPause.shown, true);
+    assert.equal(rsPause.stopIdx, 1);
+    assert.equal(rsPause.stopCount, 3);
+
+    s.exec('__script(Transit.Pill.NextButton(), "OnClick", "LeftButtonUp")');
+    s.drainJobs();
+    s.advance(0.3);
+    assert.match(JSON.stringify(s.json('iZeroth.GetApp("transit").Widget()')), /2\/3/);
+    const rsStep = s.json('Transit.RouteSheet.State()');
+    assert.equal(rsStep.shown, true);
+    assert.equal(rsStep.stopIdx, 2);
+    assert.equal(rsStep.stopCount, 3);
+
+    const notifs = s.json('__notifs');
+    assert.ok(notifs.some(n => /Navigating to 1\/3/i.test(n.title || '')), 'start banner fired');
+    assert.ok(notifs.some(n => /Arrived at Crossroads/i.test(n.title || '') && /Gadgetzan.*1\/3/i.test(n.text || '')), 'pause banner fired');
+    assert.ok(notifs.some(n => /Next stop 2\/3/i.test(n.title || '')), 'next-step banner fired');
+    s.assertNoLuaErrors();
+  });
+
+  test('T4-12 (was T3-14): F8 x F6 x F5 — Reordering remaining unvisited stops during active paused trip', () => {
+    const s = createSession({ faction: 'Horde', pos: { map: 1, x: H.OG.x, y: H.OG.y }, knownTaxi: 'all', epochs: 'clear' });
+    s.assertExists('Transit.MultiRoute.PlanAsync', 'M1 MultiRoute.PlanAsync required');
+    s.assertExists('Transit.Nav.FollowMulti', 'M2 Nav.FollowMulti required');
+    s.assertExists('Transit.RouteSheet.MoveDownButton', 'M3 MoveDownButton required');
+    s.exec(`
+      __t314 = nil
+      Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.RA, H.GZ, H.BB])}, { mode = "ordered" }, function(p) __t314 = p end)
+    `);
+    s.drainJobs();
+    s.exec('Transit.Nav.FollowMulti(__t314)');
+    s.arriveAtStop(H.XR);
+    // Open RouteSheet via the Pill chevron (Pill.ExpandButton accessor)
+    s.exec('__script(Transit.Pill.ExpandButton(), "OnClick")');
+    s.advance(0.2);
+
+    const preState = s.json(`{
+      pill = Transit.Pill.State(),
+      down1 = Transit.RouteSheet.MoveDownButton(1):IsEnabled(),
+      up2 = Transit.RouteSheet.MoveUpButton(2):IsEnabled(),
+      rem1 = Transit.RouteSheet.RemoveStopButton(1):IsEnabled(),
+    }`);
+    assert.equal(preState.pill.pausedAtStop, true);
+    assert.equal(preState.pill.stopIdx, 1);
+    assert.match(preState.pill.nextText || '', /Ratchet/);
+    assert.equal(preState.down1, false, 'MoveDownButton(1) disabled while paused at stop 1');
+    assert.equal(preState.up2, false, 'MoveUpButton(2) disabled while paused at stop 1');
+    assert.equal(preState.rem1, false, 'RemoveStopButton(1) disabled while paused at stop 1');
+
+    // Swap stop 2 (Ratchet) and stop 3 (Gadgetzan) -> Pill.State().nextText updates live
+    s.exec('__script(Transit.RouteSheet.MoveDownButton(2), "OnClick")');
+    s.waitForSheet();
+    s.advance(0.2);
+    const midCheck = s.json(`(function()
+      local t = Transit.Nav.Trip()
+      local keys, legsMatch = {}, true
+      for i, v in ipairs(t.stops) do
+        keys[i] = v.key
+        if not t.multi.legs[i] or t.multi.legs[i].dest.key ~= v.key then legsMatch = false end
+      end
+      return { pill = Transit.Pill.State(), keys = keys, legsMatch = legsMatch }
+    end)()`);
+    assert.equal(midCheck.pill.pausedAtStop, true);
+    assert.equal(midCheck.pill.stopIdx, 1);
+    assert.match(midCheck.pill.nextText || '', /Gadgetzan/, 'Pill nextText updates live from Ratchet to Gadgetzan');
+    assert.deepEqual(midCheck.keys, ['fp25', 'fp40', 'fp80', 'fp18']);
+    assert.equal(midCheck.legsMatch, true, 'trip.multi.legs destinations match reordered stops');
+
+    // Swap stop 3 (Ratchet) and stop 4 (Booty Bay)
+    s.exec('__script(Transit.RouteSheet.MoveDownButton(3), "OnClick")');
+    s.waitForSheet();
+    const finalCheck = s.json(`(function()
+      local t = Transit.Nav.Trip()
+      local keys, legsMatch = {}, true
+      for i, v in ipairs(t.stops) do
+        keys[i] = v.key
+        if not t.multi.legs[i] or t.multi.legs[i].dest.key ~= v.key then legsMatch = false end
+      end
+      return { keys = keys, legsMatch = legsMatch }
+    end)()`);
+    assert.deepEqual(finalCheck.keys, ['fp25', 'fp40', 'fp18', 'fp80'], 'active trip stops updated live');
+    assert.equal(finalCheck.legsMatch, true, 'trip.multi.legs destinations stay synced after second reorder');
+    s.assertNoLuaErrors();
+  });
+
 });
