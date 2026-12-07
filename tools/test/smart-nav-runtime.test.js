@@ -139,3 +139,117 @@ test('RouteSheet toggles persist preferRoads / allowDropShortcuts', () => {
   assert.ok(o.labels.includes('Prefer roads') && o.labels.includes('Safe ledge shortcuts'));
   assert.deepEqual(o.after, [false, false]);
 });
+
+// ---------------------------------------------------------------------------
+//  v0.4.2 hotfix: flight points, phone settings, RouteSheet chips, pack status
+// ---------------------------------------------------------------------------
+test('State.RefreshTaxi never trusts isUndiscovered == false (Forever marks every node that way)', () => {
+  const h = newState();
+  h.file('tools\\test\\wow-mock.lua');
+  h.exec(`C_TaxiMap.GetTaxiNodesForMap = function(m)
+    if m == 1414 then return { { nodeID = 23, name = "Orgrimmar", isUndiscovered = false }, { nodeID = 25, name = "Crossroads", isUndiscovered = false } } end
+    return {}
+  end`);
+  for (const f of TOC) h.file(f);
+  h.exec(`
+    __fire("ADDON_LOADED", "iZeroth_Transit")
+    __fire("PLAYER_LOGIN")
+    for i = 1, 40 do __tick(0.05) end
+    local n = Transit.State.RefreshTaxi()
+    local _, count = Transit.State.KnownTaxi()
+    __out = { n = n, count = count, api = Transit.State.CharDB().taxiFromMapApi }
+  `);
+  const o = h.json('__out');
+  assert.equal(o.n, 0);
+  assert.equal(o.count, 0);
+  assert.ok(o.api == null);
+});
+
+test('TAXI_VERSION 3 wipes a polluted taxiVersion 2 cache on load', () => {
+  const h = boot();
+  const o = h.json(`(function()
+    local c = Transit.State.CharDB()
+    c.taxi = { [23] = true, [25] = true }; c.taxiFromMapApi = true; c.taxiVersion = 2
+    local c2 = Transit.State.CharDB()
+    local n = 0
+    for _ in pairs(c2.taxi) do n = n + 1 end
+    return { n = n, api = c2.taxiFromMapApi, v = c2.taxiVersion }
+  end)()`);
+  assert.equal(o.n, 0);
+  assert.ok(o.api == null);
+  assert.equal(o.v, 3);
+});
+
+test('iZeroth Phone settings list registers every Smart Nav switch', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'UI', 'PhoneApps.lua'), 'utf8');
+  const settings = src.slice(src.indexOf('settings = {'));
+  for (const [label, key] of [['Prefer roads', 'preferRoads'], ['Safe ledge shortcuts', 'allowDropShortcuts'],
+    ['Suggest land & re-book flights', 'allowSplitFlights'], ['Flight pill outside a trip', 'adHocFlightPill']]) {
+    assert.ok(settings.includes(`navSwitch("${label}", "${key}"`), label);
+  }
+});
+
+test('hosted RouteSheet shows Roads / Safe drops chips; clicking toggles, forgets terrain and replans', () => {
+  const h = newState();
+  h.file('tools\\test\\wow-mock.lua');
+  h.exec('__mock.knowGadgetzan = true');
+  for (const f of ['Base.lua', 'Kit.lua', 'Phone.lua', 'Apps.lua']) h.file('..\\iZeroth\\' + f);
+  for (const f of TOC) h.file(f);
+  h.exec(`
+    local function ticks(n) for i = 1, n do __tick(0.05) end end
+    __fire("ADDON_LOADED", "iZeroth_Transit")
+    __fire("PLAYER_LOGIN")
+    __fire("PLAYER_ENTERING_WORLD")
+    ticks(80)
+    Transit.Jobs.sliceMs = 250
+    iZeroth.SetMode(false); iZeroth.SetMode(true); ticks(10)
+    __script(iZeroth.AppButton("transit"), "OnClick"); ticks(6)
+    local eb = Transit.Palette.Edit()
+    eb:SetText("gadg"); __script(eb, "OnTextChanged", true)
+    __script(eb, "OnEnterPressed")
+    for i = 1, 6000 do __tick(0.05); local s = Transit.RouteSheet.State(); if s.shown and not s.loading then break end end
+    local forgets = 0
+    local orig = Transit.Terrain.Forget
+    Transit.Terrain.Forget = function(...) forgets = forgets + 1; return orig(...) end
+    local chips = Transit.RouteSheet.NavOptChips()
+    local out = { hosted = Transit.RouteSheet.Hosted(), n = chips and #chips or 0, labels = {}, shown = {} }
+    for i, c in ipairs(chips or {}) do out.labels[i] = c.text:GetText(); out.shown[i] = c:IsShown() end
+    out.before = { Transit.Nav.Settings().preferRoads, Transit.Nav.Settings().allowDropShortcuts }
+    for _, c in ipairs(chips) do __script(c, "OnClick") end
+    out.after = { Transit.Nav.Settings().preferRoads, Transit.Nav.Settings().allowDropShortcuts }
+    out.forgets = forgets
+    __out = out
+  `);
+  const o = h.json('__out');
+  assert.equal(o.hosted, true);
+  assert.deepEqual(o.labels, ['Roads', 'Safe drops']);
+  assert.deepEqual(o.shown, [true, true]);
+  assert.deepEqual(o.before, [true, true]);
+  assert.deepEqual(o.after, [false, false]);
+  assert.equal(o.forgets, 2);
+});
+
+test('NavEngine.Status / Terrain.Status report pack and decoder state', () => {
+  const h = boot();
+  const o = h.json(`(function()
+    local E, T = Transit.NavEngine, Transit.Terrain
+    local out = {}
+    local saved = C_EncodingUtil
+    C_EncodingUtil = nil
+    out.noDecoder = E.Status(0)
+    out.unknown = E.Status(12345)
+    C_EncodingUtil = { DecodeBase64 = function() end, DecompressString = function() end }
+    C_AddOns = C_AddOns or {}
+    local savedL = C_AddOns.IsAddOnLoadable
+    C_AddOns.IsAddOnLoadable = function() return true end
+    out.ready = E.Status(0)
+    C_AddOns.IsAddOnLoadable = savedL
+    C_EncodingUtil = saved
+    out.terrain = T.Status(0)
+    return out
+  end)()`);
+  assert.equal(o.noDecoder, 'C_EncodingUtil unavailable');
+  assert.equal(o.unknown, 'no pack');
+  assert.equal(o.ready, 'EK ready (LoadOnDemand)');
+  assert.match(o.terrain, /terrain router \[/);
+});

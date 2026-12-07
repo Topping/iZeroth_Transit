@@ -693,6 +693,8 @@ function createSession(opts = {}) {
     __fire("PLAYER_LOGIN")
     __fire("PLAYER_ENTERING_WORLD")
     for i = 1, 80 do __tick(0.05) end
+    -- RefreshTaxi is a no-op on Forever: seed the discovered nodes the mock's map API lists
+    for _, m in ipairs({ 1414, 1415 }) do for _, n in ipairs(C_TaxiMap.GetTaxiNodesForMap(m) or {}) do if n.isUndiscovered == false then local c = Transit.State.CharDB(); c.taxi[n.nodeID] = true; c.taxiFromMapApi = true end end end
   `, '=e2e-boot');
 
   const seedMounted = (mounted = true) => {
@@ -835,7 +837,8 @@ function createSession(opts = {}) {
           __mock.knowAllTaxis = true
           __mock.taxiNodeList = nil
           local c = Transit.State.CharDB(); c.taxi = {}
-          Transit.State.RefreshTaxi()
+          -- test seeding (RefreshTaxi is a no-op on Forever)
+for _, m in ipairs({ 1414, 1415 }) do for _, n in ipairs(C_TaxiMap.GetTaxiNodesForMap(m) or {}) do if n.isUndiscovered == false then local c = Transit.State.CharDB(); c.taxi[n.nodeID] = true; c.taxiFromMapApi = true end end end
         `, '=setTaxiAll');
       } else {
         const list = Array.isArray(knownTaxi) ? knownTaxi : [];
@@ -846,7 +849,8 @@ function createSession(opts = {}) {
           __mock.taxiNodeList = { ${setMap} }
           __mock.taxiNodes = { [1414] = { ${nodes} }, [1415] = { ${nodes} } }
           local c = Transit.State.CharDB(); c.taxi = {}
-          Transit.State.RefreshTaxi()
+          -- test seeding (RefreshTaxi is a no-op on Forever)
+for _, m in ipairs({ 1414, 1415 }) do for _, n in ipairs(C_TaxiMap.GetTaxiNodesForMap(m) or {}) do if n.isUndiscovered == false then local c = Transit.State.CharDB(); c.taxi[n.nodeID] = true; c.taxiFromMapApi = true end end end
         `, '=setTaxiList');
       }
     },

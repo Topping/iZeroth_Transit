@@ -34,9 +34,19 @@ function T.Available(map)
     return ok and r and true or false
 end
 
-function T.Status()
+function T.Status(map)
     if not Engine() then return "no walking router found (walk net paths)" end
-    return "terrain router" .. (T.lastReason and (", last search: " .. T.lastReason) or "")
+    if map == nil and type(GetInstanceInfo) == "function" then
+        -- continent of the player's current map, via the instance map id
+        local okI, _, _, _, _, _, _, _, instID = pcall(GetInstanceInfo or function() end)
+        if okI then map = instID end
+    end
+    local pack = ""
+    if engine and type(engine.Status) == "function" then
+        local ok, s = pcall(engine.Status, map)
+        if ok and s then pack = " [" .. tostring(s) .. "]" end
+    end
+    return "terrain router" .. pack .. (T.lastReason and (", last search: " .. T.lastReason) or "")
         .. (T.lastYards and string.format(", last path %d yd", T.lastYards) or "")
 end
 

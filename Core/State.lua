@@ -52,7 +52,7 @@ function S.DB()
     if type(TransitDB) ~= "table" then TransitDB = {} end
     return TransitDB
 end
-local TAXI_VERSION = 2
+local TAXI_VERSION = 3
 
 function S.CharDB()
     local db = S.DB()
@@ -175,25 +175,11 @@ end
 local CONTINENT_UIMAPS = { 1414, 1415 }  -- Kalimdor, Eastern Kingdoms
 local CONT_TO_UIMAP = { [0] = 1415, [1] = 1414 }
 
+-- Intentional no-op: Classic/Forever reports isUndiscovered == false for every flight
+-- master, so C_TaxiMap.GetTaxiNodesForMap cannot tell us what is discovered. Only
+-- S.CaptureTaxiMap (TAXIMAP_OPENED) and S.OnNewTaxiPath are authoritative.
 function S.RefreshTaxi()
-    if not C_TaxiMap then return 0 end
-    local c, n = S.CharDB(), 0
-    for _, m in ipairs(CONTINENT_UIMAPS) do
-        local ok, nodes = WS.Try("C_TaxiMap.GetTaxiNodesForMap", C_TaxiMap.GetTaxiNodesForMap, m)
-        if ok and type(nodes) == "table" then
-            for _, node in ipairs(nodes) do
-                local id = WS.Num(node.nodeID)
-                -- Only trust explicit isUndiscovered == false (standard MapTaxiNodeInfo omits it
-                -- and may list undiscovered flight masters too).
-                if id and node.isUndiscovered == false then
-                    if not c.taxi[id] then n = n + 1 end
-                    c.taxi[id] = true
-                    c.taxiFromMapApi = true
-                end
-            end
-        end
-    end
-    return n
+    return 0
 end
 
 local function taxiNodeKnown(node)

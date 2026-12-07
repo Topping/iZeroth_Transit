@@ -53,6 +53,51 @@ local function swap(to)
     chips, stops, stopRows, stopHeaders, W, RAIL_X, PLACE_X = to.chips, to.stops, to.stopRows, to.stopHeaders, to.W, to.RAIL_X, to.PLACE_X
     scrollY = to.scrollY or 0
 end
+
+-- Smart Nav option chips (Roads / Safe drops): live toggles shown while planning, in both floating and phone mode
+local NAV_OPTS = {
+    { key = "roads", label = "Roads", setting = "preferRoads", tip = "Prefer Azeroth's roads to avoid mobs" },
+    { key = "drops", label = "Safe drops", setting = "allowDropShortcuts", tip = "Allow safe one-way ledge shortcuts" },
+}
+local function navOptChips()
+    if cx.navOpt then return cx.navOpt end
+    local list = {}
+    for _, o in ipairs(NAV_OPTS) do
+        local c = K.Chip(bodyParent, o.label, { height = 22 })
+        c.navKey, c.navSetting = o.key, o.setting
+        c:SetScript("OnClick", function(self)
+            local st = Nav.Settings()
+            st[o.setting] = not (st[o.setting] ~= false)
+            self:SetSelected(st[o.setting] ~= false)
+            Nav.SettingsChanged()
+        end)
+        c:SetScript("OnEnter", function(self)
+            if GameTooltip and GameTooltip.SetOwner then
+                GameTooltip:SetOwner(self, "ANCHOR_TOP"); GameTooltip:SetText(o.tip); GameTooltip:Show()
+            end
+        end)
+        c:SetScript("OnLeave", function() if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end end)
+        c:Hide()
+        list[#list + 1] = c
+    end
+    cx.navOpt = list
+    return list
+end
+-- lays the chips out on one row at y; returns the y below it
+local function placeNavOpts(parent, y)
+    local x = 20
+    for _, c in ipairs(navOptChips()) do
+        c:SetSelected(Nav.Settings()[c.navSetting] ~= false)
+        c:ClearAllPoints(); c:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y)
+        c:Show()
+        x = x + (c:GetWidth() or 60) + 6
+    end
+    return y - 28
+end
+local function hideNavOpts()
+    if cx.navOpt then for _, c in ipairs(cx.navOpt) do c:Hide() end end
+end
+
 local function sync()
     local want = (hosted and hosted.host.active()) and hosted or floating
     if want ~= cx then
@@ -67,6 +112,7 @@ function S.Host(host)
     hosted = { W = host.width, RAIL_X = 58, PLACE_X = 74, chips = {}, stops = {}, stopRows = {}, stopHeaders = {}, scrollY = 0, host = host }
 end
 function S.Hosted() return cx.host ~= nil end
+function S.NavOptChips() return cx.navOpt end
 S.Sync = sync
 function S.ContentHeight() return frame and frame.__contentH or 0 end
 
@@ -452,6 +498,7 @@ local function render()
     for _, h in ipairs(stopHeaders) do h:Hide() end
     if segTrack then segTrack:Hide() end
     if addStopBtn then addStopBtn:Hide() end
+    hideNavOpts()
     if suggestBtn then suggestBtn:Hide(); suggestBtn:Disable() end
     if suggestBar then suggestBar:Hide() end
 
@@ -627,6 +674,7 @@ local function render()
         if n >= MAX_STOPS then addStopBtn:Disable(); addStopBtn:SetAlpha(0.4) else addStopBtn:Enable(); addStopBtn:SetAlpha(1) end
         addStopBtn:Show()
         y = y - 34
+        y = placeNavOpts(parent, y)
 
         if view.loading or view.err or not mp or not mp.complete then
             headline:SetText(view.loading and "…" or "No route")
@@ -693,6 +741,7 @@ local function render()
             addStopBtn:Enable(); addStopBtn:SetAlpha(1)
             addStopBtn:Show()
             y = y - 30
+            y = placeNavOpts(parent, y)
         end
         if view.loading or view.err or not it then
             headline:SetText(view.loading and "…" or "No route")

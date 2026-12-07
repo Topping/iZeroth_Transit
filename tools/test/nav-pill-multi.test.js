@@ -156,7 +156,8 @@ function createVM(opts = {}) {
       end
       return list
     end
-    Transit.State.RefreshTaxi()
+    -- test seeding (RefreshTaxi is a no-op on Forever)
+for _, m in ipairs({ 1414, 1415 }) do for _, n in ipairs(C_TaxiMap.GetTaxiNodesForMap(m) or {}) do if n.isUndiscovered == false then local c = Transit.State.CharDB(); c.taxi[n.nodeID] = true; c.taxiFromMapApi = true end end end
     Transit.State.Epochs(Transit.State.Now())
 
     function __drain()
