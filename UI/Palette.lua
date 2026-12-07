@@ -487,9 +487,6 @@ local function build()
         if st.guard > 0 then st.guard = st.guard - 1 end
         if st.estimateAt and now() >= st.estimateAt then queueEstimates() end
     end)
-    local ev = CreateFrame("Frame")
-    ev:RegisterEvent("PLAYER_REGEN_DISABLED")
-    ev:SetScript("OnEvent", function() if not my.host and ctx == my and frame:IsShown() and not st.demo then P.Close() end end)
     if not P.listeningFriends and WS.Friends and WS.Friends.On then
         P.listeningFriends = true
         WS.Friends.On(function(fev)
@@ -497,6 +494,23 @@ local function build()
         end)
     end
 end
+
+-------------------------------------------------------------------------------
+--  Combat: one module-level watcher (not one per build). Entering combat drops
+--  keyboard focus from every palette search field, floating or hosted, so
+--  movement and keybinds are never trapped, and hides the floating palette.
+-------------------------------------------------------------------------------
+local function dropFocus(eb)
+    if eb and eb.ClearFocus then pcall(eb.ClearFocus, eb) end
+end
+local combatWatch = CreateFrame("Frame")
+pcall(combatWatch.RegisterEvent, combatWatch, "PLAYER_REGEN_DISABLED")
+combatWatch:SetScript("OnEvent", function()
+    dropFocus(edit)
+    dropFocus(floating.edit)
+    dropFocus(hosted and hosted.edit)
+    if ctx == floating and frame and frame:IsShown() and not st.demo then P.Close() end
+end)
 
 -------------------------------------------------------------------------------
 --  Open, close, activate

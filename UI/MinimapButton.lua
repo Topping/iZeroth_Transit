@@ -13,7 +13,7 @@ local K, Nav = WS.Kit, WS.Nav
 local C = K.C
 local Quiet, Num = WS.Quiet, WS.Num
 
-local SIZE, DEFAULT_ANGLE = 32, 225
+local SIZE, DEFAULT_ANGLE = 32, 195   -- 195: clear of iZeroth's own minimap button at 220
 local button
 
 local function angle() local a = K.DB().minimapAngle; return Num(a) or DEFAULT_ANGLE end

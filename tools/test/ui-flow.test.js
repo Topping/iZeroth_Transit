@@ -274,3 +274,131 @@ test('POI ACL: hides chips & degrades gracefully without provider, and respects 
   assert.match(ally.mailSheet.subtitle, /Southshore|Dalaran/i);
   assert.equal(ally.bb.name, 'Booty Bay');
 });
+
+// ---------------------------------------------------------------------------
+//  WP-C0.3: combat focus trap & one Nav.SETTINGS list for every settings surface
+// ---------------------------------------------------------------------------
+const IZEROTH_DIR = path.resolve(ROOT, process.env.IZEROTH_DIR || path.join('..', 'iZeroth'));
+const IZEROTH_FILES = ['Base.lua', 'Kit.lua', 'Phone.lua', 'Apps.lua'];
+const NO_IZEROTH = IZEROTH_FILES.every(f => fs.existsSync(path.join(IZEROTH_DIR, f)))
+  ? false : `iZeroth host addon not found at ${IZEROTH_DIR} (set IZEROTH_DIR)`;
+
+test('PLAYER_REGEN_DISABLED clears focus on floating and hosted palette edit boxes (one module-level watcher)', () => {
+  const h = newState();
+  h.file('tools\\test\\wow-mock.lua');
+  loadAddon(h);
+  h.exec(`
+    __fire("ADDON_LOADED", "iZeroth_Transit")
+    __fire("PLAYER_LOGIN")
+    __fire("PLAYER_ENTERING_WORLD")
+    for i = 1, 20 do __tick(0.05) end
+    local P = Transit.Palette
+    local out = {}
+    -- floating: open, focus, enter combat -> unfocused and closed
+    P.Open()
+    for i = 1, 3 do __tick(0.05) end
+    local fe = P.Edit(); fe:SetFocus()
+    out.floatBefore = { shown = P.IsShown(), focus = fe.__focus }
+    __fire("PLAYER_REGEN_DISABLED")
+    for i = 1, 20 do __tick(0.05) end
+    out.floatAfter = { shown = P.IsShown(), focus = fe.__focus }
+    -- hosted (phone mode): focus the hosted edit box, enter combat -> unfocused
+    local parent = CreateFrame("Frame", nil, UIParent)
+    P.Host({ parent = parent, width = 360, active = function() return true end,
+      onShow = function() end, onEscape = function() end, onToggle = function() end })
+    local he = P.Edit()
+    out.distinct = he ~= fe
+    out.hosted = P.Hosted()
+    he:SetFocus()
+    out.hostedBefore = he.__focus
+    __fire("PLAYER_REGEN_DISABLED")
+    out.hostedAfter = he.__focus
+    out.log = __mock.log
+    __out = out
+  `);
+  const o = h.json('__out');
+  assert.ok(!/error/i.test((o.log || []).join('\n')), (o.log || []).join('\n'));
+  assert.deepEqual(o.floatBefore, { shown: true, focus: true });
+  assert.deepEqual(o.floatAfter, { shown: false, focus: false });
+  assert.equal(o.hosted, true);
+  assert.equal(o.distinct, true);
+  assert.equal(o.hostedBefore, true);
+  assert.equal(o.hostedAfter, false, 'hosted EditBox loses focus on combat entry');
+  const src = fs.readFileSync(path.join(ROOT, 'UI', 'Palette.lua'), 'utf8');
+  const buildSrc = src.slice(src.indexOf('local function build()'), src.indexOf('--  Combat: one module-level watcher'));
+  assert.ok(!buildSrc.includes('PLAYER_REGEN_DISABLED'), 'build() no longer creates a combat frame per context');
+});
+
+test('Nav.SETTINGS drives defaults and the RouteSheet popover (incl. allowFriendLoc); replan switches call SettingsChanged', () => {
+  const h = newState();
+  h.file('tools\\test\\wow-mock.lua');
+  loadAddon(h);
+  h.exec(`
+    __fire("ADDON_LOADED", "iZeroth_Transit")
+    __fire("PLAYER_LOGIN")
+    __fire("PLAYER_ENTERING_WORLD")
+    for i = 1, 20 do __tick(0.05) end
+    local Nav = Transit.Nav
+    local out = { keys = {}, labels = {}, defaults = {}, groups = {}, replan = {} }
+    for i, d in ipairs(Nav.SETTINGS) do
+      out.keys[i], out.labels[i], out.groups[i] = d.key, d.label, d.group
+      out.defaults[i] = Nav.Settings()[d.key] == d.default
+      out.replan[d.key] = d.replan == true
+    end
+    Transit.RouteSheet.ToggleSettings()
+    local pop = Transit.RouteSheet.Popover()
+    out.popLabels = {}
+    for i, t in ipairs(pop.toggles) do out.popLabels[i] = t.text:GetText() end
+    local changed = 0
+    local orig = Nav.SettingsChanged
+    Nav.SettingsChanged = function(...) changed = changed + 1; return orig(...) end
+    out.changes = {}
+    for i, d in ipairs(Nav.SETTINGS) do
+      local before = changed
+      __script(pop.toggles[i], "OnClick")
+      out.changes[d.key] = { flipped = Nav.Settings()[d.key] == not d.default, replanned = changed > before }
+    end
+    Nav.SettingsChanged = orig
+    out.friendLocOff = TransitDB.ui.allowFriendLoc
+    out.log = __mock.log
+    __out = out
+  `);
+  const o = h.json('__out');
+  assert.ok(!/error/i.test((o.log || []).join('\n')), (o.log || []).join('\n'));
+  for (const k of ['useHearth', 'useTeleports', 'minimapRoute', 'corpseRoute', 'allowFriendLoc',
+    'preferRoads', 'allowDropShortcuts', 'allowSplitFlights', 'adHocFlightPill']) {
+    assert.ok(o.keys.includes(k), 'Nav.SETTINGS has ' + k);
+  }
+  assert.equal(o.keys[0], 'useHearth', 'phone settings[1] stays "Use hearthstone"');
+  assert.ok(o.defaults.every(Boolean), 'Nav.Settings() applies every default');
+  assert.ok(o.groups.every(g => typeof g === 'string' && g.length > 0));
+  assert.deepEqual(o.popLabels, [...o.labels, 'Phone (iZeroth)'], 'popover lists Nav.SETTINGS in order');
+  assert.ok(o.popLabels.includes('Allow friend location requests'), 'standalone popover gains allowFriendLoc');
+  for (const k of o.keys) {
+    assert.equal(o.changes[k].flipped, true, k + ' toggles');
+    assert.equal(o.changes[k].replanned, o.replan[k], k + ' replan flag honoured');
+  }
+  assert.equal(o.friendLocOff, false);
+});
+
+test('Nav.SETTINGS parity: iZeroth phone Settings registers exactly the same switches', { skip: NO_IZEROTH }, () => {
+  const h = newState();
+  h.file('tools\\test\\wow-mock.lua');
+  for (const f of IZEROTH_FILES) h.file(path.join(IZEROTH_DIR, f));
+  loadAddon(h);
+  h.exec(`
+    __fire("ADDON_LOADED", "iZeroth_Transit")
+    __fire("PLAYER_LOGIN")
+    local list = iZeroth.GetApp("transit").settings
+    local out = { phone = {}, nav = {} }
+    for i, s in ipairs(list) do out.phone[i] = s[1] end
+    for i, d in ipairs(Transit.Nav.SETTINGS) do out.nav[i] = d.label end
+    local before = Transit.Nav.Settings().allowFriendLoc
+    for i, s in ipairs(list) do if s[1] == "Allow friend location requests" then s[3](false) end end
+    out.friend = { before, TransitDB.ui.allowFriendLoc }
+    __out = out
+  `);
+  const o = h.json('__out');
+  assert.deepEqual(o.phone, o.nav);
+  assert.deepEqual(o.friend, [true, false]);
+});
