@@ -21,7 +21,7 @@ const TOC = fs.readFileSync(path.join(ROOT, 'iZeroth_Transit.toc'), 'utf8')
   .filter(l => l && !l.startsWith('#'))
   .map(l => l.trim());
 
-const MEDIA = path.join(ROOT, '..', 'iZeroth', 'Media');
+const MEDIA = path.join(ROOT, 'Media');
 
 const H = {
   OG: { key: 'fp23', name: 'Orgrimmar', zone: 'Durotar', kind: 'Flight master', icon: 'feather', map: 1, x: 1677.6, y: -4315.7 },
