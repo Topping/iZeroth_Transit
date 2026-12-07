@@ -14,12 +14,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { newState, ROOT } = require('./lua-harness');
-
-const TOC = fs.readFileSync(path.join(ROOT, 'iZeroth_Transit.toc'), 'utf8')
-  .split(/\r?\n/)
-  .filter(l => l && !l.startsWith('#'))
-  .map(l => l.trim());
+const { ROOT } = require('./lua-harness');
+const { createSession, assertClean, luaVal } = require('./session');
 
 const MEDIA = path.join(ROOT, 'Media');
 
@@ -38,155 +34,32 @@ const A = {
   TH: { key: 'fp32', name: 'Theramore', zone: 'Dustwallow Marsh', kind: 'Flight master', icon: 'feather', map: 1, x: -3825.4, y: -4516.6 },
 };
 
-function luaVal(v) {
-  if (v === null || v === undefined) return 'nil';
-  if (typeof v === 'boolean') return v ? 'true' : 'false';
-  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'nil';
-  if (typeof v === 'string') return JSON.stringify(v);
-  if (Array.isArray(v)) return '{ ' + v.map(luaVal).join(', ') + ' }';
-  const parts = [];
-  for (const [k, val] of Object.entries(v)) {
-    if (val === undefined) continue;
-    const keyExpr = /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? k : '[' + JSON.stringify(k) + ']';
-    parts.push(`${keyExpr} = ${luaVal(val)}`);
-  }
-  return '{ ' + parts.join(', ') + ' }';
-}
-
+// Standalone session with every flight master known; the corpse sits wherever __mock.corpse says (the corpse
+// lookup maps any uiMap position onto it while a ghost).
 function createVM(opts = {}) {
-  const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
-  h.exec(`
-    __mock.faction = ${luaVal(opts.faction || 'Horde')}
-    __mock.inst = ${opts.map !== undefined ? opts.map : 1}
-    __mock.px = ${opts.x !== undefined ? opts.x : H.OG.x}
-    __mock.py = ${opts.y !== undefined ? opts.y : H.OG.y}
-    __mock.knowGadgetzan = true
-    __mock.knowAllTaxis = true
-    __mock.ghost = false
-    __mock.corpse = nil
-    __mock.timers = {}
-    __mock.bindLocation = ${luaVal(opts.bindLocation || 'Orgrimmar')}
-    __mock.hearthStart = ${opts.hearthReady ? 0 : 50}
-    __mock.hearthDur = ${opts.hearthReady ? 0 : 3600}
-
-    function GetBindLocation() return __mock.bindLocation end
-    function UnitIsGhost() return __mock.ghost or false end
-    C_Container.GetItemCooldown = function() return __mock.hearthStart, __mock.hearthDur, 1 end
-
-    C_DeathInfo = {
-      GetCorpseMapPosition = function()
+  return createSession({
+    faction: opts.faction || 'Horde',
+    pos: { map: opts.map !== undefined ? opts.map : 1, x: opts.x !== undefined ? opts.x : H.OG.x, y: opts.y !== undefined ? opts.y : H.OG.y },
+    bindLocation: opts.bindLocation || 'Orgrimmar',
+    knownTaxi: 'graph',
+    sliceMs: 250,
+    pre: `
+      __mock.knowGadgetzan = true
+      __mock.hearthStart = ${opts.hearthReady ? 0 : 50}
+      __mock.hearthDur = ${opts.hearthReady ? 0 : 3600}
+      C_DeathInfo.GetCorpseMapPosition = function()
         if not __mock.corpse then return nil end
         return CreateVector2D(0.5, 0.5)
-      end,
-    }
-
-    local origWorldPos = C_Map.GetWorldPosFromMapPos
-    C_Map.GetWorldPosFromMapPos = function(id, pos)
-      if __mock.ghost and __mock.corpse and pos then
-        return __mock.corpse.map, CreateVector2D(__mock.corpse.x, __mock.corpse.y)
       end
-      return origWorldPos(id, pos)
-    end
-
-    C_Timer = {
-      After = function(sec, fn)
-        __mock.timers[#__mock.timers + 1] = { at = __mock.t + (sec or 0), fn = fn }
-      end,
-    }
-
-    local origTick = __tick
-    function __tick(dt)
-      origTick(dt)
-      for i = #__mock.timers, 1, -1 do
-        local tm = __mock.timers[i]
-        if __mock.t >= tm.at then
-          table.remove(__mock.timers, i)
-          tm.fn()
+      local origWorldPos = C_Map.GetWorldPosFromMapPos
+      C_Map.GetWorldPosFromMapPos = function(id, pos)
+        if __mock.ghost and __mock.corpse and pos then
+          return __mock.corpse.map, CreateVector2D(__mock.corpse.x, __mock.corpse.y)
         end
+        return origWorldPos(id, pos)
       end
-    end
-
-    -- Frame helpers matching UI/Kit expectations
-    local mt = getmetatable(UIParent)
-    local origIdx = mt.__index
-    local ext = {}
-    function ext:SetSize(w, hgt) self.__width = w; self.__height = hgt end
-    function ext:SetWidth(w) self.__width = w end
-    function ext:SetHeight(hgt) self.__height = hgt end
-    function ext:GetWidth() return self.__width or 1024 end
-    function ext:GetHeight() return self.__height or 768 end
-    function ext:SetMaxLines(n) self.__maxLines = n end
-    function ext:GetMaxLines() return self.__maxLines end
-    mt.__index = function(t, k) return ext[k] or origIdx(t, k) end
-
-    local origCreateFrame = CreateFrame
-    __mock.fontStrings = {}
-    function CreateFrame(kind, name, parent)
-      local f = origCreateFrame(kind, name, parent)
-      local origFS = f.CreateFontString
-      f.CreateFontString = function(self, ...)
-        local fs = origFS(self, ...)
-        __mock.fontStrings[#__mock.fontStrings + 1] = fs
-        return fs
-      end
-      return f
-    end
-  `);
-
-  for (const f of TOC) h.file(f);
-
-  h.exec(`
-    __fire("ADDON_LOADED", "iZeroth_Transit")
-    __fire("PLAYER_LOGIN")
-    __fire("PLAYER_ENTERING_WORLD")
-    for i = 1, 20 do __tick(0.05) end
-    Transit.Jobs.sliceMs = 250
-    Transit.Jobs.askedMs = 250
-
-    -- Grant all flight nodes from TransitGraph so multi-stop routes across continents work
-    C_TaxiMap.GetTaxiNodesForMap = function(uiMapID)
-      local list = {}
-      local cont = (uiMapID == 1415) and 0 or 1
-      for _, hub in ipairs(TransitGraph.hubs) do
-        if hub.kind == "fp" and hub.map == cont then
-          local nid = tonumber(string.match(hub.id, "^fp(%d+)$"))
-          if nid then list[#list + 1] = { nodeID = nid, isUndiscovered = false } end
-        end
-      end
-      return list
-    end
-    -- test seeding (RefreshTaxi is a no-op on Forever)
-for _, m in ipairs({ 1414, 1415 }) do for _, n in ipairs(C_TaxiMap.GetTaxiNodesForMap(m) or {}) do if n.isUndiscovered == false then local c = Transit.State.CharDB(); c.taxi[n.nodeID] = true; c.taxiFromMapApi = true end end end
-    Transit.State.Epochs(Transit.State.Now())
-
-    function __drain()
-      for i = 1, 2000 do
-        __tick(0.05)
-        if not Transit.Jobs.ForegroundBusy() and Transit.Jobs.BackgroundCount() == 0 then break end
-      end
-    end
-    function __advance(sec)
-      local steps = math.max(1, math.ceil(sec / 0.05))
-      local dt = sec / steps
-      for i = 1, steps do __tick(dt) end
-    end
-    function __arriveAt(stop, dist)
-      dist = dist or 0
-      __mock.inst, __mock.px, __mock.py = stop.map, stop.x + dist, stop.y
-      for i = 1, 8 do __tick(0.05) end
-    end
-  `);
-  return h;
-}
-
-function assertClean(h) {
-  const out = h.json('{ log = __mock.log, failures = Transit.failures }');
-  for (const line of out.log) {
-    assert.ok(!/error/i.test(String(line)), 'Unexpected Lua error log: ' + line);
-  }
-  const failureKeys = Array.isArray(out.failures) ? out.failures : Object.keys(out.failures || {});
-  assert.equal(failureKeys.length, 0, 'Transit.failures must be empty: ' + JSON.stringify(out.failures));
+    `,
+  });
 }
 
 test('1. Single-stop backward compatibility (Nav.Trip().stops == nil, Pill unchanged)', () => {
@@ -436,12 +309,7 @@ test('6. Nav.NextStop() & Pill.NextButton() progression, final arrival, and clos
     -- Close button while paused stops entire multi-stop trip
     Transit.Nav.FollowMulti(__mp)
     __arriveAt(${luaVal(H.XR)}, 0)
-    for _, f in ipairs(__mock.frames) do
-      if f.__parent == TransitPill and f.__kind == "Button" and f.__width == 20 then
-        __script(f, "OnClick")
-        break
-      end
-    end
+    __script(Transit.Pill.CloseButton(), "OnClick")
     __advance(0.3)
     __afterClose = { hasTrip = Transit.Nav.Trip() ~= nil, shown = Transit.Pill.IsShown(), nbShown = Transit.Pill.NextButton():IsShown() }
   `);

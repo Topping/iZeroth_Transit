@@ -447,6 +447,7 @@ function View:buildEscape()
     escText:SetPoint("CENTER")
     escText:SetText("esc")
     esc:SetScript("OnClick", function() P.Close() end)
+    self.escBtn = esc
 
     local div = K.Divider(frame)
     div:SetPoint("TOPLEFT", frame, "TOPLEFT", 1, -52)
@@ -702,3 +703,10 @@ end
 P.Edit = function() return build().edit end
 P.FriendButton = function() return build().friendBtn end
 P.NearbyTile = function(i) return build().tiles[i] end
+P.EscButton = function() return build().escBtn end    -- floating palette only (nil when hosted)
+-- the shown "Home" shortcut chip, if the character has a hearthstone bind (tests)
+P.HomeChip = function()
+    for _, c in ipairs(build().chips) do
+        if c.quick and c.quick.icon == "home" and c:IsShown() then return c end
+    end
+end

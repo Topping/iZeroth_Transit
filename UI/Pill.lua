@@ -325,6 +325,8 @@ function PL.Arrived(name)
 end
 function PL.IsShown() return frame ~= nil and frame:IsShown() and not frame.__closing end
 function PL.NextButton() build(); return nextBtn end
+function PL.CloseButton() build(); return closeBtn end      -- tests: the hover close (x)
+function PL.ExpandButton() build(); return chevron end      -- tests: the chevron that toggles the route sheet
 function PL.Frame() return frame end   -- UI/Alerts.lua stacks its toasts under it
 function PL.State()
     local o = {}

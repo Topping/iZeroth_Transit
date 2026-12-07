@@ -419,7 +419,8 @@ test('spline: passes through interior nodes, ends at the leg control points', ()
   assert.ok(sp.total > 2 * Math.hypot(10, 5) - 1e-6 && sp.total < 30);
 });
 
-test('summary: periods and dock-to-dock times are sane (report written to tools/out)', { skip }, () => {
+// The report is printed; TRANSIT_TRANSPORTS_REPORT=<file> also writes it (tests never write into the repo).
+test('summary: periods and dock-to-dock times are sane (report printed / TRANSIT_TRANSPORTS_REPORT)', { skip }, () => {
   const out = compiled();
   const lines = ['route    kind  period   docks (arrive-depart)  travel s'];
   for (const rep of out.report) {
@@ -437,8 +438,6 @@ test('summary: periods and dock-to-dock times are sane (report written to tools/
       rep.docks.map(d => `${d.place.split(/[,(]/)[0].trim()} ${d.arrive.toFixed(1)}-${d.depart.toFixed(1)}`).join(' | ') + `  [${rep.legs.map(t => t.toFixed(1)).join(' / ')}]`);
   }
   const text = lines.join('\n') + '\n';
-  const dir = path.join(__dirname, '..', 'out');
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'transports-report.txt'), text);
+  if (process.env.TRANSIT_TRANSPORTS_REPORT) fs.writeFileSync(process.env.TRANSIT_TRANSPORTS_REPORT, text);
   console.log(text);
 });

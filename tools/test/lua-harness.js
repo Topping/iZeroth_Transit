@@ -5,7 +5,8 @@
 
 const fs = require('fs');
 const path = require('path');
-const { lua, lauxlib, lualib, to_luastring, to_jsstring } = require('fengari');
+const zlib = require('zlib');
+const { lua, lauxlib, lualib, to_luastring } = require('fengari');
 
 const ROOT = path.join(__dirname, '..', '..');
 
@@ -141,13 +142,43 @@ function newState(extraPrelude) {
       return h.exec(fs.readFileSync(abs, 'utf8'), '@' + norm);
     },
     json(expr) { const s = h.exec('return __json(' + expr + ')'); return JSON.parse(s); },
+    installEncoding() { return installEncoding(h); },
   };
   h.exec(PRELUDE, '=prelude');
   if (extraPrelude) h.exec(extraPrelude, '=extra');
   return h;
 }
 
+// C_EncodingUtil (DecodeBase64, DecompressString) and Enum.CompressionMethod on Node's zlib/Buffer, so
+// Core/NavEngine.lua decodes nav packs in tests as it does in game. installEncoding(h) or h.installEncoding().
+const COMPRESSION = { Deflate: 0, Zlib: 1, Gzip: 2 };
+function installEncoding(h) {
+  const L = h.L;
+  const argBytes = (L2, i) => (lua.lua_type(L2, i) === lua.LUA_TSTRING ? Buffer.from(lua.lua_tolstring(L2, i)) : null);
+  const pushBytes = (L2, buf) => { if (buf) lua.lua_pushstring(L2, new Uint8Array(buf)); else lua.lua_pushnil(L2); return 1; };
+  lua.lua_newtable(L);
+  lua.lua_pushjsfunction(L, (L2) => {
+    const b = argBytes(L2, 1);
+    return pushBytes(L2, b && Buffer.from(b.toString('latin1'), 'base64'));
+  });
+  lua.lua_setfield(L, -2, to_luastring('DecodeBase64'));
+  lua.lua_pushjsfunction(L, (L2) => {
+    const b = argBytes(L2, 1);
+    const m = lua.lua_tointeger(L2, 2);
+    if (!b) return pushBytes(L2, null);
+    try {
+      return pushBytes(L2, m === COMPRESSION.Deflate ? zlib.inflateRawSync(b) : m === COMPRESSION.Gzip ? zlib.gunzipSync(b) : zlib.inflateSync(b));
+    } catch (e) {
+      return pushBytes(L2, null);
+    }
+  });
+  lua.lua_setfield(L, -2, to_luastring('DecompressString'));
+  lua.lua_setglobal(L, to_luastring('C_EncodingUtil'));
+  h.exec(`Enum = Enum or {}; Enum.CompressionMethod = { Deflate = ${COMPRESSION.Deflate}, Zlib = ${COMPRESSION.Zlib}, Gzip = ${COMPRESSION.Gzip} }`);
+  return h;
+}
+
 // Data + planner files, in TOC order.
 const PLANNER_FILES = ['Data/Zones.lua', 'Data/Graph.lua', 'Data/SelfTest.lua', 'Core/Heap.lua', 'Core/Ground.lua', 'Core/Router.lua'];
 
-module.exports = { newState, PLANNER_FILES, ROOT, readToc, luaVal, toPosix };
+module.exports = { newState, PLANNER_FILES, ROOT, readToc, luaVal, luaStr, toPosix, installEncoding, COMPRESSION };

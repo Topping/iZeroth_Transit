@@ -7,8 +7,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const zlib = require('zlib');
-const { newState } = require('./lua-harness');
-const { installEncodingShim } = require('./encoding-shim');
+const { newState, installEncoding } = require('./lua-harness');
 
 const DX = [1, 1, 0, -1, -1, -1, 0, 1];
 const DY = [0, 1, 1, 1, 0, -1, -1, -1];
@@ -275,7 +274,7 @@ function openWorld() { return new NavWorld({ W: 40, H: 40 }).autoLink(); }
 //  Engine in fengari
 // ---------------------------------------------------------------------------
 function engine(packs) {
-  const h = installEncodingShim(newState());
+  const h = installEncoding(newState());
   h.exec('Transit = {}; WS = Transit');
   h.file('Core/Heap.lua');
   h.file('Core/Jobs.lua');

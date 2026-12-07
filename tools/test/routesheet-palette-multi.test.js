@@ -10,18 +10,10 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('fs');
-const path = require('path');
-const { newState, ROOT, readToc } = require('./lua-harness');
-
-const TOC = readToc('iZeroth_Transit.toc');
+const { createSession, assertClean, luaVal, NO_IZEROTH } = require('./session');
 
 // Optional host phone addon: IZEROTH_DIR, else the sibling checkout ../iZeroth. Floating (standalone) parts always
 // run; the hosted parts are subtests that skip with a clear message when the host addon is absent.
-const IZEROTH_DIR = path.resolve(ROOT, process.env.IZEROTH_DIR || path.join('..', 'iZeroth'));
-const IZEROTH_FILES = ['Base.lua', 'Kit.lua', 'Phone.lua', 'Apps.lua'];
-const HAVE_IZEROTH = IZEROTH_FILES.every(f => fs.existsSync(path.join(IZEROTH_DIR, f)));
-const NO_IZEROTH = HAVE_IZEROTH ? false : `iZeroth host addon not found at ${IZEROTH_DIR} (set IZEROTH_DIR or check out ../iZeroth)`;
 
 const H = {
   OG: { key: 'fp23', name: 'Orgrimmar', zone: 'Durotar', kind: 'Flight master', icon: 'feather', map: 1, x: 1677.6, y: -4315.7 },
@@ -43,118 +35,21 @@ const A = {
   NW: { key: 'nowhere:9999', name: 'Nowhere', zone: 'Void', kind: 'Point', icon: 'pin', map: 9999, x: 0, y: 0 },
 };
 
-function luaVal(v) {
-  if (v === null || v === undefined) return 'nil';
-  if (typeof v === 'boolean') return v ? 'true' : 'false';
-  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'nil';
-  if (typeof v === 'string') return JSON.stringify(v);
-  if (Array.isArray(v)) return '{ ' + v.map(luaVal).join(', ') + ' }';
-  const parts = [];
-  for (const [k, val] of Object.entries(v)) {
-    if (val === undefined) continue;
-    const keyExpr = /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? k : '[' + JSON.stringify(k) + ']';
-    parts.push(`${keyExpr} = ${luaVal(val)}`);
-  }
-  return '{ ' + parts.join(', ') + ' }';
-}
-
+// Floating (standalone) or hosted (phone mode) session with every flight master known.
 function createVM(opts = {}) {
-  const h = newState();
-  h.file('tools/test/wow-mock.lua');
-  h.exec(`
-    __mock.faction = ${luaVal(opts.faction || 'Horde')}
-    __mock.inst = ${opts.map !== undefined ? opts.map : 1}
-    __mock.px = ${opts.x !== undefined ? opts.x : H.OG.x}
-    __mock.py = ${opts.y !== undefined ? opts.y : H.OG.y}
-    __mock.knowGadgetzan = true
-    __mock.knowAllTaxis = true
-    __mock.bindLocation = ${luaVal(opts.bindLocation || 'Orgrimmar')}
-    __mock.hearthStart = ${opts.hearthReady ? 0 : 50}
-    __mock.hearthDur = ${opts.hearthReady ? 0 : 3600}
-    __mock.timers = {}
-    function GetBindLocation() return __mock.bindLocation end
-    function UnitIsGhost() return false end
-    C_Container.GetItemCooldown = function() return __mock.hearthStart, __mock.hearthDur, 1 end
-    C_Timer = { After = function(sec, fn) __mock.timers[#__mock.timers + 1] = { at = __mock.t + (sec or 0), fn = fn } end }
-    local origTick = __tick
-    function __tick(dt)
-      origTick(dt)
-      for i = #__mock.timers, 1, -1 do
-        local tm = __mock.timers[i]
-        if __mock.t >= tm.at then table.remove(__mock.timers, i); tm.fn() end
-      end
-    end
-
-    local mt = getmetatable(UIParent)
-    local origIdx = mt.__index
-    local ext = {}
-    function ext:SetSize(w, hgt) self.__width = w; self.__height = hgt end
-    function ext:SetWidth(w) self.__width = w end
-    function ext:SetHeight(hgt) self.__height = hgt end
-    function ext:GetWidth() return self.__width or 1024 end
-    function ext:GetHeight() return self.__height or 768 end
-    function ext:SetMaxLines(n) self.__maxLines = n end
-    function ext:Enable() self.__enabled = true end
-    function ext:Disable() self.__enabled = false end
-    function ext:IsEnabled() return self.__enabled ~= false end
-    function ext:SetVerticalScroll(v) self.__vscroll = v end
-    function ext:GetVerticalScroll() return self.__vscroll or 0 end
-    mt.__index = function(t, k) return ext[k] or origIdx(t, k) end
-  `);
-
-  if (opts.hosted) {
-    for (const f of IZEROTH_FILES) h.file(path.join(IZEROTH_DIR, f));
-  }
-  for (const f of TOC) h.file(f);
-
-  h.exec(`
-    __fire("ADDON_LOADED", "iZeroth_Transit")
-    __fire("PLAYER_LOGIN")
-    __fire("PLAYER_ENTERING_WORLD")
-    for i = 1, 20 do __tick(0.05) end
-    Transit.Jobs.sliceMs = 250
-    Transit.Jobs.askedMs = 250
-    C_TaxiMap.GetTaxiNodesForMap = function(uiMapID)
-      local list = {}
-      local cont = (uiMapID == 1415) and 0 or 1
-      for _, hub in ipairs(TransitGraph.hubs) do
-        if hub.kind == "fp" and hub.map == cont then
-          local nid = tonumber(string.match(hub.id, "^fp(%d+)$"))
-          if nid then list[#list + 1] = { nodeID = nid, isUndiscovered = false } end
-        end
-      end
-      return list
-    end
-    -- test seeding (RefreshTaxi is a no-op on Forever)
-for _, m in ipairs({ 1414, 1415 }) do for _, n in ipairs(C_TaxiMap.GetTaxiNodesForMap(m) or {}) do if n.isUndiscovered == false then local c = Transit.State.CharDB(); c.taxi[n.nodeID] = true; c.taxiFromMapApi = true end end end
-    Transit.State.Epochs(Transit.State.Now())
-    if ${opts.hosted ? 'true' : 'false'} then
-      iZeroth.SetMode(false); iZeroth.SetMode(true)
-      for i = 1, 10 do __tick(0.05) end
-    end
-    function __waitSheet()
-      for i = 1, 2000 do
-        __tick(0.05)
-        local s = Transit.RouteSheet.State()
-        if s.shown and not s.loading and not Transit.Jobs.ForegroundBusy() then return s end
-      end
-      return Transit.RouteSheet.State()
-    end
-    function __drain()
-      for i = 1, 2000 do
-        __tick(0.05)
-        if not Transit.Jobs.ForegroundBusy() and Transit.Jobs.BackgroundCount() == 0 then break end
-      end
-    end
-  `);
-  return h;
-}
-
-function assertClean(h) {
-  const out = h.json('{ log = __mock.log, failures = Transit.failures }');
-  for (const line of out.log) assert.ok(!/error/i.test(String(line)), 'Lua error: ' + line);
-  const fkeys = Array.isArray(out.failures) ? out.failures : Object.keys(out.failures || {});
-  assert.equal(fkeys.length, 0, 'Transit.failures must be empty: ' + JSON.stringify(out.failures));
+  return createSession({
+    mode: opts.hosted ? 'phone' : 'standalone',
+    faction: opts.faction || 'Horde',
+    pos: { map: opts.map !== undefined ? opts.map : 1, x: opts.x !== undefined ? opts.x : H.OG.x, y: opts.y !== undefined ? opts.y : H.OG.y },
+    bindLocation: opts.bindLocation || 'Orgrimmar',
+    knownTaxi: 'graph',
+    sliceMs: 250,
+    pre: `
+      __mock.knowGadgetzan = true
+      __mock.hearthStart = ${opts.hearthReady ? 0 : 50}
+      __mock.hearthDur = ${opts.hearthReady ? 0 : 3600}
+    `,
+  });
 }
 
 test('1. Single-stop backward compatibility, AddStopButton at N=1, and PlanTo reset', () => {
@@ -407,11 +302,9 @@ test('7. Palette.OpenPick (floating + hosted) & PhoneApps CanBack/OnBack/Widget/
     -- Pick via Home quick chip
     __script(Transit.RouteSheet.AddStopButton(), "OnClick")
     for i = 1, 4 do __tick(0.05) end
-    for _, f in ipairs(__mock.frames) do
-      if f.__parent == TransitPaletteFrame and f.__kind == "Button" and f.text and string.find(f.text:GetText() or "", "^Home") then
-        __script(f, "OnClick"); break
-      end
-    end
+    __homeChip = Transit.Palette.HomeChip()
+    __homeLabel = __homeChip and __homeChip.text and __homeChip.text:GetText()
+    __script(__homeChip, "OnClick")
     __afterHome = __waitSheet()
 
     -- Pick via Nearby tile (Flight)
@@ -434,11 +327,12 @@ test('7. Palette.OpenPick (floating + hosted) & PhoneApps CanBack/OnBack/Widget/
     eb:SetText("gadg"); __script(eb, "OnTextChanged", true); __script(eb, "OnEnterPressed")
     __afterOpen = __waitSheet()
   `);
-  const oF = hF.json('{ palPick = __palPick, afterEsc = __afterEsc, afterHome = __afterHome, afterNear = __afterNear, afterCombat = __afterCombat, afterOpen = __afterOpen }');
+  const oF = hF.json('{ palPick = __palPick, afterEsc = __afterEsc, afterHome = __afterHome, homeLabel = __homeLabel, afterNear = __afterNear, afterCombat = __afterCombat, afterOpen = __afterOpen }');
   assert.equal(oF.palPick.picking, true);
   assert.equal(oF.afterEsc.pal, false);
   assert.equal(oF.afterEsc.sheet.shown, true);
   assert.equal(oF.afterEsc.sheet.stopCount, 1);
+  assert.match(oF.homeLabel || '', /^Home/, 'Palette.HomeChip() is the "Home" quick chip');
   assert.equal(oF.afterHome.stopCount, 2);
   assert.equal(oF.afterNear.stopCount, 3);
   assert.equal(oF.afterCombat, false);
