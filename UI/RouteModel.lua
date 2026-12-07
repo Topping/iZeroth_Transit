@@ -32,6 +32,12 @@ function M.Bind(t) ui = t or {} end
 function M.OnChanged(fn) listeners[#listeners + 1] = fn end
 
 local function nextRev() revSeq = revSeq + 1; return revSeq end
+-- a planner job of ours ended (done, or dropped for another foreground job): once the planner is
+-- idle, M.RecoverDroppedJob re-plans when the view still waits on it (no polling)
+local function watchJob(job)
+    if type(job) ~= "table" then return end
+    Jobs.OnEnd(job, function() Jobs.WhenIdle(function() if M.RecoverDroppedJob then M.RecoverDroppedJob() end end) end)
+end
 M.NextRev = nextRev
 
 local function copyArray(arr)
@@ -352,6 +358,7 @@ local function replanMulti()
     end)
     if not done and view == v and v.rev == rev and v.loading then
         v.fgJob = job
+        watchJob(job)
     end
 end
 M.ReplanMulti = replanMulti
@@ -498,6 +505,7 @@ function M.RunSuggest()
     end)
     if not sugDone and view == v and v.rev == rev and v.suggestLoading then
         v.suggestFgJob = sugJob
+        watchJob(sugJob)
     end
 end
 
@@ -590,7 +598,7 @@ local function startPlan(v, at, plan)
     if ui.show then ui.show(at) end
     local rev = v.rev
     local job = plan(receive(v, rev))
-    if view == v and v.rev == rev and v.loading then v.fgJob = job end
+    if view == v and v.rev == rev and v.loading then v.fgJob = job; watchJob(job) end
 end
 
 function M.Clear()
@@ -685,6 +693,7 @@ local function downToOne(v, trip, rem)
     v.title = rem.name
     v.err = nil
     local ut = adopt(Nav.UpdateMultiStops({ rem }, nil, nil, nil), v)
+    if v.awaitingSingleReplan then Jobs.WhenIdle(function() if M.RecoverDroppedJob then M.RecoverDroppedJob() end end) end
     if ut then
         if same then
             v.res = ut.res or ut.plan
@@ -767,6 +776,7 @@ function M.Replan()
     local job = Nav.Plan(v.dest, receive(v, rev))
     if view == v and v.rev == rev and v.loading then
         v.fgJob = job
+        watchJob(job)
     end
 end
 
@@ -807,7 +817,7 @@ end
 local function recoverDroppedJob()
     local v = view
     if not v or v.demo then return false end
-    if v.loading and ((v.fgJob and not Jobs.IsForeground(v.fgJob)) or v.awaitingSingleReplan) and not Jobs.ForegroundBusy() then
+    if v.loading and ((v.fgJob and Jobs.Ended(v.fgJob)) or v.awaitingSingleReplan) and not Jobs.ForegroundBusy() then
         v.loading = false
         v.fgJob = nil
         v.awaitingSingleReplan = nil
@@ -820,7 +830,7 @@ local function recoverDroppedJob()
         end
         return true
     end
-    if v.suggestLoading and v.suggestFgJob and not Jobs.IsForeground(v.suggestFgJob) then
+    if v.suggestLoading and v.suggestFgJob and Jobs.Ended(v.suggestFgJob) then
         clearSuggest(v)
         v.rev = nextRev()
         changed()
@@ -834,7 +844,6 @@ M.RecoverDroppedJob = recoverDroppedJob
 function M.Poll()
     local v = view
     if not v then return true end
-    if recoverDroppedJob() then return true end
     local trip = Nav.Trip()
     if v.trip and v.trip == trip and not Jobs.ForegroundBusy() and M.Reconcile(trip) then changed(); return true end
     if v.trip and (v.trip.res ~= v.renderedRes or v.trip._rev ~= v.renderedTripRev) then changed(); return true end
@@ -846,7 +855,7 @@ local function onStopOrArrived(v)
     v.trip = nil
     v.seenDowngradeSeq = nil
     v.awaitingSingleReplan = nil
-    local wasKilled = v.loading and ((v.fgJob and not Jobs.IsForeground(v.fgJob)) or wasAwaiting)
+    local wasKilled = v.loading and ((v.fgJob and Jobs.Ended(v.fgJob)) or wasAwaiting)
     if wasKilled then
         v.loading = false
         v.fgJob = nil
@@ -868,12 +877,12 @@ end
 
 -- the followed multi-stop trip moved on (re-planned, paused, stepped): mirror it
 local function followMulti(v, ev, trip)
-    if v.loading and v.fgJob and (ev == "step" or not Jobs.IsForeground(v.fgJob)) then
+    if v.loading and v.fgJob and (ev == "step" or Jobs.Ended(v.fgJob)) then
         v.loading = false
         v.fgJob = nil
         v.rev = nextRev()
     end
-    if v.suggestLoading and v.suggestFgJob and (ev == "step" or not Jobs.IsForeground(v.suggestFgJob)) then
+    if v.suggestLoading and v.suggestFgJob and (ev == "step" or Jobs.Ended(v.suggestFgJob)) then
         clearSuggest(v)
         v.rev = nextRev()
     end
@@ -942,7 +951,7 @@ local function onTripEvent(v, ev, trip)
     elseif trip.stops == nil and ((not v.multi and (v.awaitingSingleReplan or (ev == "replan" and trip.res and trip.res.best)))
         or (v.multi and (trip._downgradeSeq or 0) > (v.seenDowngradeSeq or 0) and (ev == "replan" or ev == "replan_failed"))) then
         followSingle(v, ev, trip)
-    elseif v.loading and ((v.fgJob and not Jobs.IsForeground(v.fgJob)) or (v.awaitingSingleReplan and (v.multi or trip.stops ~= nil))) and not Jobs.ForegroundBusy() and not v.demo then
+    elseif v.loading and ((v.fgJob and Jobs.Ended(v.fgJob)) or (v.awaitingSingleReplan and (v.multi or trip.stops ~= nil))) and not Jobs.ForegroundBusy() and not v.demo then
         v.loading = false
         v.fgJob = nil
         v.awaitingSingleReplan = nil

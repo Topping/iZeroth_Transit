@@ -339,6 +339,15 @@ local function phoneOn() return WS.Phone and WS.Phone.ModeOn() and true or false
 
 function D.OnShow(fn) if type(fn) == "function" then showHooks[#showHooks + 1] = fn end end
 
+-- the board opens: ask the group and the guild about the routes it can only estimate
+-- (Core/ClockSync.lua: clock-share setting, combat deferral and per-scope cooldowns apply)
+D.OnShow(function()
+    local CS = WS.ClockSync
+    if not (CS and CS.QueryUncalibrated) then return end
+    CS.QueryUncalibrated("group")
+    CS.QueryUncalibrated("guild")
+end)
+
 function D.Open()
     if phoneOn() then WS.Phone.Open("departures"); return end
     local v = surf:Sync():build()

@@ -44,24 +44,30 @@ local FIT_VEL_WEIGHT = 3.0         -- velocity residual weight in fit cost
 local FIT_REL_WEIGHT = 2.0         -- offset-consistency weight in fit cost
 local RIDE_REFIT_MIN_GAP = 10.0    -- throttle redundant identical ride commits
 
-local SOURCE_MIN_ACC = {
-    ride = 0.2,
-    peer = 1.0,
-    twin = 1.5,
+local DOCK_NEAR = 60.0             -- yd: standing at a dock (ask peers about its uncalibrated routes)
+
+-- Accuracy floors (s), the one table for every source. Stored sources: ride (our own),
+-- peer (heard from another player), twin (derived from the twin route). Heard on the wire,
+-- by the sender's own source char: R (their ride), P (a peer reading relayed), T (their twin),
+-- X (an external read-only feed, phase-mapped).
+local MIN_ACC = {
+    ride = 0.2, peer = 1.0, twin = 1.5,
+    R = 1.0, P = 1.2, T = 1.5, X = 1.5,
 }
+local DEFAULT_WIRE_MIN_ACC = 1.2
+
+-- accuracy floor (s) for a source name or wire source char
+function C.MinAcc(src)
+    return MIN_ACC[src] or DEFAULT_WIRE_MIN_ACC
+end
 
 -------------------------------------------------------------------------------
 --  Math & helpers
 -------------------------------------------------------------------------------
-local function num(v)
-    if WS.Num then return WS.Num(v) end
-    if type(v) ~= "number" or v ~= v or v == huge or v == -huge then return nil end
-    return v
-end
+local num = WS.Num                 -- finite plain numbers only (Core/State.lua)
 
 local function isFinite(v)
-    local n = num(v)
-    return n ~= nil and n ~= huge and n ~= -huge
+    return num(v) ~= nil
 end
 
 local function nowSec()
@@ -103,26 +109,13 @@ local function normalizeSource(src)
 end
 
 local function realmKey()
-    if WS.Quiet and GetRealmName then
-        local ok, r = WS.Quiet("GetRealmName", GetRealmName)
-        if ok and type(r) == "string" and not (WS.IsSecret and WS.IsSecret(r)) and r ~= "" then
-            return r
-        end
-    elseif GetRealmName then
-        local ok, r = pcall(GetRealmName)
-        if ok and type(r) == "string" and r ~= "" then return r end
-    end
+    local ok, r = WS.Quiet("GetRealmName", GetRealmName)
+    if ok and type(r) == "string" and not WS.IsSecret(r) and r ~= "" then return r end
     return "default"
 end
 
 local function clockStore()
-    local db
-    if State and State.DB then
-        db = State.DB()
-    else
-        if type(TransitDB) ~= "table" then TransitDB = {} end
-        db = TransitDB
-    end
+    local db = State.DB()
     if type(db.clocks) ~= "table" then db.clocks = {} end
     local rk = realmKey()
     if type(db.clocks[rk]) ~= "table" then db.clocks[rk] = {} end
@@ -502,7 +495,7 @@ local function applyCalibration(routeKey, epoch, accuracy, source, sender, obser
     if now - at > MAX_AGE then return false, nil end
 
     local src = normalizeSource(source)
-    local minAcc = SOURCE_MIN_ACC[src] or 1.0
+    local minAcc = C.MinAcc(src)
     local acc = isFinite(accuracy) and accuracy or (src == "ride" and 1.0 or 2.0)
     if acc < minAcc then acc = minAcc end
     if acc >= route.period * 0.25 then return false, nil end
@@ -541,7 +534,7 @@ local function applyCalibration(routeKey, epoch, accuracy, source, sender, obser
         local twinRoute = getRoute(route.twin)
         if twinRoute then
             local twinEpoch = canonEpoch + (route.twinOffset or 0)
-            local twinAcc = max(SOURCE_MIN_ACC.twin, acc + 0.5)
+            local twinAcc = max(C.MinAcc("twin"), acc + 0.5)
             applyCalibration(route.twin, twinEpoch, twinAcc, "twin", routeKey, at, true)
         end
     end
@@ -592,6 +585,21 @@ function C.Epochs(now)
         note = string.format("%d %s (%s)", count, count == 1 and "route" or "routes", table.concat(parts, ", "))
     end
     return out, count, note
+end
+
+-- route keys without a usable epoch (catalog order); side (1 / 2) keeps routes open to that faction
+function C.Uncalibrated(now, side)
+    local t = isFinite(now) and now or nowSec()
+    local cat = buildCatalog()
+    local store = clockStore()
+    local out = {}
+    for i = 1, #cat.ordered do
+        local r = cat.ordered[i]
+        if not side or r.faction == 3 or r.faction == side then
+            if not isEntryValid(store[r.key], r, t) then out[#out + 1] = r.key end
+        end
+    end
+    return out
 end
 
 function C.Board(now)
@@ -891,14 +899,46 @@ end
 
 local function onTaxi()
     if not UnitOnTaxi then return false end
-    local ok, v
-    if WS.Quiet then
-        ok, v = WS.Quiet("UnitOnTaxi", UnitOnTaxi, "player")
-    else
-        ok, v = pcall(UnitOnTaxi, "player")
-    end
-    if not ok or (WS.IsSecret and WS.IsSecret(v)) then return false end
+    local ok, v = WS.Quiet("UnitOnTaxi", UnitOnTaxi, "player")
+    if not ok or WS.IsSecret(v) then return false end
     return v and true or false
+end
+
+-- Dock proximity: stepping up to a dock whose routes are not calibrated asks nearby
+-- players (dock YELL scope, ClockSync's own cooldowns apply). Edge-triggered: once per arrival.
+local nearDockSig = ""
+local function playerSide()
+    local R = WS.Router
+    if R and type(R.SideOf) == "function" and State.Faction then return R.SideOf(State.Faction()) end
+    return nil
+end
+local function dockCheck(map, x, y, t)
+    local cat = buildCatalog()
+    local store = clockStore()
+    local near, uncal = {}, {}
+    local side
+    for i = 1, #cat.ordered do
+        local r = cat.ordered[i]
+        for j = 1, #r.docks do
+            local d = r.docks[j]
+            if d.map == map and d.x and d.y then
+                local dx, dy = d.x - x, d.y - y
+                if dx * dx + dy * dy <= DOCK_NEAR * DOCK_NEAR then
+                    near[#near + 1] = r.key
+                    if side == nil then side = playerSide() or false end
+                    if (not side or r.faction == 3 or r.faction == side) and not isEntryValid(store[r.key], r, t) then
+                        uncal[#uncal + 1] = r.key
+                    end
+                    break
+                end
+            end
+        end
+    end
+    local sig = table.concat(near, ",")
+    if sig == nearDockSig then return end
+    nearDockSig = sig
+    local CS = WS.ClockSync
+    if #uncal > 0 and CS and type(CS.Query) == "function" then CS.Query(uncal, "dock") end
 end
 
 function C.Sample(now)
@@ -914,6 +954,7 @@ function C.Sample(now)
         rider.samples = {}
         return nil
     end
+    dockCheck(map, x, y, t)
 
     local cands = candidateRoutesAt(map, x, y)
     if #cands == 0 then
@@ -979,18 +1020,6 @@ function C.Sample(now)
 end
 
 -------------------------------------------------------------------------------
---  Frame driver (OnUpdate)
+--  Driver: one sample a second (WS.Every, Core/State.lua)
 -------------------------------------------------------------------------------
-if type(CreateFrame) == "function" then
-    local frame = CreateFrame("Frame")
-    local sampleAcc = 0
-    frame:SetScript("OnUpdate", function(_, dt)
-        sampleAcc = sampleAcc + (dt or 0)
-        if sampleAcc < SAMPLE_INTERVAL then return end
-        sampleAcc = 0
-        local ok, err = pcall(C.Sample)
-        if not ok and WS.failures then
-            WS.failures["Clock.Sample"] = WS.failures["Clock.Sample"] or tostring(err)
-        end
-    end)
-end
+WS.Every(SAMPLE_INTERVAL, "Clock.Sample", function() C.Sample() end)

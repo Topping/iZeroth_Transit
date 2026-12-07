@@ -29,17 +29,8 @@ local function hyp(ax, ay, bx, by)
     return sqrt(dx * dx + dy * dy)
 end
 
-local function num(v)
-    if WS.Num then return WS.Num(v) end
-    if type(v) ~= "number" or v ~= v then return nil end
-    return v
-end
-
-local function quiet(label, fn, ...)
-    if WS.Quiet then return WS.Quiet(label, fn, ...) end
-    if type(fn) ~= "function" then return false end
-    return pcall(fn, ...)
-end
+local num = WS.Num                 -- finite plain numbers only (Core/State.lua)
+local quiet = WS.Quiet
 
 -- Lazily resolve QuestieLoader._modules strictly read-only via rawget (zero writes).
 local function getModules()
@@ -160,14 +151,12 @@ local function categories(cls)
     return out
 end
 
-local function findNearest(catKey, map, px, py, side, cls, limit)
-    local spec = SPEC_BY_KEY[catKey]
-    if not spec then return {} end
-    local T, DB, Z = getModules()
-    if not T then return {} end
-    local rawIds = idsForSpec(T, DB, spec, cls)
-    if not rawIds then return {} end
+-- Projected spawns { id, x, y, faction } of one category on one continent, every faction
+-- (filtered per query), cached per QuestieDB table and (catKey, continent, class): the
+-- Questie scan runs once per session per key, names stay lazy (limit winners only).
+local spawnCache = setmetatable({}, { __mode = "k" })
 
+local function projectSpawns(spec, DB, Z, map, rawIds)
     local isObj = spec.kind == "object"
     local queryFn = isObj and DB.QueryObjectSingle or DB.QueryNPCSingle
     local ids = collectIdList(rawIds)
@@ -186,14 +175,10 @@ local function findNearest(catKey, map, px, py, side, cls, limit)
                 needInfer = true
             end
         else
-            if not okF then
-                fac = 0
-            else
-                fac = parseFriendly(fr)
-            end
+            fac = okF and parseFriendly(fr) or 0
         end
 
-        if needInfer or factionMatches(fac, side) then
+        if needInfer or fac ~= 0 then
             local okS, spawns = pcall(queryFn, id, "spawns")
             if okS and type(spawns) == "table" then
                 for area, pts in pairs(spawns) do
@@ -210,14 +195,8 @@ local function findNearest(catKey, map, px, py, side, cls, limit)
                                 local wx = c.x0 + p[2] / 100 * (c.x1 - c.x0)
                                 local wy = c.y0 + p[1] / 100 * (c.y1 - c.y0)
                                 local sf = needInfer and inferHubFaction(map, wx, wy) or fac
-                                if factionMatches(sf, side) then
-                                    list[#list + 1] = {
-                                        id = id,
-                                        x = wx,
-                                        y = wy,
-                                        d = hyp(px, py, wx, wy),
-                                        faction = sf,
-                                    }
+                                if sf ~= 0 then
+                                    list[#list + 1] = { id = id, x = wx, y = wy, faction = sf }
                                 end
                             end
                         end
@@ -228,6 +207,40 @@ local function findNearest(catKey, map, px, py, side, cls, limit)
 
         if i % YIELD_EVERY == 0 and HP and type(HP.CanYield) == "function" and HP.CanYield() then
             HP.Slice(t0)
+        end
+    end
+    return list
+end
+
+local function cachedSpawns(spec, catKey, T, DB, Z, map, cls)
+    local rawIds = idsForSpec(T, DB, spec, cls)
+    if not rawIds then return nil end
+    local byDb = spawnCache[DB]
+    if not byDb then byDb = {}; spawnCache[DB] = byDb end
+    local key = catKey .. ":" .. tostring(map) .. ":" .. (spec.class and tostring(cls) or "")
+    local list = byDb[key]
+    if not list then
+        list = projectSpawns(spec, DB, Z, map, rawIds)
+        byDb[key] = list               -- stored only once complete (a dropped coroutine leaves no partial list)
+    end
+    return list
+end
+
+local function findNearest(catKey, map, px, py, side, cls, limit)
+    local spec = SPEC_BY_KEY[catKey]
+    if not spec then return {} end
+    local T, DB, Z = getModules()
+    if not T then return {} end
+    local spawns = cachedSpawns(spec, catKey, T, DB, Z, map, cls)
+    if not spawns then return {} end
+
+    local isObj = spec.kind == "object"
+    local queryFn = isObj and DB.QueryObjectSingle or DB.QueryNPCSingle
+    local list = {}
+    for i = 1, #spawns do
+        local sp = spawns[i]
+        if factionMatches(sp.faction, side) then
+            list[#list + 1] = { id = sp.id, x = sp.x, y = sp.y, faction = sp.faction, d = hyp(px, py, sp.x, sp.y) }
         end
     end
 

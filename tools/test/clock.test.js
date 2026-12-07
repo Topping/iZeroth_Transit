@@ -761,6 +761,215 @@ test('Consumer compatibility: State.Epochs and Router.NextDeparture consume WS.C
   assert.ok(Math.abs(res.liveDelta - 40) < 0.05);
 });
 
+test('State helpers: WS.Num rejects NaN/+-inf, ShortName/IsSelfSender, IsGhost, CharDB "?" guard and version-gated Migrate', () => {
+  const h = bootClock();
+  const res = h.json(`(function()
+    local W, S = Transit, Transit.State
+    local out = {
+      numInf = W.Num(math.huge) == nil, numNegInf = W.Num(-math.huge) == nil, numNaN = W.Num(0/0) == nil,
+      numOk = W.Num(4.5), numStr = W.Num("4") == nil,
+      short = W.ShortName("Peer-Some Realm"), shortBad = W.ShortName(nil),
+      me = W.PlayerShortName(),
+      selfA = W.IsSelfSender("tester-Testrealm"), selfB = W.IsSelfSender("Other-Testrealm"), selfC = W.IsSelfSender(""),
+      ghost0 = S.IsGhost(),
+    }
+    function UnitIsGhost() return true end
+    out.ghost1 = S.IsGhost()
+    UnitIsGhost = nil
+    out.ghost2 = S.IsGhost()
+
+    -- unknown name: a transient character table, nothing written under "?-Testrealm"
+    local realName = UnitName
+    UnitName = function() return nil end
+    local c1, k1 = S.CharDB()
+    c1.taxi[7] = true
+    local c2 = S.CharDB()
+    out.transientKey = k1 == nil
+    out.transientSame = c1 == c2
+    local polluted = 0
+    for k in pairs(TransitDB.chars) do if string.find(k, "?", 1, true) then polluted = polluted + 1 end end
+    out.polluted = polluted
+    UnitName = realName
+    local c3, k3 = S.CharDB()
+    out.realKey = k3
+    out.realFresh = c3.taxi[7] == nil
+
+    -- an older save: legacy keys and "?" characters dropped once, schema stamped
+    TransitDB = { version = 1, lookahead = 3, spiritDisplay = "x", ui = "bad",
+      chars = { ["?-Testrealm"] = { taxi = {} }, ["Tester-?"] = {}, ["Tester-Testrealm"] = { taxi = { [5] = true }, taxiVersion = 3 } } }
+    local db = S.DB()
+    out.schema = db.schema
+    out.lookahead = db.lookahead == nil and db.spiritDisplay == nil
+    local keys = {}
+    for k in pairs(db.chars) do keys[#keys + 1] = k end
+    table.sort(keys)
+    out.keys = keys
+    out.kept = S.CharDB().taxi[5] == true
+    out.uiTable = type(S.UI()) == "table" and S.UI() == TransitDB.ui
+    -- version-gated: a later "?" key is not swept again (S.CharDB never writes one)
+    db.chars["?-Late"] = {}
+    S.DB()
+    out.notResweep = db.chars["?-Late"] ~= nil
+    return out
+  end)()`);
+  assert.equal(res.numInf, true);
+  assert.equal(res.numNegInf, true);
+  assert.equal(res.numNaN, true);
+  assert.equal(res.numOk, 4.5);
+  assert.equal(res.numStr, true);
+  assert.equal(res.short, 'Peer');
+  assert.equal(res.shortBad, '');
+  assert.equal(res.me, 'Tester');
+  assert.equal(res.selfA, true, 'self sender: realm suffix and case ignored');
+  assert.equal(res.selfB, false);
+  assert.equal(res.selfC, false);
+  assert.equal(res.ghost0, false);
+  assert.equal(res.ghost1, true);
+  assert.equal(res.ghost2, false);
+  assert.equal(res.transientKey, true);
+  assert.equal(res.transientSame, true);
+  assert.equal(res.polluted, 0, 'no "?" character key written');
+  assert.equal(res.realKey, 'Tester-Testrealm');
+  assert.equal(res.realFresh, true);
+  assert.equal(res.schema, 2);
+  assert.equal(res.lookahead, true);
+  assert.deepEqual(res.keys, ['Tester-Testrealm']);
+  assert.equal(res.kept, true);
+  assert.equal(res.uiTable, true);
+  assert.equal(res.notResweep, true);
+});
+
+test('ClockSync inbound: srcChar floors via Clock.MinAcc, per sender:route 30 s throttle, and the 4 Hz tick sleeps when idle', () => {
+  const h = bootClock();
+  const res = h.json(`(function()
+    CS.ResetState()
+    __mock.sent = {}
+    local out = { minR = C.MinAcc("R"), minP = C.MinAcc("P"), minT = C.MinAcc("T"), minX = C.MinAcc("X"),
+      minRide = C.MinAcc("ride"), minPeer = C.MinAcc("peer"), minTwin = C.MinAcc("twin"), minUnknown = C.MinAcc("Z") }
+    out.asleep0 = not CS.Awake()
+
+    -- floors by the sender's own source char
+    local t0 = Transit.State.Now()
+    __fire("CHAT_MSG_ADDON", "iZTransit", string.format("T1|FERRY_WRAP|%.2f|0.3|%d|P", t0 - 40, math.floor(t0)), "GUILD", "PeerY-Testrealm")
+    out.accP = C.GetEntry("FERRY_WRAP").acc
+    __fire("CHAT_MSG_ADDON", "iZTransit", string.format("T1|TRAM_N|%.2f|0.3|%d|R", t0 - 40, math.floor(t0)), "GUILD", "PeerY-Testrealm")
+    out.accR = C.GetEntry("TRAM_N").acc
+
+    -- throttle: a second, better reading from the same sender and route inside 30 s is dropped
+    __fire("CHAT_MSG_ADDON", "iZTransit", string.format("T1|BOAT_AB|%.2f|3.0|%d|R", t0 - 20, math.floor(t0)), "GUILD", "PeerZ-Testrealm")
+    out.first = C.GetEntry("BOAT_AB").acc
+    __mock.t = __mock.t + 10
+    local t1 = Transit.State.Now()
+    __fire("CHAT_MSG_ADDON", "iZTransit", string.format("T1|BOAT_AB|%.2f|1.0|%d|R", t1 - 30, math.floor(t1)), "GUILD", "PeerZ-Testrealm")
+    out.throttled = C.GetEntry("BOAT_AB").acc
+    -- another sender is not throttled by PeerZ
+    __fire("CHAT_MSG_ADDON", "iZTransit", string.format("T1|BOAT_AB|%.2f|1.0|%d|R", t1 - 30, math.floor(t1)), "GUILD", "PeerW-Testrealm")
+    out.otherSender = C.GetEntry("BOAT_AB").by
+    -- 65 s later (past the throttle, and > 60 s fresher so peer arbitration takes it)
+    __mock.t = __mock.t + 65
+    local t2 = Transit.State.Now()
+    __fire("CHAT_MSG_ADDON", "iZTransit", string.format("T1|BOAT_AB|%.2f|1.0|%d|R", t2 - 25, math.floor(t2)), "GUILD", "PeerZ-Testrealm")
+    out.afterGap = C.GetEntry("BOAT_AB").by
+
+    -- tick: wakes on an inbound Q1, sleeps again once the reply went out
+    out.asleep1 = not CS.Awake()
+    __fire("CHAT_MSG_ADDON", "iZTransit", "Q1|BOAT_AB", "GUILD", "Asker-Testrealm")
+    out.awakeQ = CS.Awake()
+    for i = 1, 24 do __tick(0.25) end
+    out.replied = #__mock.sent
+    out.asleep2 = not CS.Awake()
+    -- combat-deferred sends wake it too
+    __mock.inCombat = true
+    CS.Query({ "TRAM_S" }, "group")
+    out.awakeDeferred = CS.Awake()
+    __mock.inCombat = false
+    __fire("PLAYER_REGEN_ENABLED")
+    out.asleep3 = not CS.Awake()
+    return out
+  end)()`);
+  assert.deepEqual([res.minR, res.minP, res.minT, res.minX], [1.0, 1.2, 1.5, 1.5]);
+  assert.deepEqual([res.minRide, res.minPeer, res.minTwin, res.minUnknown], [0.2, 1.0, 1.5, 1.2]);
+  assert.equal(res.asleep0, true, 'tick asleep with nothing queued');
+  assert.equal(res.accP, 1.2, 'relayed peer reading floored at 1.2 s');
+  assert.equal(res.accR, 1.0, "sender's own ride floored at 1.0 s");
+  assert.equal(res.first, 3.0);
+  assert.equal(res.throttled, 3.0, 'same sender and route within 30 s ignored');
+  assert.equal(res.otherSender, 'PeerW-Testrealm');
+  assert.equal(res.afterGap, 'PeerZ-Testrealm', 'accepted again after 30 s');
+  assert.equal(res.asleep1, true);
+  assert.equal(res.awakeQ, true, 'a queued reply wakes the tick');
+  assert.equal(res.replied, 1);
+  assert.equal(res.asleep2, true, 'asleep again once the reply is sent');
+  assert.equal(res.awakeDeferred, true);
+  assert.equal(res.asleep3, true);
+});
+
+test('ClockSync Q1 for uncalibrated routes: QueryUncalibrated (Departures open) and edge-triggered dock arrival', () => {
+  const h = bootClock();
+  const res = h.json(`(function()
+    TransitDB.clockShare = false
+    C.Calibrate("BOAT_AB", NOW - 30, 1.0, "ride", nil, NOW)
+    TransitDB.clockShare = true
+    CS.ResetState()
+    __mock.sent = {}
+    local out = { uncal = C.Uncalibrated() }
+    out.sentGuild = CS.QueryUncalibrated("guild")
+    out.guildMsg = __mock.sent[1] and __mock.sent[1].msg
+    out.guildChannel = __mock.sent[1] and __mock.sent[1].channel
+
+    -- standing at Isle West (FERRY_WRAP dock 1, uncalibrated): one YELL query for that route
+    __mock.sent = {}
+    __mock.inst, __mock.px, __mock.py = 1, 4005, 3002
+    C.Sample()
+    out.dockMsgs = #__mock.sent
+    out.dockMsg = __mock.sent[1] and __mock.sent[1].msg
+    out.dockChannel = __mock.sent[1] and __mock.sent[1].channel
+    __mock.t = __mock.t + 400
+    C.Sample()
+    out.stillThere = #__mock.sent
+    -- Harbor Alpha (BOAT_AB, calibrated): no query
+    __mock.inst, __mock.px, __mock.py = 0, 1003, 201
+    __mock.t = __mock.t + 400
+    C.Sample()
+    out.calibratedDock = #__mock.sent
+    return out
+  end)()`);
+  assert.deepEqual(res.uncal, ['FERRY_WRAP', 'TRAM_N', 'TRAM_S']);
+  assert.equal(res.sentGuild, true);
+  assert.equal(res.guildChannel, 'GUILD');
+  assert.equal(res.guildMsg, 'Q1|FERRY_WRAP,TRAM_N,TRAM_S');
+  assert.equal(res.dockMsgs, 1);
+  assert.equal(res.dockChannel, 'YELL');
+  assert.equal(res.dockMsg, 'Q1|FERRY_WRAP');
+  assert.equal(res.stillThere, 1, 'edge-triggered: no second query while standing at the same dock');
+  assert.equal(res.calibratedDock, 1, 'a calibrated dock asks nothing');
+});
+
+test('TripviewClockSync is dormant (no prefix, no listener) until a verified phase offset exists', () => {
+  const h = bootClock();
+  const res = h.json(`(function()
+    local function started()
+      for _, a in ipairs(CS.Adapters()) do if a.id == "tripview-ro" then return a.started end end
+    end
+    local out = { avail0 = TV.Adapter.IsAvailable(), started0 = started(),
+      prefix0 = __mock.prefixes["AzTripview"] == true, listen0 = Transit.Comm.Listening("AzTripview") }
+    TV.SetPhaseOffset("BOAT_AB", 12.5)
+    out.avail1 = TV.Adapter.IsAvailable()
+    out.started1 = started()
+    out.prefix1 = __mock.prefixes["AzTripview"] == true
+    out.listen1 = Transit.Comm.Listening("AzTripview")
+    return out
+  end)()`);
+  assert.equal(res.avail0, false);
+  assert.equal(res.started0, false);
+  assert.equal(res.prefix0, false, 'no AzTripview prefix registered while dormant');
+  assert.equal(res.listen0, false, 'no AzTripview listener while dormant');
+  assert.equal(res.avail1, true);
+  assert.equal(res.started1, true);
+  assert.equal(res.prefix1, true);
+  assert.equal(res.listen1, true);
+});
+
 test('Clean-room static hygiene: zero third-party refs in Clock/ClockSync and zero SendAddonMessage in TripviewClockSync', () => {
   const clockSrc = fs.readFileSync(path.join(ROOT, 'Core', 'Clock.lua'), 'utf8');
   const syncSrc = fs.readFileSync(path.join(ROOT, 'Core', 'ClockSync.lua'), 'utf8');

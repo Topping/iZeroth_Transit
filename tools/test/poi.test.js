@@ -8,6 +8,7 @@ const { newState } = require('./lua-harness');
 
 function makeBaseState(opts = {}) {
   const h = newState();
+  h.file('Core/State.lua');          // WS.Num / WS.Quiet (POI and the Questie adapter keep no fallbacks)
   h.file('Core/Heap.lua');
   h.file('Core/Jobs.lua');
   if (opts.withStateMock) {
@@ -386,4 +387,86 @@ test('Questie adapter yields every 50 records inside a Core/Jobs coroutine witho
   assert.equal(o.queryCount, 160, 'scanned all 160 NPCs');
   assert.equal(o.count, 3);
   assert.equal(o.top, 'Inn 160', 'found closest NPC even at end of scan');
+});
+
+test('Questie adapter caches projected spawns per (category, continent, class); names stay lazy for the limit winners', () => {
+  const h = makeBaseState({ withStateMock: true, cls: 'WARRIOR' });
+  h.exec(MOCK_CMAP);
+  h.exec(`
+    local ids, npcs = {}, {}
+    for i = 1, 40 do
+      ids[i] = i
+      npcs[i] = { name = "Inn " .. i, friendlyToFaction = (i % 2 == 0) and "A" or "H", spawns = { [12] = { { 10 + i, 10 + i } } } }
+    end
+    __q = { friendlyToFaction = 0, spawns = 0, name = 0 }
+    QuestieLoader = { _modules = {
+      Townsfolk = { townsfolk = { Innkeeper = ids } },
+      QuestieDB = { QueryNPCSingle = function(id, field)
+        __q[field] = (__q[field] or 0) + 1
+        return npcs[id] and npcs[id][field]
+      end },
+      ZoneDB = { GetUiMapIdByAreaId = function(self, area) return area == 12 and 1415 or nil end },
+    } }
+    local a = Transit.POI.FindNearest("rest", 0, 500, 500, 1, "WARRIOR", 3)
+    __first = { friendly = __q.friendlyToFaction, spawns = __q.spawns, name = __q.name }
+    local b = Transit.POI.FindNearest("rest", 0, 800, 800, 2, "WARRIOR", 2)
+    local k = Transit.POI.FindNearest("rest", 1, 500, 500, 1, "WARRIOR", 3)
+    __out = { first = __first, after = __q, a = #a, b = #b, k = #k,
+      aFac = a[1] and a[1].faction, bFac = b[1] and b[1].faction, bName = b[1] and b[1].name }
+  `);
+  const o = h.json('__out');
+  assert.deepEqual(o.first, { friendly: 40, spawns: 40, name: 3 }, 'one scan; names only for the 3 winners');
+  assert.equal(o.a, 3);
+  assert.equal(o.b, 2);
+  assert.equal(o.aFac, 1);
+  assert.equal(o.bFac, 2, 'faction filtered per query from the shared cache');
+  assert.match(o.bName, /^Inn \d+$/);
+  // same continent and category again (other side, other spot): zero new scan queries, 2 new names;
+  // another continent: a new scan
+  assert.equal(o.after.name, 5);
+  assert.equal(o.after.friendlyToFaction, 80);
+  assert.equal(o.k, 0);
+});
+
+test('Core/Jobs: onEnd reports done / cancelled / error once; WhenIdle waits for the foreground; runaway background restarts are capped', () => {
+  const h = makeBaseState({ withStateMock: true });
+  h.exec(`
+    local J = Transit.Jobs
+    local log = {}
+    local function rec(tag) return function(status, err) log[#log + 1] = tag .. ":" .. status .. (err and ":err" or "") end end
+    local a = J.Foreground("a", function() coroutine.yield() end, rec("a"))
+    local b = J.Foreground("b", function() end, rec("b"))        -- replaces a
+    J.OnEnd(a, rec("a2"))                                          -- already ended: called at once
+    local idle = 0
+    J.WhenIdle(function() idle = idle + 1 end)
+    J.Step()                                                       -- b runs to the end
+    local c = J.Foreground("c", function() error("boom") end, rec("c"))
+    J.Step()
+    local bg = J.Background("bg", function() coroutine.yield() end, "t", "k1", rec("bg"))
+    local dup = J.Background("bg", function() end, "t", "k1", rec("dup"))
+    J.CancelBackground("t")
+    -- a background job pre-empted by foreground jobs again and again is dropped
+    J.maxRestarts = 3
+    local r = J.Background("runaway", function() coroutine.yield(); coroutine.yield() end, "r", nil, rec("r"))
+    for i = 1, 5 do
+      J.Step()                                                     -- r starts (yields)
+      J.Foreground("fg" .. i, function() end)                      -- r goes back to the start
+      J.Step()                                                     -- fg runs
+    end
+    __out = { log = log, idle = idle, aStatus = a.status, bStatus = b.status, cStatus = c.status, same = bg == dup,
+      bgLeft = J.BackgroundCount(), rStatus = r.status, rErr = r.err, prints = __prints or {} }
+  `);
+  const o = h.json('__out');
+  assert.deepEqual(o.log.slice(0, 4), ['a:cancelled', 'a2:cancelled', 'b:done', 'c:error:err']);
+  assert.deepEqual(o.log.slice(4, 6), ['bg:cancelled', 'dup:cancelled'], 'a keyed duplicate shares the queued job and its end');
+  assert.deepEqual(o.log.slice(6), ['r:cancelled:err']);
+  assert.equal(o.idle, 1);
+  assert.equal(o.aStatus, 'cancelled');
+  assert.equal(o.bStatus, 'done');
+  assert.equal(o.cStatus, 'error');
+  assert.equal(o.same, true);
+  assert.equal(o.bgLeft, 0);
+  assert.equal(o.rStatus, 'cancelled');
+  assert.equal(o.rErr, 'restarted too often');
+  assert.equal(o.prints.length, 1, 'the error was printed once');
 });

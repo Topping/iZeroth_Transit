@@ -16,9 +16,10 @@ local floor = math.floor
 --  Helpers (used by Spirit.lua and Main.lua too)
 -------------------------------------------------------------------------------
 function WS.IsSecret(v) return issecretvalue ~= nil and issecretvalue(v) and true or false end
--- a plain number, or nil when absent, secret or not a number
+-- a plain finite number, or nil when absent, secret, not a number, NaN or +-infinity
+local huge = math.huge
 function WS.Num(v)
-    if WS.IsSecret(v) or type(v) ~= "number" or v ~= v then return nil end
+    if WS.IsSecret(v) or type(v) ~= "number" or v ~= v or v == huge or v == -huge then return nil end
     return v
 end
 function WS.Print(msg)
@@ -48,22 +49,156 @@ function WS.Quiet(label, func, ...)
     return true, a, b, c, d, e
 end
 
+-- "Name-Realm" -> "Name" ("" for anything that is not a plain string)
+function WS.ShortName(name)
+    if type(name) ~= "string" or WS.IsSecret(name) then return "" end
+    return string.match(name, "^([^%-]+)") or name
+end
+-- the player's own name without the realm, or "" while unknown
+function WS.PlayerShortName()
+    local ok, n = WS.Quiet("UnitName", UnitName, "player")
+    if not ok or type(n) ~= "string" or WS.IsSecret(n) then return "" end
+    return WS.ShortName(n)
+end
+-- true when an addon message's sender is this player (realm suffix and case ignored)
+function WS.IsSelfSender(sender)
+    local me = WS.PlayerShortName()
+    if me == "" or type(sender) ~= "string" or WS.IsSecret(sender) or sender == "" then return false end
+    return string.lower(WS.ShortName(sender)) == string.lower(me)
+end
+
+-------------------------------------------------------------------------------
+--  WS.Every(interval, label, fn): one shared OnUpdate frame drives every ticker;
+--  fn() runs under pcall (the first failure per label lands in WS.failures),
+--  after S.TickClock (so S.Now is current whatever the frame order).
+--  -> handle with :Sleep() / :Wake() / :Stop(); the frame hides while every
+--  ticker sleeps.
+-------------------------------------------------------------------------------
+local tickers, tickFrame = {}, nil
+local function syncTickFrame()
+    if not tickFrame then return end
+    for i = 1, #tickers do
+        if not tickers[i].asleep then tickFrame:Show(); return end
+    end
+    tickFrame:Hide()
+end
+local Ticker = {}
+Ticker.__index = Ticker
+function Ticker:Sleep() if not self.asleep then self.asleep = true; self.acc = 0; syncTickFrame() end end
+function Ticker:Wake() if self.asleep and not self.stopped then self.asleep = false; syncTickFrame() end end
+function Ticker:Stop()
+    self.stopped, self.asleep = true, true
+    for i = #tickers, 1, -1 do if tickers[i] == self then table.remove(tickers, i) end end
+    syncTickFrame()
+end
+local function runTickers(_, dt)
+    dt = type(dt) == "number" and dt or 0
+    S.TickClock()                  -- tickers read S.Now(): same time base as Main's frame
+    for i = 1, #tickers do
+        local t = tickers[i]
+        if t and not t.asleep then
+            t.acc = t.acc + dt
+            if t.acc >= t.interval then
+                t.acc = 0
+                local ok, err = pcall(t.fn)
+                if not ok and not failed[t.label] then failed[t.label] = tostring(err) end
+            end
+        end
+    end
+end
+function WS.Every(interval, label, fn)
+    if type(fn) ~= "function" then return nil end
+    local t = setmetatable({ interval = WS.Num(interval) or 0, label = tostring(label or "ticker"), fn = fn, acc = 0 }, Ticker)
+    tickers[#tickers + 1] = t
+    if not tickFrame and type(CreateFrame) == "function" then
+        tickFrame = CreateFrame("Frame")
+        tickFrame:SetScript("OnUpdate", runTickers)
+    end
+    syncTickFrame()
+    return t
+end
+
+-------------------------------------------------------------------------------
+--  WS.Comm.Listen(prefix, fn): one CHAT_MSG_ADDON / BN_CHAT_MSG_ADDON dispatcher.
+--  Registers the prefix once; fn(msg, channel, sender, event) runs under pcall
+--  for every message on it (self-sent ones included: see WS.IsSelfSender).
+-------------------------------------------------------------------------------
+local Comm = {}
+WS.Comm = Comm
+local commHandlers, commFrame = {}, nil
+local function onAddonMessage(_, event, prefix, msg, channel, sender)
+    local list = type(prefix) == "string" and commHandlers[prefix]
+    if not list then return end
+    for i = 1, #list do
+        local ok, err = pcall(list[i], msg, channel, sender, event)
+        if not ok then local k = "Comm." .. prefix; if not failed[k] then failed[k] = tostring(err) end end
+    end
+end
+function Comm.Listen(prefix, fn)
+    if type(prefix) ~= "string" or prefix == "" or type(fn) ~= "function" then return false end
+    local list = commHandlers[prefix]
+    if not list then
+        list = {}
+        commHandlers[prefix] = list
+        if C_ChatInfo then WS.Quiet("RegisterAddonMessagePrefix", C_ChatInfo.RegisterAddonMessagePrefix, prefix) end
+    end
+    for i = 1, #list do if list[i] == fn then return true end end
+    list[#list + 1] = fn
+    if not commFrame and type(CreateFrame) == "function" then
+        commFrame = CreateFrame("Frame")
+        pcall(commFrame.RegisterEvent, commFrame, "CHAT_MSG_ADDON")
+        pcall(commFrame.RegisterEvent, commFrame, "BN_CHAT_MSG_ADDON")
+        commFrame:SetScript("OnEvent", onAddonMessage)
+    end
+    return true
+end
+function Comm.Listening(prefix) return commHandlers[prefix] ~= nil end
+
+-------------------------------------------------------------------------------
+--  SavedVariables: TransitDB (account), TransitDB.chars["Name-Realm"] (character),
+--  TransitDB.ui (settings). S.Migrate upgrades an older save once (TransitDB.schema).
+-------------------------------------------------------------------------------
+local DB_SCHEMA = 2
+local TAXI_VERSION = 3
+local LEGACY_KEYS = { "spiritFacingSign", "spiritDisplay", "lookahead" }
+
+-- a character key from before the "?" guard: a name or realm that was not known yet
+local function pollutedCharKey(k)
+    return type(k) ~= "string" or k == "" or string.find(k, "?", 1, true) ~= nil
+        or string.sub(k, 1, 1) == "-" or string.sub(k, -1) == "-"
+end
+
+function S.Migrate(db)
+    db = db or TransitDB
+    if type(db) ~= "table" then return end
+    local v = tonumber(db.schema) or 1
+    if v >= DB_SCHEMA then return end
+    for _, k in ipairs(LEGACY_KEYS) do db[k] = nil end
+    if db.ui ~= nil and type(db.ui) ~= "table" then db.ui = nil end
+    if type(db.chars) == "table" then
+        for k, c in pairs(db.chars) do
+            if pollutedCharKey(k) or type(c) ~= "table" then db.chars[k] = nil end
+        end
+    elseif db.chars ~= nil then
+        db.chars = nil
+    end
+    db.schema = DB_SCHEMA
+end
+
 function S.DB()
     if type(TransitDB) ~= "table" then TransitDB = {} end
+    if TransitDB.schema ~= DB_SCHEMA then S.Migrate(TransitDB) end
     return TransitDB
 end
-local TAXI_VERSION = 3
 
-function S.CharDB()
+-- the settings table TransitDB.ui (created when missing)
+function S.UI()
     local db = S.DB()
-    db.chars = db.chars or {}
-    local _, name = WS.Quiet("UnitName", UnitName, "player")
-    local _, realm = WS.Quiet("GetRealmName", GetRealmName)
-    if WS.IsSecret(name) or type(name) ~= "string" then name = "?" end
-    if WS.IsSecret(realm) or type(realm) ~= "string" then realm = "?" end
-    local key = name .. "-" .. realm
-    local c = db.chars[key]
-    if not c then c = {}; db.chars[key] = c end
+    if type(db.ui) ~= "table" then db.ui = {} end
+    return db.ui
+end
+
+local function initChar(c)
     c.speeds = c.speeds or { run = {}, mounted = {}, form = {} }
     if c.taxiVersion ~= TAXI_VERSION then
         c.taxi = {}
@@ -72,7 +207,35 @@ function S.CharDB()
         c.taxiVersion = TAXI_VERSION
     end
     c.taxi = c.taxi or {}
-    return c, key
+    return c
+end
+
+-- name / realm as a key part, or nil while unknown (secret, empty, "?")
+local function keyPart(ok, s)
+    if not ok or type(s) ~= "string" or WS.IsSecret(s) or s == "" or s == "?" or s == UNKNOWNOBJECT then return nil end
+    return s
+end
+local transientChar   -- name or realm not known yet (early login): kept off TransitDB.chars
+
+function S.CharDB()
+    local db = S.DB()
+    if type(db.chars) ~= "table" then db.chars = {} end
+    local name = keyPart(WS.Quiet("UnitName", UnitName, "player"))
+    local realm = keyPart(WS.Quiet("GetRealmName", GetRealmName))
+    if not (name and realm) then
+        transientChar = initChar(transientChar or {})
+        return transientChar, nil
+    end
+    local key = name .. "-" .. realm
+    local c = db.chars[key]
+    if type(c) ~= "table" then c = {}; db.chars[key] = c end
+    return initChar(c), key
+end
+
+-- true while the player is a ghost (released spirit)
+function S.IsGhost()
+    local ok, v = WS.Quiet("UnitIsGhost", UnitIsGhost, "player")
+    return ok and not WS.IsSecret(v) and v and true or false
 end
 
 -------------------------------------------------------------------------------
@@ -161,7 +324,7 @@ function S.SampleSpeed()
     if flag("IsSwimming", IsSwimming) or flag("IsFlying", IsFlying) then return end
     if IsOutdoors and flag("IsOutdoors", IsOutdoors) == false then return end
     local c = S.CharDB()
-    if flag("UnitIsGhost", UnitIsGhost, "player") then        -- a ghost runs faster: kept apart
+    if S.IsGhost() then                                         -- a ghost runs faster: kept apart
         c.speeds.ghost = c.speeds.ghost or {}
         push(c.speeds.ghost, cur)
         return
@@ -185,7 +348,7 @@ end
 function S.Speeds()
     local c = S.CharDB()
     local run = median(c.speeds.run) or 7.0
-    if flag("UnitIsGhost", UnitIsGhost, "player") then
+    if S.IsGhost() then
         return { run = (c.speeds.ghost and median(c.speeds.ghost)) or run * 1.25 }
     end
     local out = { run = run }
@@ -564,7 +727,7 @@ local function formSpell(form)
 end
 
 function S.NavOpts(overrides)
-    local ghost = flag("UnitIsGhost", UnitIsGhost, "player") and true or false
+    local ghost = S.IsGhost()
     local cur, run, _, swimNow = unitSpeeds()
     local live = cur                                -- moving: current; standing: the run pace on offer
     if run and (not live or run > live) then live = run end
@@ -590,8 +753,7 @@ function S.NavOpts(overrides)
     end
     raiseSwim(swimNow)                              -- Aquatic Form, swim-speed buffs
     if flag("IsSwimming", IsSwimming) then raiseSwim(cur) end
-    local ui = S.DB().ui
-    if type(ui) ~= "table" then ui = {} end
+    local ui = S.UI()
     local o = {
         profile = S.Faction(), ghost = ghost,
         mountSpeed = mount, footSpeed = indoorPace and mount or 1.0, swimSpeed = swim,
@@ -619,7 +781,6 @@ function S.BuildCtx(dest)
     ctx.teleports, info.teleports = S.Teleports(now, cls)
     ctx.epochs, info.epochCount, info.epochs = S.Epochs(now)
     ctx.flightTimes = WS.Flight and WS.Flight.LearnedTimes() or {}
-    local ui = S.DB().ui
-    ctx.allowSplitFlights = not (type(ui) == "table" and ui.allowSplitFlights == false)
+    ctx.allowSplitFlights = S.UI().allowSplitFlights ~= false
     return ctx, info
 end

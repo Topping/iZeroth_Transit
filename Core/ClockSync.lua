@@ -10,6 +10,11 @@
 --      outbound sends during InCombatLockdown(), enforces per-route cooldowns
 --      (>= 60 s group/guild, >= 300 s dock YELL), and uses randomized 1-5 s
 --      reply jitter with duplicate suppression when a peer already replied.
+--    * Inbound readings: floored by WS.Clock.MinAcc(srcChar), at most one per
+--      sender and route every 30 s.
+--    * CS.QueryUncalibrated(scope): asks for the routes without an epoch (the
+--      Departures board opening; Core/Clock.lua's dock arrival uses "dock").
+--    * The 4 Hz tick sleeps while no reply or combat-deferred send is queued.
 -------------------------------------------------------------------------------
 local WS = Transit or {}
 Transit = WS
@@ -17,7 +22,7 @@ local CS = {}
 WS.ClockSync = CS
 
 local State = WS.State
-local floor, max, huge = math.floor, math.max, math.huge
+local floor, huge = math.floor, math.huge
 
 -------------------------------------------------------------------------------
 --  Constants
@@ -33,8 +38,10 @@ local JITTER_MAX = 5.0             -- seconds maximum query reply jitter
 local MAX_DEFERRED = 32            -- bounded combat-deferral queue size
 local TICK_INTERVAL = 0.25         -- seconds between OnUpdate flushes
 
+local INBOUND_GAP = 30             -- seconds between accepted readings per sender and route
+local INBOUND_KEEP = 256           -- throttle entries kept before old ones are pruned
+
 local SRC_TO_CHAR = { ride = "R", peer = "P", twin = "T" }
-local CHAR_TO_MIN_ACC = { R = 1.0, P = 1.2, T = 1.5 }
 
 -------------------------------------------------------------------------------
 --  State
@@ -47,15 +54,14 @@ local lastQuery = {}               -- [scope] = monoTime
 local pendingReplies = {}          -- [scope .. ":" .. routeKey] = { routeKey, scope, dueAt, reading }
 local deferred = {}                -- ordered queue of deferred sends while in combat
 local deferredKeys = {}            -- [dedupeKey] = index/entry
+local lastInbound = {}             -- [sender .. ":" .. routeKey] = monoTime of the last accepted reading
+local inboundCount = 0
+local ticker                       -- WS.Every handle (asleep while nothing is queued)
 
 -------------------------------------------------------------------------------
 --  Helpers
 -------------------------------------------------------------------------------
-local function num(v)
-    if WS.Num then return WS.Num(v) end
-    if type(v) ~= "number" or v ~= v or v == huge or v == -huge then return nil end
-    return v
-end
+local num = WS.Num                 -- finite plain numbers only (Core/State.lua)
 
 local function monoNow()
     return GetTime and GetTime() or 0
@@ -66,40 +72,14 @@ local function serverNow()
     return monoNow()
 end
 
-local function shortName(name)
-    if type(name) ~= "string" then return "" end
-    return string.match(name, "^([^%-]+)") or name
-end
-
-local function playerShortName()
-    if not UnitName then return "" end
-    local ok, n
-    if WS.Quiet then
-        ok, n = WS.Quiet("UnitName", UnitName, "player")
-    else
-        ok, n = pcall(UnitName, "player")
-    end
-    if ok and type(n) == "string" and not (WS.IsSecret and WS.IsSecret(n)) then
-        return shortName(n)
-    end
-    return ""
-end
-
-local function isSelfSender(sender)
-    local me = playerShortName()
-    if me == "" or type(sender) ~= "string" or sender == "" then return false end
-    return string.lower(shortName(sender)) == string.lower(me)
-end
-
 local function shareEnabled()
-    local db
-    if State and State.DB then
-        db = State.DB()
-    else
-        db = TransitDB
-    end
-    if type(db) == "table" and db.clockShare == false then return false end
-    return true
+    return State.DB().clockShare ~= false
+end
+
+-- the tick runs only while a reply or a combat-deferred send waits
+local function syncTicker()
+    if not ticker then return end
+    if next(pendingReplies) ~= nil or #deferred > 0 then ticker:Wake() else ticker:Sleep() end
 end
 
 local function inCombat()
@@ -186,8 +166,6 @@ local function decodeReading(msg)
     local acc = tonumber(accStr)
     local at = tonumber(atStr)
     if not num(ep) or not num(acc) or not num(at) or acc < 0 then return nil end
-    local minAcc = CHAR_TO_MIN_ACC[srcChar] or 1.2
-    if acc < minAcc then acc = minAcc end
     return routeKey, ep, acc, at, srcChar
 end
 
@@ -237,16 +215,41 @@ local function suppressPendingReplies(routeKey, incomingAcc, incomingAt)
     end
 end
 
-local function handleInboundReading(routeKey, epoch, acc, observedAt, src, sender)
+-- true when this sender's reading of this route may be taken now (>= INBOUND_GAP since the last)
+local function inboundAllowed(sender, routeKey, t)
+    local key = (type(sender) == "string" and sender ~= "" and sender or "?") .. ":" .. routeKey
+    local prev = lastInbound[key]
+    if prev and (t - prev) < INBOUND_GAP then return false end
+    if not prev then
+        inboundCount = inboundCount + 1
+        if inboundCount > INBOUND_KEEP then
+            inboundCount = 0
+            for k, v in pairs(lastInbound) do
+                if (t - v) >= INBOUND_GAP then lastInbound[k] = nil else inboundCount = inboundCount + 1 end
+            end
+            inboundCount = inboundCount + 1
+        end
+    end
+    lastInbound[key] = t
+    return true
+end
+
+-- onReading(routeKey, epoch, acc, observedAt, src, sender, srcChar) for every adapter:
+-- srcChar is the sender's own source (wire char, see Clock.MinAcc) and sets the accuracy floor
+local function handleInboundReading(routeKey, epoch, acc, observedAt, src, sender, srcChar)
     if type(routeKey) ~= "string" or routeKey == "" then return end
     local ep = num(epoch)
     local a = num(acc)
     local at = num(observedAt)
-    if not ep or not a or not at then return end
+    if not ep or not a or not at or a < 0 then return end
+    local Clk = WS.Clock
+    local floorAcc = (Clk and type(Clk.MinAcc) == "function") and Clk.MinAcc(srcChar or "P") or 1.2
+    if a < floorAcc then a = floorAcc end
+    if not inboundAllowed(sender, routeKey, monoNow()) then return end
 
     suppressPendingReplies(routeKey, a, at)
+    syncTicker()
 
-    local Clk = WS.Clock
     if Clk and type(Clk.Calibrate) == "function" then
         pcall(Clk.Calibrate, routeKey, ep, a, src or "peer", sender, at)
     end
@@ -299,6 +302,7 @@ local function handleInboundQuery(routeKeys, channelOrScope, _sender)
             end
         end
     end
+    syncTicker()
 end
 
 -------------------------------------------------------------------------------
@@ -357,6 +361,7 @@ local function enqueueDeferred(item)
     end
     deferred[#deferred + 1] = item
     deferredKeys[item.dedupe] = item
+    syncTicker()
 end
 
 function CS.Broadcast(routeKey, reading, scope)
@@ -405,6 +410,18 @@ function CS.Query(routeKeys, scope)
     return dispatchQueryNow(routeKeys, s, t)
 end
 
+-- asks scope ("group" / "guild" / "dock") about every route with no usable epoch (open to the
+-- player's faction) -> true when a query went out
+function CS.QueryUncalibrated(scope)
+    local Clk = WS.Clock
+    if not (Clk and type(Clk.Uncalibrated) == "function") then return false end
+    local side
+    if WS.Router and type(WS.Router.SideOf) == "function" and State.Faction then side = WS.Router.SideOf(State.Faction()) end
+    local keys = Clk.Uncalibrated(nil, side)
+    if #keys == 0 then return false end
+    return CS.Query(keys, scope)
+end
+
 function CS.OnLocalCalibration(routeKey, reading)
     if not shareEnabled() then return end
     if type(routeKey) ~= "string" or type(reading) ~= "table" then return end
@@ -418,6 +435,7 @@ function CS.Tick(now)
         deferred = {}
         deferredKeys = {}
         pendingReplies = {}
+        syncTicker()
         return
     end
     if inCombat() then return end
@@ -458,6 +476,7 @@ function CS.Tick(now)
             end
         end
     end
+    syncTicker()
 end
 
 -------------------------------------------------------------------------------
@@ -534,7 +553,13 @@ function CS.ResetState()
     pendingReplies = {}
     deferred = {}
     deferredKeys = {}
+    lastInbound = {}
+    inboundCount = 0
+    syncTicker()
 end
+
+-- true while the reply tick is running (something is queued)
+function CS.Awake() return ticker ~= nil and not ticker.asleep end
 
 function CS.PendingCounts()
     local replies = 0
@@ -548,7 +573,7 @@ end
 local izOnReading = nil
 local izOnQuery = nil
 local izRegistered = false
-local izFrame = nil
+local izListening = false
 
 local function registerIzPrefix()
     if izRegistered then return true end
@@ -569,23 +594,17 @@ local izAdapter = {
         izOnReading = onReading
         izOnQuery = onQuery
         registerIzPrefix()
-        if not izFrame and type(CreateFrame) == "function" then
-            izFrame = CreateFrame("Frame")
-            pcall(izFrame.RegisterEvent, izFrame, "CHAT_MSG_ADDON")
-            izFrame:SetScript("OnEvent", function(_, event, prefix, msg, channel, sender)
-                if event ~= "CHAT_MSG_ADDON" or prefix ~= PREFIX then return end
-                if isSelfSender(sender) then return end
-                local rKey, ep, acc, at = decodeReading(msg)
-                if rKey then
-                    if izOnReading then izOnReading(rKey, ep, acc, at, "peer", sender) end
-                    return
-                end
-                local qKeys = decodeQuery(msg)
-                if qKeys then
-                    if izOnQuery then izOnQuery(qKeys, channel, sender) end
-                end
-            end)
-        end
+        if izListening then return end
+        izListening = WS.Comm.Listen(PREFIX, function(msg, channel, sender, event)
+            if event ~= "CHAT_MSG_ADDON" or WS.IsSelfSender(sender) then return end
+            local rKey, ep, acc, at, srcChar = decodeReading(msg)
+            if rKey then
+                if izOnReading then izOnReading(rKey, ep, acc, at, "peer", sender, srcChar) end
+                return
+            end
+            local qKeys = decodeQuery(msg)
+            if qKeys and izOnQuery then izOnQuery(qKeys, channel, sender) end
+        end)
     end,
     Broadcast = function(routeKey, reading, scope)
         if not (C_ChatInfo and type(C_ChatInfo.SendAddonMessage) == "function") then return false end
@@ -612,8 +631,11 @@ local izAdapter = {
 CS.RegisterAdapter(izAdapter)
 
 -------------------------------------------------------------------------------
---  Frame driver: login start, combat end flush, and jittered reply ticks
+--  Driver: login start, combat end flush, and the jittered reply tick (WS.Every,
+--  asleep while nothing is queued)
 -------------------------------------------------------------------------------
+ticker = WS.Every(TICK_INTERVAL, "ClockSync.Tick", function() CS.Tick() end)
+syncTicker()
 if type(CreateFrame) == "function" then
     local driver = CreateFrame("Frame")
     pcall(driver.RegisterEvent, driver, "PLAYER_LOGIN")
@@ -623,19 +645,7 @@ if type(CreateFrame) == "function" then
             CS.Start()
         elseif event == "PLAYER_REGEN_ENABLED" then
             local ok, err = pcall(CS.Tick)
-            if not ok and WS.failures then
-                WS.failures["ClockSync.Tick"] = WS.failures["ClockSync.Tick"] or tostring(err)
-            end
-        end
-    end)
-    local acc = 0
-    driver:SetScript("OnUpdate", function(_, dt)
-        acc = acc + (dt or 0)
-        if acc < TICK_INTERVAL then return end
-        acc = 0
-        local ok, err = pcall(CS.Tick)
-        if not ok and WS.failures then
-            WS.failures["ClockSync.Tick"] = WS.failures["ClockSync.Tick"] or tostring(err)
+            if not ok and not WS.failures["ClockSync.Tick"] then WS.failures["ClockSync.Tick"] = tostring(err) end
         end
     end)
 end
