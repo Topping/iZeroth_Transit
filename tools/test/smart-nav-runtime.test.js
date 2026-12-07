@@ -6,13 +6,21 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { newState, ROOT } = require('./lua-harness');
+const { newState, readToc, ROOT } = require('./lua-harness');
 
-const TOC = fs.readFileSync(path.join(ROOT, 'iZeroth_Transit.toc'), 'utf8').split(/\r?\n/).filter(l => l && !l.startsWith('#')).map(l => l.trim());
+const TOC = readToc('iZeroth_Transit.toc');
+
+// The host addon is a sibling checkout (../iZeroth) or IZEROTH_DIR. Standalone CI and isolated worktrees
+// do not have it, so only the hosted-UI test skips; every standalone assertion still runs.
+const IZEROTH_DIR = path.resolve(ROOT, process.env.IZEROTH_DIR || path.join('..', 'iZeroth'));
+const IZEROTH_FILES = ['Base.lua', 'Kit.lua', 'Phone.lua', 'Apps.lua'];
+const HAVE_IZEROTH = IZEROTH_FILES.every(f => fs.existsSync(path.join(IZEROTH_DIR, f)));
+const NO_IZEROTH = HAVE_IZEROTH ? false
+  : `iZeroth host addon not found at ${IZEROTH_DIR} (set IZEROTH_DIR or check out ../iZeroth)`;
 
 function boot() {
   const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
+  h.file('tools/test/wow-mock.lua');
   for (const f of TOC) h.file(f);
   h.exec(`
     __fire("ADDON_LOADED", "iZeroth_Transit")
@@ -145,7 +153,7 @@ test('RouteSheet toggles persist preferRoads / allowDropShortcuts', () => {
 // ---------------------------------------------------------------------------
 test('State.RefreshTaxi never trusts isUndiscovered == false (Forever marks every node that way)', () => {
   const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
+  h.file('tools/test/wow-mock.lua');
   h.exec(`C_TaxiMap.GetTaxiNodesForMap = function(m)
     if m == 1414 then return { { nodeID = 23, name = "Orgrimmar", isUndiscovered = false }, { nodeID = 25, name = "Crossroads", isUndiscovered = false } } end
     return {}
@@ -189,11 +197,11 @@ test('iZeroth Phone settings list registers every Smart Nav switch', () => {
   }
 });
 
-test('hosted RouteSheet shows Roads / Safe drops chips; clicking toggles, forgets terrain and replans', () => {
+test('hosted RouteSheet shows Roads / Safe drops chips; clicking toggles, forgets terrain and replans', { skip: NO_IZEROTH }, () => {
   const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
+  h.file('tools/test/wow-mock.lua');
   h.exec('__mock.knowGadgetzan = true');
-  for (const f of ['Base.lua', 'Kit.lua', 'Phone.lua', 'Apps.lua']) h.file('..\\iZeroth\\' + f);
+  for (const f of IZEROTH_FILES) h.file(path.join(IZEROTH_DIR, f));
   for (const f of TOC) h.file(f);
   h.exec(`
     local function ticks(n) for i = 1, n do __tick(0.05) end end

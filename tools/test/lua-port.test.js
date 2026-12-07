@@ -11,8 +11,9 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.join(__dirname, '..', '..');
-const TOC = fs.readFileSync(path.join(ROOT, 'iZeroth_Transit.toc'), 'utf8').split(/\r?\n/).filter(l => l && !l.startsWith('#')).map(l => l.trim());
+const { ROOT, readToc } = require('./lua-harness');
+
+const TOC = readToc('iZeroth_Transit.toc');
 const CORE = TOC.filter(f => f.startsWith('Core'));
 const ALLOWED_GLOBALS = new Set(['Transit', 'TransitDB', 'TransitGraph', 'TransitZones', 'TransitSelfTest', 'TransitRoutes', 'TransitFlightPaths', 'SLASH_TRANSIT1', 'SlashCmdList', 'BINDING_HEADER_TRANSIT', 'BINDING_NAME_TRANSIT_OPEN']);
 const KEYWORDS = new Set(['and', 'break', 'do', 'else', 'elseif', 'end', 'false', 'for', 'function', 'if', 'in', 'local', 'nil', 'not', 'or', 'repeat', 'return', 'then', 'true', 'until', 'while', 'goto']);

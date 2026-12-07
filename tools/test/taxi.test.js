@@ -5,14 +5,13 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { newState, ROOT } = require('./lua-harness');
+const { newState, readToc, ROOT } = require('./lua-harness');
 
-const TOC = fs.readFileSync(path.join(ROOT, 'iZeroth_Transit.toc'), 'utf8')
-  .split(/\r?\n/).filter(l => l && !l.startsWith('#')).map(l => l.trim());
+const TOC = readToc('iZeroth_Transit.toc');
 
 function boot(setupLua = '') {
   const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
+  h.file('tools/test/wow-mock.lua');
   if (setupLua) h.exec(setupLua);
   for (const f of TOC) h.file(f);
   return h;

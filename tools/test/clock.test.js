@@ -188,7 +188,7 @@ function buildFixturesLua() {
 
 function bootClock() {
   const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
+  h.file('tools/test/wow-mock.lua');
   h.exec(`
     -- Clean-room mock extensions for addon channels, group/guild, combat lockdown
     TransitDB = {}
@@ -214,10 +214,10 @@ function bootClock() {
     }
   `, '=clock-mock');
   h.exec(buildFixturesLua(), '=synthetic-routes');
-  h.file('Core\\State.lua');
-  h.file('Core\\Clock.lua');
-  h.file('Core\\ClockSync.lua');
-  h.file('Core\\Adapters\\TripviewClockSync.lua');
+  h.file('Core/State.lua');
+  h.file('Core/Clock.lua');
+  h.file('Core/ClockSync.lua');
+  h.file('Core/Adapters/TripviewClockSync.lua');
   h.exec('__fire("PLAYER_LOGIN"); C = Transit.Clock; CS = Transit.ClockSync; TV = Transit.TripviewClockSync; NOW = Transit.State.Now()', '=boot');
   return h;
 }
@@ -730,9 +730,9 @@ test('Freshness arbitration: local "ride" outranks "peer" and self-heals disagre
 
 test('Consumer compatibility: State.Epochs and Router.NextDeparture consume WS.Clock cleanly', () => {
   const h = bootClock();
-  h.file('Core\\Heap.lua');
-  h.file('Core\\Ground.lua');
-  h.file('Core\\Router.lua');
+  h.file('Core/Heap.lua');
+  h.file('Core/Ground.lua');
+  h.file('Core/Router.lua');
   const res = h.json(`(function()
     local epEmpty, nEmpty = Transit.State.Epochs(NOW)
     local route = TransitGraph.transports[1] -- BOAT_AB
