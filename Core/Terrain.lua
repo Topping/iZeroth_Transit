@@ -4,7 +4,8 @@
 --  continent packs) is called through:
 --    Find(map, {x,y,z}, {x,y,z}, callback(points|nil, cost|reason, job), opts)
 --    FindMany(map, point, targets, callback(costs|nil, reason, job), opts, reverse)
---    Available(map), Cancel(job)
+--    Available(map), Cancel(job), ProfileKey(opts)
+--  opts.lane = "background" for polylines nobody is blocked on.
 --  with points in UnitPosition's frame, as ours are. Where a pack covers the
 --  map the spirit walks its path (round cliffs and water); elsewhere the walk net's.
 -------------------------------------------------------------------------------
@@ -59,10 +60,13 @@ function T.Cancel()
     job, token, pending = nil, nil, nil
 end
 
+-- the trip is over: the spirit's search, every open planner batch and every
+-- polyline search still running are cancelled (finished paths stay cached)
 function T.Forget()
     T.Cancel()
     led = nil
     if T.DropSearches then T.DropSearches() end
+    if T.DropPathSearches then T.DropPathSearches() end
 end
 
 -- Is the spirit already on (or about to get) a terrain path to this target?
@@ -91,10 +95,30 @@ local function navOpts(extra)
     return o
 end
 
--- cache signature of the options that change a path
-local function sig(o)
-    return table.concat({ tostring(o.profile), o.ghost and "g" or "l", string.format("%.2f", o.mountSpeed or 1),
-        string.format("%.2f", o.swimSpeed or 0), o.preferRoads and "r" or "n", o.allowDrops and "d" or "n" }, ",")
+-- cache key of the options that change a path: WS.NavEngine.ProfileKey (the one
+-- normaliser); the fallback only serves a missing engine, where nothing is searched
+local function profileKey(o)
+    local e = Engine()
+    if e and type(e.ProfileKey) == "function" then
+        local ok, k = pcall(e.ProfileKey, o)
+        if ok and type(k) == "string" then return k end
+    end
+    return tostring(o.profile) .. (o.ghost and ",g" or ",l")
+end
+
+local function copy(o, extra)
+    local t = {}
+    for k, v in pairs(o) do t[k] = v end
+    if extra then for k, v in pairs(extra) do t[k] = v end end
+    return t
+end
+
+local function clock()
+    if type(GetTime) == "function" then
+        local ok, t = pcall(GetTime)
+        if ok and type(t) == "number" then return t end
+    end
+    return nil
 end
 
 local function toPoints(points)
@@ -109,18 +133,51 @@ local function toPoints(points)
 end
 
 -------------------------------------------------------------------------------
---  Paths between fixed points (the world map's line): found once, kept
+--  Paths between fixed points (the world map's line): found once, kept.
+--  Entries: { waiting = {cb...}, job = handle } while searching, { pts } once
+--  found, { failedUntil = t } for NEG_TTL seconds after a failed search (no
+--  clock: dropped at once), so a failure is retried instead of wedging the key.
+--  Searches go on the engine's background lane: they never hold up a plan.
 -------------------------------------------------------------------------------
 local pathCache, pathOrder = {}, {}
+local PATH_MAX, NEG_TTL = 40, 20
 local floor = math.floor
 local function r4(v) return floor(v / 4 + 0.5) end
+
+local function cancelJob(j)
+    if j and engine and engine.Cancel then pcall(engine.Cancel, j) end
+end
+
+local function dropPath(key)
+    local c = pathCache[key]
+    if c then cancelJob(c.job); c.job = nil; c.waiting = nil end
+    pathCache[key] = nil
+    for i = #pathOrder, 1, -1 do
+        if pathOrder[i] == key then table.remove(pathOrder, i) end
+    end
+end
+
+-- cancels every polyline search still running (their entries go, so a later ask restarts)
+local function dropPathSearches()
+    for key, c in pairs(pathCache) do
+        if c.waiting then dropPath(key) end
+    end
+end
+
+T.DropPathSearches = dropPathSearches
 
 -- cb(points) now when cached, later when found; nothing when there is no walk.
 function T.PathAsync(map, fx, fy, tx, ty, cb)
     if not T.Available(map) then return false end
     local o = navOpts()
-    local key = sig(o) .. "|" .. map .. "|" .. r4(fx) .. "|" .. r4(fy) .. "|" .. r4(tx) .. "|" .. r4(ty)
+    local key = profileKey(o) .. "|" .. map .. "|" .. r4(fx) .. "|" .. r4(fy) .. "|" .. r4(tx) .. "|" .. r4(ty)
     local c = pathCache[key]
+    if c and c.failedUntil then
+        local t = clock()
+        if t and t < c.failedUntil then return true end
+        dropPath(key)
+        c = nil
+    end
     if c then
         if c.pts then cb(c.pts) elseif c.waiting then c.waiting[#c.waiting + 1] = cb end
         return true
@@ -128,38 +185,57 @@ function T.PathAsync(map, fx, fy, tx, ty, cb)
     c = { waiting = { cb } }
     pathCache[key] = c
     pathOrder[#pathOrder + 1] = key
-    if #pathOrder > 40 then pathCache[table.remove(pathOrder, 1)] = nil end
-    local ok = pcall(engine.Find, map, { x = fx, y = fy }, { x = tx, y = ty }, function(points)
+    while #pathOrder > PATH_MAX do dropPath(pathOrder[1]) end
+    local function failed()
+        local t = clock()
+        if t then c.failedUntil = t + NEG_TTL else dropPath(key) end
+    end
+    local ok, j = pcall(engine.Find, map, { x = fx, y = fy }, { x = tx, y = ty }, function(points)
+        if pathCache[key] ~= c then return end
         local waiting = c.waiting
-        c.waiting = nil
-        if type(points) ~= "table" or #points < 2 then return end
-        local pts = toPoints(points)
-        if #pts < 2 then return end
+        c.waiting, c.job = nil, nil
+        local pts = type(points) == "table" and #points >= 2 and toPoints(points) or nil
+        if not pts or #pts < 2 then failed(); return end
         c.pts = pts
         for _, fn in ipairs(waiting or {}) do pcall(fn, pts) end
-    end, o)
-    if not ok then pathCache[key] = nil end
-    return ok
+    end, copy(o, { lane = "background" }))
+    if not ok then dropPath(key); return false end
+    if pathCache[key] == c and c.waiting then c.job = j end
+    return true
 end
 
 -------------------------------------------------------------------------------
---  Walking yards for the planner: one batch from the start to the hubs round
+--  Walking costs for the planner: one batch from the start to the hubs round
 --  it, one from the hubs round the destination to it (FindMany, reverse).
---  Kept by place (15 yd), so a re-plan a few steps on reuses them.
+--  Kept by place (40 yd), so a re-plan a few steps on reuses them.
+--  Per target (tkey): b.yards = physical yards (display), b.costs = time-
+--  equivalent yards (the engine's cost x the outdoor pace: road / hostile /
+--  indoor / swim weighting, in yards at the walk-or-ride speed the router
+--  divides by) or false = UNREACHABLE (the search settled without reaching it).
+--  nil = not asked / not settled yet.
 -------------------------------------------------------------------------------
 local batches, batchOrder = {}, {}
-local REACH = 4000             -- yards, straight: hubs further off keep the walk net's estimate
+local BATCH_MAX = 16
+local REACH = 4000             -- yards, straight: hubs further off keep the straight-line estimate
 local function r15(v) return floor(v / 40 + 0.5) end      -- 40 yd: a re-plan nearby reuses the batch
 local openFrom = {}            -- batches from the player's spot still searching
 
-local function dropBatch(key)
+-- the one way a batch goes: its searches cancelled, its key out of every index
+local function evictBatch(key)
     local b = batches[key]
-    if not b then return end
-    if engine and engine.Cancel then
-        for _, j in ipairs(b.jobs) do pcall(engine.Cancel, j) end
+    if b then
+        for _, j in ipairs(b.jobs) do cancelJob(j) end
+        b.jobs = {}
+        b.open = 0             -- anyone still polling pending() stops waiting
+        b.dead = true
+        batches[key] = nil
     end
-    batches[key] = nil
+    for i = #batchOrder, 1, -1 do
+        if batchOrder[i] == key then table.remove(batchOrder, i) end
+    end
+    openFrom[key] = nil
 end
+local dropBatch = evictBatch
 
 -- searches nobody waits for any more: the trip ended, or the player moved on
 function T.DropSearches(onlyFrom)
@@ -167,22 +243,31 @@ function T.DropSearches(onlyFrom)
         for key in pairs(openFrom) do
             if key ~= onlyFrom then
                 local b = batches[key]
-                if b and b.open > 0 then dropBatch(key) end
-                openFrom[key] = nil
+                if b and b.open > 0 then dropBatch(key) else openFrom[key] = nil end
             end
         end
         return
     end
-    for key, b in pairs(batches) do if b.open > 0 then dropBatch(key) end end
+    local open = {}
+    for key, b in pairs(batches) do if b.open > 0 then open[#open + 1] = key end end
+    for _, key in ipairs(open) do dropBatch(key) end
     openFrom = {}
 end
 local function tkey(p) return r4(p.x) .. ":" .. r4(p.y) end
 
-local function batch(map, point, targets, reverse)
+local function touch(key)
+    for i = #batchOrder, 1, -1 do
+        if batchOrder[i] == key then table.remove(batchOrder, i) end
+    end
+    batchOrder[#batchOrder + 1] = key
+end
+
+local function batch(map, point, targets, reverse, lane)
     local o = navOpts()
-    local key = sig(o) .. "|" .. map .. "|" .. r15(point.x) .. "|" .. r15(point.y) .. (reverse and "|to" or "|from")
+    local key = profileKey(o) .. "|" .. map .. "|" .. r15(point.x) .. "|" .. r15(point.y) .. (reverse and "|to" or "|from")
     local b = batches[key]
     if b then
+        touch(key)
         -- targets this batch never asked for (the destination changes) go in a second one
         local missing
         for _, t in ipairs(targets) do
@@ -191,11 +276,12 @@ local function batch(map, point, targets, reverse)
         if not missing then return b end
         targets = missing
     else
-        b = { yards = {}, asked = {}, open = 0, jobs = {} }
+        b = { yards = {}, costs = {}, asked = {}, open = 0, jobs = {} }
+        if not reverse then T.DropSearches(key) end
         batches[key] = b
-        if not reverse then T.DropSearches(key); openFrom[key] = true end
-        batchOrder[#batchOrder + 1] = key
-        if #batchOrder > 16 then batches[table.remove(batchOrder, 1)] = nil end
+        if not reverse then openFrom[key] = true end
+        touch(key)
+        while #batchOrder > BATCH_MAX do evictBatch(batchOrder[1]) end
     end
     if #targets == 0 then return b end
     local list = {}
@@ -203,18 +289,29 @@ local function batch(map, point, targets, reverse)
         list[i] = { x = t.x, y = t.y }
         b.asked[tkey(t)] = true
     end
+    local pace = tonumber(o.mountSpeed)
+    if not pace or pace <= 0 then pace = 1 end
+    local started
     b.open = b.open + 1
-    local ok, started = pcall(engine.FindMany, map, { x = point.x, y = point.y }, list, function(costs, _, job)
+    local ok, j = pcall(engine.FindMany, map, { x = point.x, y = point.y }, list, function(costs, _, job)
+        if b.dead then return end
         b.open = b.open - 1
+        for i = #b.jobs, 1, -1 do if b.jobs[i] == job or b.jobs[i] == started then table.remove(b.jobs, i) end end
+        if type(costs) ~= "table" then return end          -- the search failed: leave the pairs unknown
         local yards = type(job) == "table" and job.yards or nil
-        if type(costs) ~= "table" then return end
         for i, t in ipairs(list) do
-            local y = type(yards) == "table" and yards[i] or nil
-            if costs[i] and type(y) == "number" and y >= 0 then b.yards[tkey(t)] = y end
+            local k = tkey(t)
+            local c, y = costs[i], type(yards) == "table" and yards[i] or nil
+            if type(c) == "number" and c >= 0 then
+                b.costs[k] = c * pace
+                b.yards[k] = (type(y) == "number" and y >= 0) and y or c * pace
+            elseif b.costs[k] == nil then
+                b.costs[k] = false                         -- settled, not reached
+            end
         end
-    end, o, reverse and true or false)
+    end, copy(o, { lane = lane or "foreground" }), reverse and true or false)
     if not ok then b.open = b.open - 1
-    elseif type(started) == "table" then b.jobs[#b.jobs + 1] = started end
+    elseif type(j) == "table" then started = j; if b.open > 0 and not b.dead then b.jobs[#b.jobs + 1] = j end end
     return b
 end
 
@@ -229,8 +326,13 @@ local function hubsNear(graph, p)
     return out
 end
 
--- Starts (or finds) the batches for this trip. -> lookup(a, b) -> yards | nil,
--- and pending() -> true while a batch is still searching.
+-- Starts (or finds) the batches for this trip. -> lookup(a, b), pending(which).
+-- lookup(a, b) -> cost, yards:
+--   number, number  time-equivalent yards (weight), physical yards (display)
+--   false           UNREACHABLE: the walking search settled without reaching b
+--   nil             not searched / not settled: the caller keeps its own estimate
+-- pending(which) -> true while a batch is still searching.
+-- ctx.lane = "background" puts the batches on the engine's background lane.
 function T.Costs(graph, ctx)
     local o, d = ctx.origin, ctx.dest
     if not (o and d) then return nil end
@@ -238,23 +340,29 @@ function T.Costs(graph, ctx)
     if T.Available(o.map) then
         local targets = hubsNear(graph, o)
         if d.map == o.map then targets[#targets + 1] = d end
-        ob = batch(o.map, o, targets, false)
+        ob = batch(o.map, o, targets, false, ctx.lane)
     end
     if T.Available(d.map) then
-        dbt = batch(d.map, d, hubsNear(graph, d), true)
+        dbt = batch(d.map, d, hubsNear(graph, d), true, ctx.lane)
     end
     if not ob and not dbt then return nil end
     local function at(p, q) return p.map == q.map and math.abs(p.x - q.x) < 0.01 and math.abs(p.y - q.y) < 0.01 end
     local function lookup(a, b)
         if a.map ~= b.map then return nil end
+        local unreachable = false
         if ob and at(a, o) then
-            local y = ob.yards[tkey(b)]
-            if y then return y end
+            local k = tkey(b)
+            local c = ob.costs[k]
+            if c then return c, ob.yards[k] end
+            if c == false then unreachable = true end
         end
         if dbt and at(b, d) then
-            local y = dbt.yards[tkey(a)]
-            if y then return y end
+            local k = tkey(a)
+            local c = dbt.costs[k]
+            if c then return c, dbt.yards[k] end
+            if c == false then unreachable = true end
         end
+        if unreachable then return false end
         return nil
     end
     local function pending(which)
@@ -262,6 +370,17 @@ function T.Costs(graph, ctx)
         return (ob ~= nil and ob.open > 0) or (dbt ~= nil and dbt.open > 0)
     end
     return lookup, pending
+end
+
+-- cache diagnostics (tests, /transit status): sizes of every index, duplicates in the orders
+function T.Stats()
+    local function count(t) local n = 0; for _ in pairs(t) do n = n + 1 end; return n end
+    local function dups(list) local seen, d = {}, 0; for _, k in ipairs(list) do if seen[k] then d = d + 1 end; seen[k] = true end; return d end
+    local searching, jobs = 0, 0
+    for _, c in pairs(pathCache) do if c.waiting then searching = searching + 1 end end
+    for _, b in pairs(batches) do jobs = jobs + #b.jobs end
+    return { batches = count(batches), batchOrder = #batchOrder, batchDups = dups(batchOrder), openFrom = count(openFrom),
+             batchJobs = jobs, paths = count(pathCache), pathOrder = #pathOrder, pathDups = dups(pathOrder), pathSearching = searching }
 end
 
 -- Ask for the walk from (fx, fy) to (tx, ty); cb(points {{x=,y=},...}) once found.

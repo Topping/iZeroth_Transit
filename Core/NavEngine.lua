@@ -180,6 +180,8 @@
 --  debugprofilestop. Core/Jobs.lua runs one coroutine per frame and its plan
 --  job waits (yields) on Terrain.Costs, so the searches cannot be Jobs jobs
 --  themselves without stalling that wait. Callbacks run outside the coroutine.
+--  Two lanes (opts.lane = "background" / opts.priority = "low"): background
+--  searches (polylines) only run while no foreground search (plan, lead) waits.
 -------------------------------------------------------------------------------
 local WS = Transit or {}
 Transit = WS
@@ -648,6 +650,42 @@ local function ensurePack(map)
     packs[map] = P
     stats.packBuilds = stats.packBuilds + 1
     return P
+end
+
+-------------------------------------------------------------------------------
+--  ProfileKey(opts) -> string: the one cache key for every option that changes a
+--  path or its cost (callers such as Core/Terrain.lua key their caches on it).
+--  Defaults are filled in the way profileOf reads them, so {} and the explicit
+--  defaults share a key. Speeds are bucketed to 0.05 (pace jitter from
+--  GetUnitSpeed does not split caches); swimSpeed keeps 0.01 so the default
+--  0.67 swim stays distinct from 0.65 / 0.70, and an unset swimSpeed stays its
+--  own token (schema 1 and 2 cost an unset swim differently from 0.67).
+-------------------------------------------------------------------------------
+local function bucket(v, def, step)
+    v = num(v)
+    if not v or v <= 0 then v = def end
+    return string.format("%.2f", floor(v / step + 0.5) * step)
+end
+
+function E.ProfileKey(opts)
+    if type(opts) ~= "table" then opts = {} end
+    local prof = opts.profile
+    if prof ~= "Alliance" and prof ~= "Horde" then prof = "-" end
+    local swim = num(opts.swimSpeed)
+    local hp = num(opts.hostilePenalty); if not hp or hp <= 0 then hp = 6 end
+    local dp = num(opts.dismountPenalty) or 10.5; if dp < 0 then dp = 0 end
+    return table.concat({
+        prof,
+        opts.ghost and "g" or "l",
+        bucket(opts.mountSpeed, 1, 0.05),
+        bucket(opts.footSpeed, 1, 0.05),
+        (swim and swim > 0) and bucket(swim, 0, 0.01) or "s-",
+        opts.waterWalking and "w" or "nw",
+        opts.preferRoads ~= false and "r" or "nr",
+        opts.allowDrops ~= false and "d" or "nd",
+        string.format("%.2f", hp),
+        string.format("%.2f", dp),
+    }, ",")
 end
 
 -------------------------------------------------------------------------------
@@ -1552,9 +1590,20 @@ end
 -------------------------------------------------------------------------------
 --  Job queue
 -------------------------------------------------------------------------------
-local queue = {}
+-- Two lanes: foreground (Plan / Lead / planner batches: someone is waiting) and
+-- background (PathAsync polylines, estimates). A background job only runs when
+-- the foreground lane is empty, and a suspended background search is simply left
+-- parked (its coroutine keeps its own state) while foreground work goes ahead.
+-- Lane: opts.lane == "background" or opts.priority == "low" -> background;
+-- anything else (every pre-lane caller) -> foreground.
+local fg, bg = {}, {}
 local driver
 local serial = 0
+
+local function laneOf(opts)
+    if opts.lane == "background" or opts.priority == "low" then return "background" end
+    return "foreground"
+end
 
 local function wake()
     if driver then driver:Show(); return end
@@ -1573,20 +1622,29 @@ local function newJob(kind, map, callback, opts)
     local job = { id = serial, kind = kind, map = map, callback = callback, opts = type(opts) == "table" and opts or {},
                   status = "queued", frames = 0, ms = 0, maxSliceMs = 0 }
     job.onProgress = type(job.opts.onProgress) == "function" and job.opts.onProgress or nil
+    job.lane = laneOf(job.opts)
     return job
 end
 
 local function enqueue(job)
-    queue[#queue + 1] = job
+    local q = job.lane == "background" and bg or fg
+    q[#q + 1] = job
     wake()
     return job
 end
 
-local function removeJob(job)
-    for i = 1, #queue do
-        if queue[i] == job then table.remove(queue, i); return end
+local function removeFrom(q, job)
+    for i = 1, #q do
+        if q[i] == job then table.remove(q, i); return true end
     end
+    return false
 end
+
+local function removeJob(job)
+    if not removeFrom(fg, job) then removeFrom(bg, job) end
+end
+
+local function nextJob() return fg[1] or bg[1] end
 
 local function runJob(job)
     if job.kind == "find" then
@@ -1611,8 +1669,8 @@ end
 function E.Step(budgetMs)
     sliceBudget = budgetMs or budget()
     sliceStart = now()
-    while queue[1] do
-        local job = queue[1]
+    while nextJob() do
+        local job = nextJob()
         if not job.co then job.co = coroutine.create(runJob); job.status = "running" end
         counter = 0
         local t0 = now()
@@ -1642,8 +1700,9 @@ function E.Step(budgetMs)
         end
         if now() - sliceStart >= sliceBudget then break end
     end
-    if driver and not queue[1] then driver:Hide() end
-    return queue[1] ~= nil
+    local more = nextJob() ~= nil
+    if driver and not more then driver:Hide() end
+    return more
 end
 
 function E.Find(map, from, to, callback, opts)
@@ -1710,13 +1769,14 @@ function E.Stats()
     return {
         cachedRegions = cacheCount, maxCachedRegions = cfg.maxCachedRegions, peakCachedRegions = stats.peak,
         decodes = stats.decodes, evictions = stats.evictions, hits = stats.hits, misses = stats.misses,
-        packs = np, packBuilds = stats.packBuilds, queued = #queue,
+        packs = np, packBuilds = stats.packBuilds, queued = #fg + #bg, foreground = #fg, background = #bg,
     }
 end
 
 -- forget every decoded pack, cached region, queued search and load attempt (tests, /reload-free resets)
 function E.Reset()
-    for i = #queue, 1, -1 do E.Cancel(queue[i]) end
+    for i = #fg, 1, -1 do E.Cancel(fg[i]) end
+    for i = #bg, 1, -1 do E.Cancel(bg[i]) end
     E.ClearCache()
     packs = {}
     loadTried = {}
