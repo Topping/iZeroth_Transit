@@ -1130,3 +1130,246 @@ test('schema 1 backward compatibility: schema-2 opts are inert, speeds scale, sc
     assert.equal(sealed.pts, null, 'sealed box still unreachable');
   }
 });
+
+// ---------------------------------------------------------------------------
+//  WP-C0.4: Terrain batch eviction, PathAsync tracking, two-lane queue,
+//  ProfileKey, time-equivalent costs + unreachable sentinel
+// ---------------------------------------------------------------------------
+// Terrain + Ground over a scripted engine: every search stays in flight until the test settles it.
+const MOCK_ENGINE = `
+Transit = {}; WS = Transit
+__jobs, __cancels = {}, 0
+local real
+Transit.NavEngine = {
+  Available = function() return true end,
+  ProfileKey = function(o) return tostring(o.profile) .. "," .. tostring(o.mountSpeed) end,
+  Find = function(map, a, b, cb, opts) local j = { kind = "find", cb = cb, opts = opts, status = "queued" }; __jobs[#__jobs + 1] = j; return j end,
+  FindMany = function(map, p, t, cb, opts, rev) local j = { kind = "many", cb = cb, opts = opts, targets = t, rev = rev, status = "queued" }; __jobs[#__jobs + 1] = j; return j end,
+  Cancel = function(j) if j.status ~= "queued" then return false end j.status = "cancelled"; __cancels = __cancels + 1; return true end,
+}
+function __settle(j, a, yards) if j.status ~= "queued" then return end j.status = "done"; j.yards = yards; j.cb(a, a and nil or "no path", j) end
+function __open() local n = 0 for _, j in ipairs(__jobs) do if j.status == "queued" then n = n + 1 end end return n end
+`;
+function terrainMock() {
+  const h = newState();
+  h.exec(MOCK_ENGINE);
+  h.file('Core/Terrain.lua');
+  h.file('Core/Ground.lua');
+  return h;
+}
+
+test('Terrain evictBatch: dropped / LRU-evicted batches cancel their jobs and leave no duplicate batchOrder keys', () => {
+  const h = terrainMock();
+  const r = h.json(`(function()
+    local T, out = Transit.Terrain, {}
+    local g = { hubs = { { map = 0, x = 500, y = 500 } } }
+    local function plan(ox, dx) return T.Costs(g, { origin = { map = 0, x = ox, y = 0 }, dest = { map = 0, x = dx, y = 600 } }) end
+    plan(0, 0)                                  -- from A (open) + to D
+    local firstA = __jobs[1]
+    plan(1000, 0)                               -- the player moved on: A's open batch is evicted
+    out.aCancelled = firstA.status == "cancelled"
+    plan(0, 0)                                  -- back at A: a fresh batch, not a second key
+    out.afterReturn = T.Stats()
+    -- 20 more destinations: the LRU keeps 16, and evicting cancels the evicted batches' searches
+    for i = 1, 20 do plan(0, 2000 + i * 100) end
+    out.afterLru = T.Stats()
+    out.open = __open()
+    T.Forget()
+    out.afterForget = T.Stats()
+    out.openAfterForget = __open()
+    return out
+  end)()`);
+  assert.equal(r.aCancelled, true, 'DropSearches cancelled the stale origin batch job');
+  assert.equal(r.afterReturn.batchDups, 0, 'no duplicate batchOrder keys after re-creating a dropped batch');
+  assert.equal(r.afterReturn.batches, r.afterReturn.batchOrder, 'every index agrees');
+  assert.equal(r.afterLru.batchOrder, 16);
+  assert.equal(r.afterLru.batches, 16);
+  assert.equal(r.afterLru.batchDups, 0);
+  assert.equal(r.open, r.afterLru.batchJobs, 'no leaked in-flight jobs: every queued search belongs to a live batch');
+  assert.equal(r.openAfterForget, 0, 'Forget cancels every open planner search');
+  assert.equal(r.afterForget.openFrom, 0);
+  assert.equal(r.afterForget.batchJobs, 0);
+});
+
+test('Terrain PathAsync: background lane, failure never wedges the cache, Forget cancels in-flight searches', () => {
+  const h = terrainMock();
+  const r = h.json(`(function()
+    local T, out = Transit.Terrain, {}
+    local got = 0
+    local function ask() return T.PathAsync(0, 0, 0, 100, 100, function() got = got + 1 end) end
+    ask()
+    out.lane = __jobs[1].opts.lane
+    __settle(__jobs[1], nil)                    -- no path (and no clock): the entry goes
+    out.afterFail = T.Stats()
+    ask()
+    out.retried = #__jobs == 2
+    __settle(__jobs[2], { { x = 0, y = 0 }, { x = 100, y = 100 } })
+    out.got = got
+    ask()                                       -- served from cache, no new search
+    out.cached = #__jobs == 2 and got == 2
+    -- with a clock: a short negative entry, then a retry once it lapses
+    __t = 100
+    GetTime = function() return __t end
+    T.PathAsync(0, 0, 0, 300, 300, function() end)
+    __settle(__jobs[3], nil)
+    T.PathAsync(0, 0, 0, 300, 300, function() end)
+    out.negHeld = #__jobs == 3
+    __t = 200
+    T.PathAsync(0, 0, 0, 300, 300, function() end)
+    out.negLapsed = #__jobs == 4
+    -- Forget cancels the polyline still searching, and its key is free for a later ask
+    T.PathAsync(0, 0, 0, 500, 500, function() end)
+    local inflight = __jobs[5]
+    T.Forget()
+    out.forgetCancelled = inflight.status == "cancelled" and __jobs[4].status == "cancelled"
+    out.afterForget = T.Stats()
+    T.PathAsync(0, 0, 0, 500, 500, function() end)
+    out.restarted = #__jobs == 6
+    -- the 40-entry cap cancels what it evicts
+    for i = 1, 45 do T.PathAsync(0, 0, 0, 1000 + i * 10, 0, function() end) end
+    out.capped = T.Stats()
+    out.evictedCancelled = __jobs[6].status == "cancelled"
+    return out
+  end)()`);
+  assert.equal(r.lane, 'background');
+  assert.equal(r.afterFail.paths, 0);
+  assert.equal(r.afterFail.pathOrder, 0);
+  assert.equal(r.retried, true, 'a failed search is retried');
+  assert.equal(r.got, 1);
+  assert.equal(r.cached, true);
+  assert.equal(r.negHeld, true, 'negative entry holds for its TTL');
+  assert.equal(r.negLapsed, true, 'negative entry lapses and the pair is searched again');
+  assert.equal(r.forgetCancelled, true, 'Forget cancels in-flight PathAsync jobs');
+  assert.equal(r.afterForget.pathSearching, 0);
+  assert.equal(r.restarted, true);
+  assert.equal(r.capped.pathOrder, 40);
+  assert.equal(r.capped.paths, 40);
+  assert.equal(r.capped.pathDups, 0);
+  assert.equal(r.evictedCancelled, true, 'cache eviction cancels the evicted search');
+});
+
+test('two-lane queue: a foreground search runs ahead of queued and suspended background work', () => {
+  const w = openWorld();
+  const h = engine({ 500: w.encode(500) });
+  h.exec(RUN);
+  h.exec(`__fakeMs = 0
+    function debugprofilestop() __fakeMs = __fakeMs + 0.02; return __fakeMs end
+    Transit.NavEngine.Configure({ sliceMs = 0.5 })
+    local NE = Transit.NavEngine
+    __order = {}
+    local function done(tag) return function(pts) __order[#__order + 1] = tag .. (pts and "" or "-nil") end end
+    __bg1 = NE.Find(500, ${toLua(w.at(1, 1))}, ${toLua(w.at(38, 37))}, done("bg1"), { lane = "background" })
+    __bg2 = NE.Find(500, ${toLua(w.at(38, 1))}, ${toLua(w.at(1, 37))}, done("bg2"), { priority = "low" })
+    NE.Step()
+    __bgStatus = __bg1.status
+    __fg = NE.Find(500, ${toLua(w.at(2, 2))}, ${toLua(w.at(30, 30))}, done("fg"))
+    __fgLane = __fg.lane
+    __mid = NE.Stats()
+    __run()`);
+  const r = h.json('{ order = __order, bgStatus = __bgStatus, fgLane = __fgLane, bgLane = __bg1.lane, mid = __mid, fin = Transit.NavEngine.Stats() }');
+  assert.equal(r.bgStatus, 'running', 'background search was suspended mid-way');
+  assert.equal(r.fgLane, 'foreground', 'callers without a lane stay foreground');
+  assert.equal(r.bgLane, 'background');
+  assert.equal(r.mid.foreground, 1);
+  assert.equal(r.mid.background, 2);
+  assert.equal(r.mid.queued, 3);
+  assert.deepEqual(r.order, ['fg', 'bg1', 'bg2'], 'foreground finished first; the parked background search resumed intact');
+  assert.equal(r.fin.queued, 0);
+});
+
+test('E.ProfileKey: every schema-2 option, defaults folded, 0.05 speed buckets, 0.67 swim kept apart', () => {
+  const h = engine({});
+  const k = h.json(`(function()
+    local K = Transit.NavEngine.ProfileKey
+    local base = { profile = "Alliance", ghost = false, mountSpeed = 1, footSpeed = 1, swimSpeed = 0.67, waterWalking = false,
+                   preferRoads = true, allowDrops = true, hostilePenalty = 6, dismountPenalty = 10.5 }
+    local function with(k, v) local t = {} for a, b in pairs(base) do t[a] = b end t[k] = v return K(t) end
+    return {
+      base = K(base),
+      empty = K({}), nilArg = K(nil), defaults = K({ mountSpeed = 1, footSpeed = 1, preferRoads = true, allowDrops = true, hostilePenalty = 6, dismountPenalty = 10.5 }),
+      profile = with("profile", "Horde"), ghost = with("ghost", true), mount = with("mountSpeed", 2), foot = with("footSpeed", 0.5),
+      swim65 = with("swimSpeed", 0.65), swim70 = with("swimSpeed", 0.70), swimNil = with("swimSpeed", nil),
+      ww = with("waterWalking", true), roads = with("preferRoads", false), drops = with("allowDrops", false),
+      hp = with("hostilePenalty", 3), dp = with("dismountPenalty", 0),
+      m101 = with("mountSpeed", 1.01), m102 = with("mountSpeed", 1.02), m110 = with("mountSpeed", 1.10),
+      f099 = with("footSpeed", 0.99), hpZero = with("hostilePenalty", 0),
+    }
+  end)()`);
+  for (const f of ['profile', 'ghost', 'mount', 'foot', 'swim65', 'swim70', 'swimNil', 'ww', 'roads', 'drops', 'hp', 'dp']) {
+    assert.notEqual(k[f], k.base, `${f} changes the key`);
+  }
+  assert.equal(k.empty, k.defaults, 'unset options fold onto the engine defaults');
+  assert.equal(k.nilArg, k.empty);
+  assert.equal(k.m101, k.base, 'mount 1.01 buckets to 1.00');
+  assert.equal(k.m102, k.base, 'mount 1.02 buckets to 1.00');
+  assert.notEqual(k.m110, k.base, 'mount 1.10 is its own bucket');
+  assert.equal(k.f099, k.base, 'foot 0.99 buckets to 1.00');
+  assert.equal(k.hpZero, k.base, 'hostilePenalty <= 0 means the default 6');
+  assert.notEqual(k.swim65, k.swim70);
+  assert.notEqual(k.swimNil, k.base, 'unset swim is not the explicit 0.67');
+});
+
+test('Terrain costs: time-equivalent yards + physical yards, UNREACHABLE = false, Ground never falls back to straight x 1.3 for it', () => {
+  // scripted engine: costs != yards (road / hostile weighting), one target settles unreached
+  const hm = terrainMock();
+  const m = hm.json(`(function()
+    Transit.State = { NavOpts = function() return { mountSpeed = 2, profile = "Alliance" } end }
+    local T, out = Transit.Terrain, {}
+    local O, D, H1, H2 = { map = 0, x = 0, y = 0 }, { map = 0, x = 300, y = 0 }, { map = 0, x = 100, y = 0 }, { map = 0, x = 0, y = 100 }
+    local lookup = T.Costs({ hubs = { H1, H2 } }, { origin = O, dest = D })
+    out.unknown = { lookup(O, H1) }
+    local from = __jobs[1]
+    __settle(from, { 40, nil, 120 }, { 70, nil, 230 })   -- H1, H2 (unreached), D
+    out.h1 = { lookup(O, H1) }
+    out.h2 = lookup(O, H2)
+    out.d = { lookup(O, D) }
+    local G = Transit.Ground.Make({ regions = {} }, { terrain = lookup })
+    out.gH1 = G.yards(1, O, H1)
+    out.gH2 = G.yards(1, O, H2)
+    out.gOther = G.yards(1, H1, H2)                     -- never searched: optimistic estimate
+    -- a batch whose search failed outright leaves its pairs unknown (not unreachable)
+    local lk2 = T.Costs({ hubs = { H1 } }, { origin = { map = 0, x = 5000, y = 0 }, dest = { map = 0, x = 5300, y = 0 } })
+    for _, j in ipairs(__jobs) do if j.status == "queued" and not j.rev then __settle(j, nil) end end
+    out.failed = lk2({ map = 0, x = 5000, y = 0 }, H1) == nil
+    return out
+  end)()`);
+  assert.equal(m.unknown.length, 0, 'unsettled pair -> nil');
+  assert.deepEqual(m.h1, [80, 70], 'cost x pace (2) = time-equivalent yards; physical yards alongside');
+  assert.equal(m.h2, false, 'settled but unreached -> false');
+  assert.deepEqual(m.d, [240, 230]);
+  assert.equal(m.gH1.yards, 80);
+  assert.equal(m.gH1.physical, 70);
+  assert.equal(m.gH1.how, 'terrain');
+  assert.ok(m.gH2 == null, 'Ground: unreachable pair has no ground link, not straight x 1.3');
+  assert.equal(m.gOther.how, 'nonet');
+  assert.ok(Math.abs(m.gOther.yards - Math.hypot(100, 100) * 1.3) < 1e-6);
+  assert.equal(m.failed, true, 'failed batch: pairs stay unknown');
+
+  // the real engine on the walls world: the sealed box is unreachable, the open hub is not
+  const w = wallsWorld();
+  const h = engine({ 100: w.encode(100) });
+  h.exec(RUN);
+  h.file('Core/Terrain.lua');
+  h.file('Core/Ground.lua');
+  const toP = (p) => `{ map = 100, x = ${p.x}, y = ${p.y}, z = ${p.z} }`;
+  const r = h.json(`(function()
+    Transit.State = { NavOpts = function() return { mountSpeed = 2 } end }
+    local O, HUB, BOX = ${toP(w.at(3, 3))}, ${toP(w.at(28, 3))}, ${toP(w.at(26, 10))}
+    local lookup, pending = Transit.Terrain.Costs({ hubs = { HUB } }, { origin = O, dest = BOX })
+    local before = pending()
+    __run()
+    local G = Transit.Ground.Make({ regions = {} }, { terrain = lookup })
+    local c, y = lookup(O, HUB)
+    return { before = before, after = pending(), c = c, y = y, box = lookup(O, BOX), hubBox = lookup(HUB, BOX),
+             gBox = G.yards(1, O, BOX), gHub = G.yards(1, O, HUB) }
+  end)()`);
+  const ref1 = ref(w, w.key(3, 3), w.key(28, 3));
+  assert.equal(r.before, true);
+  assert.equal(r.after, false);
+  near(r.y, ref1.y, 1 + ref1.y * 0.01, 'physical yards');
+  near(r.c, ref1.c, 1 + ref1.c * 0.01, 'mount 2 cost x pace 2 = the plain walking cost');
+  assert.equal(r.box, false, 'forward: sealed box unreachable');
+  assert.equal(r.hubBox, false, 'reverse: sealed box unreachable from the hub');
+  assert.ok(r.gBox == null, 'Ground drops the unreachable link');
+  assert.equal(r.gHub.how, 'terrain');
+});

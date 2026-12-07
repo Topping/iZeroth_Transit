@@ -1,8 +1,9 @@
 -------------------------------------------------------------------------------
 --  Transit Core/Ground.lua - walking yards and polylines between two points on
 --  one map: port of tools/lib/ground.js (same rules, in the same order).
---  No baked walk net: real terrain yards (params.terrain, Core/Terrain.lua)
---  where available, else straight line x detour.
+--  No baked walk net: real terrain costs (params.terrain, Core/Terrain.lua)
+--  where available, none where the terrain search proved the pair unreachable,
+--  else straight line x detour.
 --  Also WS.Ground.ZoneAt(map, x, y): the zone/city rectangle (TransitZones,
 --  Data/Zones.lua, from Blizzard UiMap + UiMapAssignment) a point lies in.
 -------------------------------------------------------------------------------
@@ -68,10 +69,16 @@ local function makeGround(graph, params)
         local ra, rb = regionOf(side, a), regionOf(side, b)
         if (ra and ra.id) ~= (rb and rb.id) then return nil end
         local straight = hyp(a.x, a.y, b.x, b.y)
-        -- walking yards over real terrain, where the caller has them (Core/Terrain.lua)
+        -- walking costs over real terrain, where the caller has them (Core/Terrain.lua
+        -- lookup): number = time-equivalent yards (the router's weight) + physical
+        -- yards; false = the search settled and b is UNREACHABLE on foot -> no ground
+        -- link (never the optimistic straight x detour); nil = not known yet -> estimate.
         if params.terrain then
-            local ty = params.terrain(a, b)
-            if ty then return { yards = ty, how = "terrain", straight = straight } end
+            local ty, phys = params.terrain(a, b)
+            if ty == false then return nil end
+            if type(ty) == "number" then
+                return { yards = ty, physical = type(phys) == "number" and phys or ty, how = "terrain", straight = straight }
+            end
         end
         return { yards = straight * detour, how = "nonet", straight = straight }
     end
