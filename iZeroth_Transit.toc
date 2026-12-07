@@ -39,6 +39,7 @@ UI\Kit.lua
 UI\Catalog.lua
 UI\Surface.lua
 UI\RouteModel.lua
+UI\Copy.lua
 UI\Palette.lua
 UI\RouteSheet.lua
 UI\Friends.lua
@@ -49,4 +50,5 @@ UI\MinimapRoute.lua
 UI\Gallery.lua
 UI\Departures.lua
 UI\PhoneMap.lua
+UI\Alerts.lua
 UI\PhoneApps.lua

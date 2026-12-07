@@ -1,9 +1,17 @@
 -------------------------------------------------------------------------------
 --  Transit UI/MinimapButton.lua - a round button with the teal spirit glyph
---  on the minimap rim (drag it around; the angle is remembered), and an entry
---  in the addon compartment when this client has one (guarded: it is
---  Blizzard UI code, not in the API docs). Left click: the search; right
---  click: the route sheet of the trip being followed.
+--  on the minimap rim (K.PlaceOnMinimap: square-minimap aware; drag it around,
+--  the angle is remembered, 195 by default), and an entry in the addon
+--  compartment when this client has one (guarded: it is Blizzard UI code, not
+--  in the API docs). Left click: the search; right click: the route sheet of
+--  the trip being followed. A small amber badge counts pending friend
+--  location requests (MB.SetBadge, from UI/Alerts.lua).
+--
+--  Launchers (D2-B): standalone, TransitMinimapButton is Transit's launcher
+--  and shows unless the player hid it (ui.minimapHide, /transit minimap).
+--  With the iZeroth phone switched on, the phone's own minimap button (220)
+--  opens Transit's apps, so this one steps aside; it comes back when the phone
+--  is switched off (WS.Phone.OnModeChange). The two never show together.
 -------------------------------------------------------------------------------
 local WS = Transit or {}
 Transit = WS
@@ -14,30 +22,14 @@ local C = K.C
 local Quiet, Num = WS.Quiet, WS.Num
 
 local SIZE, DEFAULT_ANGLE = 32, 195   -- 195: clear of iZeroth's own minimap button at 220
+local BADGE_INK = { 0.227, 0.141, 0.016 }
 local button
+local badgeN = 0
 
 local function angle() local a = K.DB().minimapAngle; return Num(a) or DEFAULT_ANGLE end
 
 local function place()
-    local mm = Minimap
-    if not (button and type(mm) == "table") then return end
-    local w = (mm.GetWidth and mm:GetWidth()) or 140
-    local r = w / 2 + 6
-    local a = math.rad(angle())
-    local x, y = math.cos(a), math.sin(a)
-    local shape = "ROUND"
-    if type(GetMinimapShape) == "function" then
-        local ok, s = pcall(GetMinimapShape)
-        if ok and type(s) == "string" then shape = s end
-    end
-    if shape ~= "ROUND" then
-        -- square-ish minimaps: push the point out to the square's edge
-        local m = math.max(math.abs(x), math.abs(y))
-        if m > 0 then x, y = x / m, y / m end
-        r = w / 2 + 2
-    end
-    button:ClearAllPoints()
-    button:SetPoint("CENTER", mm, "CENTER", x * r, y * r)
+    if button then K.PlaceOnMinimap(button, angle()) end
 end
 MB.Place = place
 
@@ -51,6 +43,17 @@ local function onDragUpdate()
     local a = math.deg((math.atan2 or math.atan)(cy - my, cx - mx))
     K.DB().minimapAngle = a % 360
     place()
+end
+
+local function paintBadge()
+    local b = button and button.badge
+    if not b then return end
+    if badgeN > 0 then
+        b.text:SetText(badgeN > 9 and "9+" or tostring(badgeN))
+        b:Show()
+    else
+        b:Hide()
+    end
 end
 
 function MB.Build()
@@ -73,26 +76,78 @@ function MB.Build()
     K.Hover(button, hl, 0, 0.14)
     button.icon = K.Icon(button, "spirit", 18, C.teal, 1, "OVERLAY")
     button.icon:SetPoint("CENTER")
+    -- the pending badge: an amber dot with a count, top right
+    local badge = CreateFrame("Frame", nil, button)
+    badge:SetSize(14, 14)
+    badge:SetPoint("CENTER", button, "TOPRIGHT", -4, -4)
+    Quiet("SetFrameLevel", badge.SetFrameLevel, badge, 10)
+    local dot = K.Tex(badge, "circle", "OVERLAY", 0)
+    dot:SetAllPoints()
+    K.Tint(dot, C.amber, 1)
+    badge.text = K.Text(badge, 9, BADGE_INK, "medium", { justify = "CENTER", layer = "OVERLAY" })
+    badge.text:SetPoint("CENTER", 0, 0)
+    badge:Hide()
+    button.badge = badge
     button:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     button:RegisterForDrag("LeftButton")
     button:SetScript("OnDragStart", function(self) self:SetScript("OnUpdate", onDragUpdate) end)
     button:SetScript("OnDragStop", function(self) self:SetScript("OnUpdate", nil) end)
     button:SetScript("OnClick", function(_, which)
-        if which == "RightButton" and Nav.Trip() then WS.RouteSheet.ShowTrip() else WS.Palette.Toggle() end
+        if which == "RightButton" and Nav.Trip() then WS.RouteSheet.ShowTrip()
+        elseif badgeN > 0 and WS.FriendsUI then WS.FriendsUI.Open()
+        else WS.Palette.Toggle() end
     end)
     button:HookScript("OnEnter", function(self)
         if GameTooltip and GameTooltip.SetOwner then
             GameTooltip:SetOwner(self, "ANCHOR_LEFT")
             GameTooltip:AddLine("Transit")
-            GameTooltip:AddLine("Click to search places. Drag to move.", 0.55, 0.58, 0.62)
+            if badgeN > 0 then
+                GameTooltip:AddLine(badgeN == 1 and "1 friend wants to find you: click to answer." or (badgeN .. " friends want to find you: click to answer."), 0.94, 0.62, 0.15)
+            else
+                GameTooltip:AddLine("Click to search places. Drag to move.", 0.55, 0.58, 0.62)
+            end
             if Nav.Trip() then GameTooltip:AddLine("Right-click for the route.", 0.55, 0.58, 0.62) end
             GameTooltip:Show()
         end
     end)
     button:HookScript("OnLeave", function() if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end end)
     place()
-    if type(Minimap.HookScript) == "function" then Quiet("Minimap HookScript", Minimap.HookScript, Minimap, "OnSizeChanged", place) end
+    paintBadge()
     return button
+end
+
+-- the count of pending friend requests (0 or nil hides the badge)
+function MB.SetBadge(n)
+    badgeN = math.max(0, math.floor(Num(n) or 0))
+    paintBadge()
+end
+function MB.Badge() return badgeN end
+
+local function phoneOn() return WS.Phone and WS.Phone.ModeOn() and true or false end
+
+-- should the button be on the minimap: standalone and not hidden by the player
+function MB.Wanted() return not phoneOn() and not K.DB().minimapHide end
+
+-- show or hide the button to match the phone mode and the player's choice
+function MB.Sync()
+    if not MB.Wanted() then
+        if button then button:Hide() end
+        return
+    end
+    MB.Build()
+    if button then place(); button:Show() end
+end
+
+-- /transit minimap: hide (true) or show (false) the button while standalone
+function MB.SetHidden(v)
+    K.DB().minimapHide = v and true or nil
+    MB.Sync()
+end
+function MB.IsHidden() return K.DB().minimapHide and true or false end
+WS.UI.ToggleMinimapButton = function()
+    MB.SetHidden(not MB.IsHidden())
+    if phoneOn() then WS.Print("the phone's own minimap button opens Transit while the phone is on.")
+    else WS.Print(MB.IsHidden() and "minimap button hidden (/transit minimap shows it)." or "minimap button shown.") end
 end
 
 -- the addon compartment (the dropdown of addon buttons by the minimap), if this client has it
@@ -110,9 +165,11 @@ end
 local ev = CreateFrame("Frame")
 ev:RegisterEvent("PLAYER_LOGIN")
 ev:SetScript("OnEvent", function()
-    local ok, err = pcall(MB.Build)
+    local ok, err = pcall(MB.Sync)
     if not ok then WS.failures["minimap button"] = tostring(err) end
     ok, err = pcall(MB.Compartment)
     if not ok then WS.failures["addon compartment"] = tostring(err) end
+    local Ph = WS.Phone
+    if Ph and Ph.OnModeChange then Ph.OnModeChange(function() MB.Sync() end) end
 end)
 function MB.Button() return button end

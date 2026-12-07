@@ -20,11 +20,11 @@ local floor = math.floor
 
 local STOP_H, HEADER_H, FOOTER_H = 50, 60, 76
 local MAX_STOPS = M.MAX_STOPS
-S.MODE = { walk = "Walk", ride = "Ride", fly = "Flight", boat = "Boat", zeppelin = "Zeppelin", tram = "Tram", portal = "Portal", hearth = "Hearthstone", teleport = "Teleport" }
-S.ICON = { walk = "walk", ride = "mount", fly = "flight", boat = "boat", zeppelin = "zeppelin", tram = "tram", portal = "portal", hearth = "hearth", teleport = "teleport" }
-S.TRANSPORT = { boat = true, zeppelin = true, tram = true }
-local GROUND = { walk = true, ride = true }
-local PLACE_WORD = { zeppelin = "tower", boat = "dock", tram = "station" }
+-- the words live in UI/Copy.lua (WS.Copy); these names stay for callers and tests
+local Copy = WS.Copy
+S.MODE, S.ICON, S.TRANSPORT = Copy.MODE, Copy.ICON, Copy.TRANSPORT
+S.Yards, S.PlaceName, S.TownOf, S.LegText, S.Badge, S.ChipLabels = Copy.Yards, Copy.PlaceName, Copy.TownOf, Copy.LegText, Copy.Badge, Copy.ChipLabels
+local GROUND = Copy.GROUND
 
 -------------------------------------------------------------------------------
 --  Views: one per place (floating window, phone host)
@@ -48,91 +48,6 @@ function S.NavOptChips() return surf:View().navOpt end
 function S.Sync() surf:Sync() end
 function S.ContentHeight() local f = surf:View().frame; return f and f.__contentH or 0 end
 function S.Render() surf:View():render() end
-
--------------------------------------------------------------------------------
---  Words
--------------------------------------------------------------------------------
-local function yd(n)
-    n = floor((n or 0) + 0.5)
-    if n >= 1000 then return string.format("%d,%03d", floor(n / 1000), n % 1000) end
-    return tostring(n)
-end
-S.Yards = yd
-function S.PlaceName(p, nextLeg)
-    local n = p and p.name or "?"
-    if n == "You" or n == "Start" then return "Your location" end
-    n = string.gsub(n, "^Hearthstone: ", "")
-    n = string.gsub(n, "%s*%(.-%)", "")
-    local w = nextLeg and PLACE_WORD[nextLeg.mode]
-    if w and not string.find(string.lower(n), w, 1, true) then n = n .. " " .. (nextLeg.mode == "zeppelin" and "zeppelin tower" or w) end
-    return n
-end
-local function town(p) return Cat.Town(string.gsub(p and p.name or "?", "^Hearthstone: ", "")) end
-S.TownOf = town
-function S.LegText(l)
-    local m = l.mode
-    if m == "walk" then return "Walk " .. yd(l.yards) .. " yd"
-    elseif m == "ride" then return "Ride " .. yd(l.yards) .. " yd"
-    elseif m == "fly" then return "Fly to " .. town(l.to) .. ((l.via and #l.via > 0) and (" · " .. #l.via .. (#l.via == 1 and " stop" or " stops")) or "")
-    elseif S.TRANSPORT[m] then return S.MODE[m] .. " to " .. town(l.to)
-    elseif m == "portal" then return "Portal to " .. town(l.to)
-    elseif m == "hearth" then return "Hearthstone to " .. town(l.to)
-    elseif m == "teleport" then return string.match(l.to.name or "", "^(.*): ") or string.gsub(l.to.name or "Teleport", "%s*%(.-%)", "") end
-    return m
-end
--- the live badge of a leg (departures, cooldowns) -> text, colour
-function S.Badge(l, t)
-    if S.TRANSPORT[l.mode] then
-        local left = l.depart + (l.wait or 0) - t
-        if left < 0 then return "departed", C.text2 end
-        local s = "departs " .. (l.estimatedWait and "about " or "") .. K.Dur(left)
-        if l.tight then return "tight · " .. s, C.amber end
-        return s, C.teal
-    elseif (l.mode == "hearth" or l.mode == "teleport") and (l.wait or 0) > 0.5 then
-        local left = l.depart + l.wait - t
-        if left > 0 then return "ready " .. K.Dur(left), C.teal end
-    elseif l.mode == "fly" and l.splitFlight and l.splitRebookAt and l.to and l.to.name == l.splitRebookAt then
-        -- a land-and-rebook split that beats the one-click flight (Core/Router.lua)
-        return "Land & re-book · saves " .. floor((l.savedSeconds or 0) + 0.5) .. "s", C.teal
-    end
-    return nil
-end
-
-local function firstVehicle(it) for _, l in ipairs(it.legs) do if not GROUND[l.mode] then return l end end end
--- the first town only this itinerary's vehicles reach ("Via Grom'gol")
-local function uniqueTown(its, i)
-    for _, l in ipairs(its[i].legs) do
-        if not GROUND[l.mode] then
-            local tn, shared = town(l.to), false
-            for j, o in ipairs(its) do
-                if j ~= i then for _, ol in ipairs(o.legs) do if not GROUND[ol.mode] and town(ol.to) == tn then shared = true end end end
-            end
-            if not shared then return "Via " .. tn end
-        end
-    end
-end
--- chip labels: the distinguishing leg + total ("Zeppelin · 10:56", "Via Grom'gol · 14:27")
-function S.ChipLabels(its)
-    local out = {}
-    for i, it in ipairs(its) do
-        local f, label = firstVehicle(it), nil
-        if it.splitAlternative == "direct" then label = "Direct"
-        elseif it.splitAlternative == "split" then
-            for _, l in ipairs(it.legs) do
-                if l.splitFlight and l.splitRebookAt then label = "Split via " .. (string.match(l.splitRebookAt, "^[^,]+") or l.splitRebookAt); break end
-            end
-        end
-        if label then -- a split-ticket pair keeps its own wording
-        elseif not f then label = (it.legs[1] and it.legs[1].mode == "ride") and "Ride" or "Walk"
-        else
-            local unique = true
-            for j, o in ipairs(its) do local g = j ~= i and firstVehicle(o); if g and g.mode == f.mode then unique = false end end
-            if unique then label = S.MODE[f.mode] or f.mode else label = uniqueTown(its, i) end
-        end
-        out[i] = (label or ("Option " .. i)) .. " · " .. K.Dur(it.seconds)
-    end
-    return out
-end
 
 -- the itineraries of a view (the followed one replaced by the trip's latest re-plan)
 local function itineraries(v)
