@@ -8,8 +8,8 @@ const { newState } = require('./lua-harness');
 
 function makeBaseState(opts = {}) {
   const h = newState();
-  h.file('Core\\Heap.lua');
-  h.file('Core\\Jobs.lua');
+  h.file('Core/Heap.lua');
+  h.file('Core/Jobs.lua');
   if (opts.withStateMock) {
     h.exec(`
       Transit.State = {
@@ -20,8 +20,8 @@ function makeBaseState(opts = {}) {
   } else {
     h.exec(`function Transit.Print(m) __prints = __prints or {}; __prints[#__prints + 1] = m end`);
   }
-  h.file('Core\\POI.lua');
-  if (opts.loadQuestie !== false) h.file('Core\\Adapters\\QuestiePOI.lua');
+  h.file('Core/POI.lua');
+  if (opts.loadQuestie !== false) h.file('Core/Adapters/QuestiePOI.lua');
   return h;
 }
 

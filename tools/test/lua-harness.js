@@ -62,6 +62,64 @@ end
 function __json(v) local out = {} enc(v, out) return table.concat(out) end
 `;
 
+// WoW/TOC paths use backslashes; Linux treats them as literal filename characters.
+function toPosix(rel) { return String(rel).replace(/\\/g, '/'); }
+
+// File entries of a TOC (comments/blank lines dropped), forward-slash normalized and relative to `dir`.
+// readToc('iZeroth_Transit.toc') reads from ROOT; readToc(dir, tocName) reads from `dir` (absolute or ROOT-relative).
+function readToc(dir, tocName) {
+  if (tocName === undefined) { tocName = dir; dir = ROOT; }
+  const base = path.resolve(ROOT, toPosix(dir || '.'));
+  const tocPath = path.isAbsolute(tocName) ? tocName : path.join(base, toPosix(tocName));
+  return fs.readFileSync(tocPath, 'utf8').split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(l => l && !l.startsWith('#'))
+    .map(toPosix);
+}
+
+const LUA_KEYWORDS = new Set(['and', 'break', 'do', 'else', 'elseif', 'end', 'false', 'for', 'function', 'goto', 'if', 'in', 'local', 'nil', 'not', 'or', 'repeat', 'return', 'then', 'true', 'until', 'while']);
+// Serialize a JS value as a Lua literal (nil for undefined/null/non-finite numbers/functions/symbols).
+function luaStr(s) {
+  let out = '"';
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (ch === '"') out += '\\"';
+    else if (ch === '\\') out += '\\\\';
+    else if (ch === '\n') out += '\\n';
+    else if (ch === '\r') out += '\\r';
+    else if (ch === '\t') out += '\\t';
+    else if (c < 32 || c === 127) out += '\\' + String(c).padStart(3, '0');
+    else if (c > 127) out += Array.from(Buffer.from(ch, 'utf8'), b => '\\' + String(b).padStart(3, '0')).join('');
+    else out += ch;
+  }
+  return out + '"';
+}
+function luaVal(v, seen = new Set()) {
+  if (v === null || v === undefined) return 'nil';
+  if (typeof v === 'boolean') return v ? 'true' : 'false';
+  if (typeof v === 'number') return Number.isFinite(v) ? (Object.is(v, -0) ? '0' : String(v)) : 'nil';
+  if (typeof v === 'bigint') return String(v);
+  if (typeof v === 'string') return luaStr(v);
+  if (Buffer.isBuffer(v) || v instanceof Uint8Array) return '"' + Array.from(v, b => '\\' + String(b).padStart(3, '0')).join('') + '"';
+  if (typeof v !== 'object') return 'nil';
+  if (seen.has(v)) throw new Error('luaVal: cyclic value');
+  seen.add(v);
+  let out;
+  if (Array.isArray(v)) out = '{ ' + v.map(x => luaVal(x, seen)).join(', ') + ' }';
+  else {
+    const parts = [];
+    for (const [k, val] of Object.entries(v)) {
+      if (val === undefined || typeof val === 'function' || typeof val === 'symbol') continue;
+      const keyExpr = /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && !LUA_KEYWORDS.has(k) ? k
+        : /^-?(0|[1-9]\d*)$/.test(k) ? '[' + k + ']' : '[' + luaStr(k) + ']';
+      parts.push(`${keyExpr} = ${luaVal(val, seen)}`);
+    }
+    out = '{ ' + parts.join(', ') + ' }';
+  }
+  seen.delete(v);
+  return out;
+}
+
 function newState(extraPrelude) {
   const L = lauxlib.luaL_newstate();
   lualib.luaL_openlibs(L);
@@ -78,8 +136,9 @@ function newState(extraPrelude) {
       return out;
     },
     file(rel) {
-      const p = path.join(ROOT, rel);
-      return h.exec(fs.readFileSync(p, 'utf8'), '@' + rel.replace(/\\/g, '/'));
+      const norm = toPosix(rel);
+      const abs = path.isAbsolute(norm) ? norm : path.join(ROOT, norm);
+      return h.exec(fs.readFileSync(abs, 'utf8'), '@' + norm);
     },
     json(expr) { const s = h.exec('return __json(' + expr + ')'); return JSON.parse(s); },
   };
@@ -89,6 +148,6 @@ function newState(extraPrelude) {
 }
 
 // Data + planner files, in TOC order.
-const PLANNER_FILES = ['Data\\Zones.lua', 'Data\\Graph.lua', 'Data\\SelfTest.lua', 'Core\\Heap.lua', 'Core\\Ground.lua', 'Core\\Router.lua'];
+const PLANNER_FILES = ['Data/Zones.lua', 'Data/Graph.lua', 'Data/SelfTest.lua', 'Core/Heap.lua', 'Core/Ground.lua', 'Core/Router.lua'];
 
-module.exports = { newState, PLANNER_FILES, ROOT };
+module.exports = { newState, PLANNER_FILES, ROOT, readToc, luaVal, toPosix };
