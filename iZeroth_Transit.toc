@@ -43,6 +43,7 @@ UI\Palette.lua
 UI\RouteSheet.lua
 UI\Friends.lua
 UI\Pill.lua
+UI\RouteGeometry.lua
 UI\MapLayer.lua
 UI\MinimapButton.lua
 UI\MinimapRoute.lua

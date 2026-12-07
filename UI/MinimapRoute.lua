@@ -67,17 +67,20 @@ end
 
 -- the part of segment (x1,y1)-(x2,y2) inside the minimap: a circle of radius r,
 -- or a square of half-size r -> clipped ends, or nil when wholly outside
+-- Liang-Barsky clip state (hoisted: no closure per segment)
+local t0, t1 = 0, 1
+local function edge(p, q)
+    if p == 0 then return q >= 0 end
+    local t = q / p
+    if p < 0 then if t > t1 then return false elseif t > t0 then t0 = t end
+    else if t < t0 then return false elseif t < t1 then t1 = t end end
+    return true
+end
+
 local function clip(x1, y1, x2, y2, r, square)
     local dx, dy = x2 - x1, y2 - y1
-    local t0, t1 = 0, 1
+    t0, t1 = 0, 1
     if square then
-        local function edge(p, q)
-            if p == 0 then return q >= 0 end
-            local t = q / p
-            if p < 0 then if t > t1 then return false elseif t > t0 then t0 = t end
-            else if t < t0 then return false elseif t < t1 then t1 = t end end
-            return true
-        end
         if not (edge(-dx, x1 + r) and edge(dx, r - x1) and edge(-dy, y1 + r) and edge(dy, r - y1)) then return nil end
     else
         local a = dx * dx + dy * dy
@@ -106,27 +109,39 @@ local function viewRadius()
     return nil
 end
 
+-- world (a north, b west) -> minimap pixels (x right, y up), about the player at
+-- (pa, pb); the frame's parameters are hoisted upvalues set once per update
+local pa, pb, scale, rotate, cf, sf = 0, 0, 1, false, 1, 0
+local function px(a, b)
+    local north, east = a - pa, -(b - pb)
+    if rotate then return (north * sf + east * cf) * scale, (north * cf - east * sf) * scale end
+    return east * scale, north * scale
+end
+
 local function update()
     if not overlay then build() end
     if not overlay then return end
     local ui = WS.Nav and WS.Nav.Settings and WS.Nav.Settings()
     local poly, polyMap, cum = Path.Path()
     if not poly or (ui and ui.minimapRoute == false) or not Minimap:IsVisible() then hideAll(); return end
-    local map, pa, pb = State.PlayerPos()
+    local map
+    map, pa, pb = State.PlayerPos()
     local view = viewRadius()
     if not map or map ~= polyMap or not view then hideAll(); return end
 
     local half = Minimap:GetWidth() / 2
-    local scale = half / view                          -- pixels per yard
+    scale = half / view                          -- pixels per yard
     local tick = GetTime and GetTime() or 0
     if not last.at or tick - last.at >= 1 then          -- settings that rarely change: once a second
         last.at = tick
         last.square = type(GetMinimapShape) == "function" and GetMinimapShape() ~= "ROUND"
         last.rotate = GetCVar and GetCVar("rotateMinimap") == "1"
     end
-    local square, rotate = last.square, last.rotate
-    local edge = half - 2
-    local cf, sf, facing = 1, 0, 0
+    local square = last.square
+    rotate = last.rotate
+    local rim = half - 2
+    local facing = 0
+    cf, sf = 1, 0
     if rotate then
         local f = GetPlayerFacing and GetPlayerFacing()
         if type(f) == "number" and not IsSecret(f) then facing = f; cf, sf = cos(f), sin(f) end
@@ -137,13 +152,6 @@ local function update()
         and last.facing == facing and last.sq == square and (dpa * dpa + dpb * dpb) * scale * scale < 0.16 then return end
     last.poly, last.serial, last.view, last.half, last.facing, last.sq, last.pa, last.pb =
         poly, Path.serial, view, half, facing, square, pa, pb
-    -- world (a north, b west) -> minimap pixels (x right, y up)
-    local function px(a, b)
-        local north, east = a - pa, -(b - pb)
-        if rotate then return (north * sf + east * cf) * scale, (north * cf - east * sf) * scale end
-        return east * scale, north * scale
-    end
-
     -- start where the player is on the path: the foot of the perpendicular on the current segment
     local seg = Path.segment or 1
     if seg > #poly - 1 then seg = #poly - 1 end
@@ -160,7 +168,7 @@ local function update()
         local x2, y2 = px(poly[i].x, poly[i].y)
         local dx, dy = x2 - x1, y2 - y1
         if dx * dx + dy * dy >= 1 or i == #poly then    -- skip sub-pixel steps
-            local ax, ay, bx, by, cut = clip(x1, y1, x2, y2, edge, square)
+            local ax, ay, bx, by, cut = clip(x1, y1, x2, y2, rim, square)
             if ax and n < MAX_LINES then
                 n = n + 1
                 local l = line(n)
@@ -182,11 +190,28 @@ local function update()
     endDot:SetShown(ended)
 end
 
-local driver = CreateFrame("Frame")
-driver:SetScript("OnUpdate", function()
+local function safeUpdate()
     local ok, err = pcall(update)
     if not ok and WS.failures and not WS.failures["minimap route"] then
         WS.failures["minimap route"] = tostring(err)
         if WS.Print then WS.Print("|cffff6060error|r in the minimap route: " .. tostring(err)) end
     end
-end)
+end
+
+-- the per-frame driver only runs while a trip is on (zero idle cost)
+local driver = CreateFrame("Frame")
+driver:SetScript("OnUpdate", safeUpdate)
+driver:Hide()
+MR.Driver = driver
+
+local function gate()
+    local trip = WS.Nav and WS.Nav.Trip and WS.Nav.Trip()
+    if trip then
+        driver:Show()
+    else
+        driver:Hide()
+        pcall(hideAll)
+    end
+end
+MR.Gate = gate
+if WS.Nav and WS.Nav.On then WS.Nav.On(function() gate() end) end
