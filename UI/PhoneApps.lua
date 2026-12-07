@@ -1,32 +1,58 @@
 -------------------------------------------------------------------------------
 --  Transit UI/PhoneApps.lua - Transit's apps on the iZeroth phone.
---  iZeroth (a separate addon) is the phone; when it is loaded Transit adds
---  three apps to it: Transit (the search and the route, hosted from
---  UI/Palette.lua and UI/RouteSheet.lua), Departures (UI/Departures.lua) and
---  Map (UI/PhoneMap.lua). Without iZeroth nothing here does anything and
---  Transit keeps its floating panels.
---  WS.Phone is what the rest of Transit talks to: it forwards to iZeroth.
+--  iZeroth (a separate, optional addon: ## OptionalDeps: iZeroth) is the phone;
+--  when it is loaded with app SDK 2 or later Transit adds three apps to it:
+--  Transit (the search and the route, hosted from UI/Palette.lua and
+--  UI/RouteSheet.lua), Departures (UI/Departures.lua) and Map (UI/PhoneMap.lua).
+--  Without iZeroth Transit runs standalone with its floating panels.
+--  WS.Phone is what the rest of Transit talks to. It is a strict, explicit
+--  adapter: only the iZeroth SDK calls listed in PHONE_API / PHONE_CONST below
+--  are reachable (no wildcard forwarding to the iZeroth table). Standalone,
+--  every one of them is a no-op stub (ModeOn/Available/IsShown answer false).
 -------------------------------------------------------------------------------
 local WS = Transit or {}
 Transit = WS
 WS.PhoneApps = WS.PhoneApps or {}
-local Z = (type(iZeroth) == "table" and type(iZeroth.RegisterApp) == "function") and iZeroth or nil
+local SDK_MIN = 2
+local Z = (type(iZeroth) == "table" and (tonumber(iZeroth.SDK) or 0) >= SDK_MIN
+    and type(iZeroth.RegisterApp) == "function") and iZeroth or nil
 local Ph = {}
 WS.Phone = Ph
 local K, Nav, State = WS.Kit, WS.Nav, WS.State
 local C = K.C
 
+-- every iZeroth function Transit calls (SDK.md "Phone functions" / "Parts to build with"), and nothing else
+local PHONE_API = { "ModeOn", "OnMode", "IsShown", "App", "Show", "Hide", "Home", "Toggle", "Open", "Back", "SyncBack",
+    "SetMode", "EnsureApp", "RegisterApp", "Notify", "SetBadge", "SetIsland", "ClearIsland", "Title", "Scroller", "Rgb" }
+-- layout constants (iZeroth's values when hosted; the same numbers standalone)
+local PHONE_CONST = { SW = 280, SH = 600, TOP = 46, BOTTOM = 24, BLUE = { 0.298, 0.553, 0.965 } }
+
 if not Z then
-    -- no phone: sizes for code that reads them, everything else off
-    Ph.SW, Ph.SH, Ph.TOP, Ph.BOTTOM = 280, 600, 46, 24
+    -- standalone: no phone. Sizes for code that reads them, every call a harmless no-op.
+    for k, v in pairs(PHONE_CONST) do Ph[k] = v end
+    for _, name in ipairs(PHONE_API) do Ph[name] = function() end end
+    function Ph.Available() return false end
     function Ph.ModeOn() return false end
     function Ph.IsShown() return false end
-    function Ph.SetMode() WS.Print("the phone needs the iZeroth addon.") end
+    function Ph.App() return nil end
+    function Ph.Rgb() return { 1, 1, 1 } end
+    function Ph.SetMode() WS.Print("the phone needs the iZeroth addon (app SDK " .. SDK_MIN .. " or later).") end
     function Ph.Toggle() Ph.SetMode() end
     return
 end
 
-setmetatable(Ph, { __index = Z })     -- Ph.Show, Ph.Open, Ph.Title, Ph.SW ... are iZeroth's
+-- hosted: explicit forwarders, looked up on iZeroth at call time; a call iZeroth lacks is a no-op
+for k, v in pairs(PHONE_CONST) do
+    local zv = Z[k]
+    if type(v) == "number" then Ph[k] = tonumber(zv) or v else Ph[k] = (type(zv) == type(v)) and zv or v end
+end
+for _, name in ipairs(PHONE_API) do
+    Ph[name] = function(...)
+        local f = Z[name]
+        if type(f) == "function" then return f(...) end
+    end
+end
+function Ph.Available() return true end
 
 -------------------------------------------------------------------------------
 --  Transit: hosts the palette and the route sheet
@@ -48,21 +74,21 @@ local function navSettings()
     return list
 end
 
-Z.RegisterApp({
+Ph.RegisterApp({
     id = "transit", name = "Transit", glyph = "route", color = C.teal, ink = C.onTeal, order = 10,
     Build = function(page, body)
-        local _, content = Z.Scroller(body, 0, 0)
+        local _, content = Ph.Scroller(body, 0, 0)
         content.measure = transitHeight
-        content.SetContentHeight(Z.SH)
+        content.SetContentHeight(Ph.SH)
         transit.content = content
-        WS.Palette.Host({ parent = content, width = Z.SW, active = Z.ModeOn,
-            onShow = function() Z.Show("transit"); if Z.SyncBack then Z.SyncBack() end end,
-            onEscape = function() Z.Home() end,
+        WS.Palette.Host({ parent = content, width = Ph.SW, active = Ph.ModeOn,
+            onShow = function() Ph.Show("transit"); Ph.SyncBack() end,
+            onEscape = function() Ph.Home() end,
             onToggle = function()
-                if Z.IsShown() and Z.App() == "transit" then Z.Hide() else Z.Open("transit") end
+                if Ph.IsShown() and Ph.App() == "transit" then Ph.Hide() else Ph.Open("transit") end
             end })
-        WS.RouteSheet.Host({ parent = content, width = Z.SW, active = Z.ModeOn,
-            onShow = function() Z.Show("transit"); if Z.SyncBack then Z.SyncBack() end end,
+        WS.RouteSheet.Host({ parent = content, width = Ph.SW, active = Ph.ModeOn,
+            onShow = function() Ph.Show("transit"); Ph.SyncBack() end,
             onLayout = function(h)
                 content.SetContentHeight(h)
                 content.Scroll(0)
@@ -73,8 +99,8 @@ Z.RegisterApp({
                 content.Reset()
             end })
         if WS.FriendsUI then
-            WS.FriendsUI.Host({ parent = content, width = Z.SW, active = Z.ModeOn,
-                onShow = function() Z.Show("transit") end,
+            WS.FriendsUI.Host({ parent = content, width = Ph.SW, active = Ph.ModeOn,
+                onShow = function() Ph.Show("transit") end,
                 onBack = function()
                     WS.FriendsUI.Close()
                     WS.Palette.Open()
@@ -122,7 +148,7 @@ Z.RegisterApp({
     OnHide = function()
         local ok, eb = pcall(WS.Palette.Edit)
         if ok and eb then eb:ClearFocus() end
-        if WS.Palette.IsPickMode and WS.Palette.IsPickMode() and Z.App() ~= "transit" then
+        if WS.Palette.IsPickMode and WS.Palette.IsPickMode() and Ph.App() ~= "transit" then
             WS.Palette.Close(true)
         end
     end,
@@ -161,8 +187,8 @@ Z.RegisterApp({
 --  Departures and Map: built in their own files, registered here
 -------------------------------------------------------------------------------
 local dep = WS.PhoneApps.departures or {}
-Z.RegisterApp({
-    id = "departures", name = "Departures", glyph = "board", color = C.amber, ink = Z.Rgb("3A2404"), order = 11,
+Ph.RegisterApp({
+    id = "departures", name = "Departures", glyph = "board", color = C.amber, ink = Ph.Rgb("3A2404"), order = 11,
     Build = dep.Build, OnShow = dep.OnShow, OnHide = dep.OnHide,
     Widget = function()
         local n = WS.Departures and WS.Departures.Next and WS.Departures.Next()
@@ -173,8 +199,8 @@ Z.RegisterApp({
     end,
 })
 local map = WS.PhoneApps.map or {}
-Z.RegisterApp({
-    id = "map", name = "Map", glyph = "map", color = Z.BLUE, order = 12,
+Ph.RegisterApp({
+    id = "map", name = "Map", glyph = "map", color = Ph.BLUE, order = 12,
     Build = map.Build, OnShow = map.OnShow, OnHide = map.OnHide,
 })
 
@@ -182,14 +208,14 @@ Z.RegisterApp({
 --  Notifications: trip started, arrival time changed, arrived, departures
 -------------------------------------------------------------------------------
 local tripMemo = {}              -- notifications already sent for the current trip
-local function notify(title, text, glyph, payload) Z.Notify("transit", title, text, glyph, payload) end
+local function notify(title, text, glyph, payload) Ph.Notify("transit", title, text, glyph, payload) end
 local function arriveIn(trip)
     local it = trip and trip.res and trip.res.best
     if not it then return nil end
     return (it.arrive or State.Now()) - State.Now(), it.arrive
 end
 Nav.On(function(ev, trip)
-    if not Z.ModeOn() then return end
+    if not Ph.ModeOn() then return end
     local name = trip and trip.dest and trip.dest.name or "your destination"
     local isMulti = trip and trip.stops and #trip.stops >= 2
     local frac = isMulti and string.format("%d/%d · ", trip.stopIdx or 1, #trip.stops) or ""
@@ -244,8 +270,8 @@ end
 -------------------------------------------------------------------------------
 --  Phone on or off: the search and the route move in or out of the phone
 -------------------------------------------------------------------------------
-Z.OnMode(function(on)
-    if on then Z.EnsureApp("transit") end
+Ph.OnMode(function(on)
+    if on then Ph.EnsureApp("transit") end
     WS.Palette.Sync(); WS.RouteSheet.Sync()
     if WS.FriendsUI then WS.FriendsUI.Sync() end
 end)
@@ -254,33 +280,31 @@ end)
 if WS.Friends then
     local function syncFriendBadge()
         local n = WS.Friends.PendingCount()
-        if Z.SetBadge then Z.SetBadge("transit", n > 0 and n or nil) end
-        if n == 0 and Z.ClearIsland then Z.ClearIsland("transit_friend") end
+        Ph.SetBadge("transit", n > 0 and n or nil)
+        if n == 0 then Ph.ClearIsland("transit_friend") end
     end
     WS.Friends.On(function(ev, a)
-        if not Z.ModeOn() then return end
+        if not Ph.ModeOn() then return end
         if ev == "request" and a then
             syncFriendBadge()
             local payload = { friendReq = a.id }
             notify(a.short .. " wants to find you", "Tap to share your location", "locate", payload)
-            if Z.SetIsland then
-                Z.SetIsland("transit_friend", {
-                    text = a.short .. " wants to find you",
-                    icon = "locate",
-                    color = C.teal,
-                    duration = 0,
-                    app = "transit",
-                    payload = payload,
-                })
-            end
+            Ph.SetIsland("transit_friend", {
+                text = a.short .. " wants to find you",
+                icon = "locate",
+                color = C.teal,
+                duration = 0,
+                app = "transit",
+                payload = payload,
+            })
         elseif ev == "handled" or ev == "expired" then
             syncFriendBadge()
         elseif ev == "located" and a then
-            if not (Z.IsShown() and Z.App() == "transit") then
+            if not (Ph.IsShown() and Ph.App() == "transit") then
                 notify("Found " .. a.name, "Route calculated", "locate")
             end
         elseif (ev == "denied" or ev == "instance" or ev == "timeout") and a then
-            if not (Z.IsShown() and Z.App() == "transit") then
+            if not (Ph.IsShown() and Ph.App() == "transit") then
                 notify("Find a friend", a.message or "", "locate")
             end
         end
@@ -293,11 +317,11 @@ driver:SetScript("OnUpdate", function(_, dt)
     acc = acc + (dt or 0)
     if acc < 1 then return end
     acc = 0
-    if Z.ModeOn() then watchLegs() end
+    if Ph.ModeOn() then watchLegs() end
 end)
 driver:RegisterEvent("PLAYER_LOGIN")
 driver:SetScript("OnEvent", function()
     -- the palette and the route sheet need their home in the phone before they are first opened
-    local ok, err = pcall(Z.EnsureApp, "transit")
+    local ok, err = pcall(Ph.EnsureApp, "transit")
     if not ok then WS.failures["phone transit"] = tostring(err) end
 end)

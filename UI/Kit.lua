@@ -1,6 +1,7 @@
 -------------------------------------------------------------------------------
 --  Transit UI/Kit.lua - theme tokens and widgets for the interface.
---  Every surface is drawn from the white masks in Media (tools/build-media.js),
+--  Every surface is drawn from the white masks in Transit's own Media
+--  (Interface\AddOns\iZeroth_Transit\Media, tools/build-media.js),
 --  tinted here; no Blizzard templates. One place for colours, radii, sizes,
 --  fonts and motion. Motion is a tiny tween (alpha, offsets, glides) run by
 --  one OnUpdate; nothing here is secure, so all of it is safe in combat.
@@ -18,7 +19,7 @@ local Quiet = WS.Quiet
 --  Tokens
 -------------------------------------------------------------------------------
 local function hex(s) return { tonumber(string.sub(s, 1, 2), 16) / 255, tonumber(string.sub(s, 3, 4), 16) / 255, tonumber(string.sub(s, 5, 6), 16) / 255 } end
-K.MEDIA = "Interface\\AddOns\\iZeroth\\Media\\"
+K.MEDIA = "Interface\\AddOns\\iZeroth_Transit\\Media\\"
 K.WHITE = "Interface\\Buttons\\WHITE8X8"
 K.C = {
     panel = hex("171B21"), text = hex("E9ECEF"), text2 = hex("8B939E"), teal = hex("5DCAA5"), onTeal = hex("04342C"),
@@ -28,8 +29,8 @@ K.A = { panel = 0.96, border = 0.10, soft = 0.06, hover = 0.10, selected = 0.16,
 K.R = { panel = 14, row = 8 }
 K.SIZE = { headline = 22, input = 15, body = 13, small = 12, label = 11 }
 K.MOTION = { inDur = 0.18, outDur = 0.12, rise = 8, glide = 0.09, hover = 0.08 }
--- Fonts: the built-in sans by default. Drop Inter-Regular.ttf and Inter-Medium.ttf into Media\Fonts and set
--- TransitDB.font = "inter" (see README). A font that fails to load falls back to the built-in one.
+-- Fonts: Inter Regular/Medium ship in Transit's own Media\Fonts; TransitDB.font = "builtin" or "friz" picks a
+-- built-in face instead (see README). A font that fails to load falls back to the built-in one.
 K.FONTS = {
     builtin = { regular = "Fonts\\ARIALN.TTF", medium = "Fonts\\ARIALN.TTF", scale = 1.08 },
     friz = { regular = "Fonts\\FRIZQT__.TTF", medium = "Fonts\\FRIZQT__.TTF", scale = 0.94 },
@@ -37,10 +38,11 @@ K.FONTS = {
 }
 K.FONT = "inter"      -- Inter 4.1 (SIL Open Font License, Media\Fonts\LICENSE.txt); TransitDB.font = "builtin" switches back
 -- 9-slice textures: name -> { texture size, slice margin } (1 texel = 1 UI unit)
-K.SLICE = { rr14 = { 64, 16 }, rr14b = { 64, 16 }, rr8 = { 32, 10 }, rr8b = { 32, 10 }, shadow = { 128, 56 }, rr44 = { 128, 48 }, rr44b = { 128, 48 } }
+K.SLICE = { rr14 = { 64, 16 }, rr14b = { 64, 16 }, rr8 = { 32, 10 }, rr8b = { 32, 10 }, shadow = { 128, 56 } }
 K.SHADOW_OUTSET = 40
 K.ICONS = { "search", "pin", "inn", "home", "walk", "mount", "flight", "boat", "zeppelin", "tram", "portal", "hearth", "teleport",
-    "clock", "chevron-down", "chevron-up", "close", "settings", "feather", "spirit", "coins", "gavel", "book", "anvil", "castle", "check", "mail", "locate" }
+    "clock", "chevron-down", "chevron-up", "close", "settings", "feather", "spirit", "coins", "gavel", "book", "anvil", "castle", "check",
+    "route", "board", "map", "locate", "plus", "minus", "stop", "mail" }   -- exactly the i-*.tga in Media (tools/build-media.js)
 K.used = {}       -- every media name requested (the tests check each exists)
 
 local function db() return (type(TransitDB) == "table") and TransitDB or {} end
@@ -259,46 +261,104 @@ end
 
 -------------------------------------------------------------------------------
 --  Tween: one driver, ease-out cubic. K.Tween(obj, key, from, to, dur, apply, done)
+--  The driver frame is shown only while a tween runs. Tweens started while the
+--  driver walks the table (from apply()) wait in `pending` and are merged after
+--  the walk; done() callbacks run after the walk too, so a chained K.Tween never
+--  inserts into a table that pairs() is traversing (undefined in Lua 5.1).
 -------------------------------------------------------------------------------
 local tweens = {}          -- [obj] = { [key] = { from, to, t0, dur, apply, done } }
+local pending = {}         -- same shape: tweens started during the driver's walk
+local finished = {}        -- scratch: done() callbacks to run once the walk ends
+local walking = false
+local driver = CreateFrame("Frame")
+driver:Hide()
 local function easeOut(p) local q = 1 - p; return 1 - q * q * q end
 local function nowT() return GetTime and GetTime() or 0 end
-function K.Tween(obj, key, from, to, dur, apply, done)
+local function find(obj, key)
+    local p = pending[obj] and pending[obj][key]
+    if p then return p end
+    return tweens[obj] and tweens[obj][key]
+end
+local function unset(obj, key)
+    if pending[obj] then pending[obj][key] = nil; if next(pending[obj]) == nil then pending[obj] = nil end end
     local byObj = tweens[obj]
-    if not byObj then byObj = {}; tweens[obj] = byObj end
-    local old = byObj[key]
+    if byObj then
+        byObj[key] = nil                                -- clearing an existing key is safe during pairs()
+        if not walking and next(byObj) == nil then tweens[obj] = nil end
+    end
+end
+function K.Tween(obj, key, from, to, dur, apply, done)
+    local old = find(obj, key)
     if from == nil then from = old and old.value or to end
     if not dur or dur <= 0 then
-        byObj[key] = nil
+        unset(obj, key)
         apply(to)
         if done then done() end
         return
     end
-    byObj[key] = { from = from, to = to, t0 = nowT(), dur = dur, apply = apply, done = done, value = from }
+    local tw = { from = from, to = to, t0 = nowT(), dur = dur, apply = apply, done = done, value = from }
+    if walking then
+        if tweens[obj] and tweens[obj][key] then tweens[obj][key] = nil end
+        local p = pending[obj]
+        if not p then p = {}; pending[obj] = p end
+        p[key] = tw
+    else
+        local byObj = tweens[obj]
+        if not byObj then byObj = {}; tweens[obj] = byObj end
+        byObj[key] = tw
+        driver:Show()
+    end
     apply(from)
 end
-function K.StopTween(obj, key) if tweens[obj] then tweens[obj][key] = nil end end
-function K.TweenValue(obj, key) local t = tweens[obj] and tweens[obj][key]; return t and t.value end
-local driver = CreateFrame("Frame")
+function K.StopTween(obj, key) unset(obj, key) end
+function K.TweenValue(obj, key) local t = find(obj, key); return t and t.value end
+local function report(err)
+    local h = type(geterrorhandler) == "function" and geterrorhandler()
+    if type(h) == "function" then pcall(h, err) end
+end
 driver:SetScript("OnUpdate", function()
     local t = nowT()
+    local n = 0
+    walking = true
     for obj, byObj in pairs(tweens) do
-        local any = false
         for key, tw in pairs(byObj) do
             local p = (t - tw.t0) / tw.dur
             if p >= 1 then
                 byObj[key] = nil
                 tw.value = tw.to
                 tw.apply(tw.to)
-                if tw.done then tw.done() end
+                if tw.done then n = n + 1; finished[n] = tw.done end
             else
                 tw.value = tw.from + (tw.to - tw.from) * easeOut(p)
                 tw.apply(tw.value)
-                any = true
             end
         end
-        if not any and next(byObj) == nil then tweens[obj] = nil end
     end
+    walking = false
+    -- drop emptied objects (collected first: no removal-while-walking either)
+    local empty
+    for obj, byObj in pairs(tweens) do
+        if next(byObj) == nil then empty = empty or {}; empty[#empty + 1] = obj end
+    end
+    if empty then for i = 1, #empty do tweens[empty[i]] = nil end end
+    -- merge tweens started during the walk
+    if next(pending) ~= nil then
+        local moved = pending
+        pending = {}
+        for obj, keys in pairs(moved) do
+            local byObj = tweens[obj]
+            if not byObj then byObj = {}; tweens[obj] = byObj end
+            for key, tw in pairs(keys) do byObj[key] = tw end
+        end
+    end
+    -- completion callbacks last; any K.Tween they start goes straight into `tweens`
+    for i = 1, n do
+        local fn = finished[i]
+        finished[i] = nil
+        local ok, err = pcall(fn)
+        if not ok then report(err) end
+    end
+    if next(tweens) == nil then driver:Hide() end
 end)
 
 -------------------------------------------------------------------------------
@@ -477,41 +537,56 @@ function K.Toggle(parent, label, get, set, width)
 end
 
 -- Ring: a countdown ring (track + teal swipe that empties) with a label in the middle.
--- Cooldown + SetSwipeTexture/SetUseCircularEdge are documented here; if any call fails the
--- ring falls back to 32 dots that go out one by one.
+-- Cooldown + SetSwipeTexture/SetUseCircularEdge are documented here; if any call fails (when
+-- built, or later in SetCooldown) the swipe is hidden and the ring falls back to 32 dots that
+-- go out one by one, in the ring's current colour.
+local function ringDots(r)
+    if r.dots then return end
+    local C = K.C
+    local c = r.color or C.teal
+    r.dots = {}
+    local n, rad = 32, r.size / 2 - 2
+    for i = 1, n do
+        local a = math.pi / 2 - (i - 1) / n * 2 * math.pi
+        local d = K.Tex(r, "circle", "ARTWORK", 1)
+        d:SetSize(3, 3)
+        d:SetPoint("CENTER", r, "CENTER", math.cos(a) * rad, math.sin(a) * rad)
+        K.Tint(d, c, 1)
+        d:Show()
+        r.dots[i] = d
+    end
+end
+local function ringFallback(r)
+    if r.cd then Quiet("Cooldown:Hide", r.cd.Hide, r.cd); r.cd = nil end
+    uidb().ring = "dots"
+    ringDots(r)
+end
 function K.Ring(parent, size)
     local C = K.C
     local r = CreateFrame("Frame", nil, parent)
     r:SetSize(size, size)
+    r.size = size
     r.track = K.Tex(r, "ring", "ARTWORK", 0)
     r.track:SetAllPoints()
     r.track:SetVertexColor(1, 1, 1, 0.12)
+    r.track:Show()
     r.text = K.Text(r, K.SIZE.label, C.text, "medium", { justify = "CENTER" })
     r.text:SetPoint("CENTER", r, "CENTER", 0, 0)
-    local ok, cd = Quiet("CreateFrame Cooldown", CreateFrame, "Cooldown", nil, r)
-    if ok and cd and uidb().ring ~= "dots" then
-        cd:SetAllPoints()
-        local fine = Quiet("Cooldown:SetSwipeTexture", cd.SetSwipeTexture, cd, K.Media("swipe"), C.teal[1], C.teal[2], C.teal[3], 1)
-        fine = fine and Quiet("Cooldown:SetSwipeColor", cd.SetSwipeColor, cd, C.teal[1], C.teal[2], C.teal[3], 1)
-        Quiet("Cooldown:SetUseCircularEdge", cd.SetUseCircularEdge, cd, true)
-        Quiet("Cooldown:SetDrawEdge", cd.SetDrawEdge, cd, false)
-        Quiet("Cooldown:SetDrawBling", cd.SetDrawBling, cd, false)
-        Quiet("Cooldown:SetHideCountdownNumbers", cd.SetHideCountdownNumbers, cd, true)
-        Quiet("Cooldown:SetReverse", cd.SetReverse, cd, false)
-        if fine then r.cd = cd else cd:Hide() end
-    end
-    if not r.cd then
-        r.dots = {}
-        local n, rad = 32, size / 2 - 2
-        for i = 1, n do
-            local a = math.pi / 2 - (i - 1) / n * 2 * math.pi
-            local d = K.Tex(r, "circle", "ARTWORK", 1)
-            d:SetSize(3, 3)
-            d:SetPoint("CENTER", r, "CENTER", math.cos(a) * rad, math.sin(a) * rad)
-            K.Tint(d, C.teal, 1)
-            r.dots[i] = d
+    if uidb().ring ~= "dots" then
+        local ok, cd = Quiet("CreateFrame Cooldown", CreateFrame, "Cooldown", nil, r)
+        if ok and cd then
+            Quiet("Cooldown:SetAllPoints", cd.SetAllPoints, cd)
+            local fine = Quiet("Cooldown:SetSwipeTexture", cd.SetSwipeTexture, cd, K.Media("swipe"), C.teal[1], C.teal[2], C.teal[3], 1)
+            fine = fine and Quiet("Cooldown:SetSwipeColor", cd.SetSwipeColor, cd, C.teal[1], C.teal[2], C.teal[3], 1)
+            Quiet("Cooldown:SetUseCircularEdge", cd.SetUseCircularEdge, cd, true)
+            Quiet("Cooldown:SetDrawEdge", cd.SetDrawEdge, cd, false)
+            Quiet("Cooldown:SetDrawBling", cd.SetDrawBling, cd, false)
+            Quiet("Cooldown:SetHideCountdownNumbers", cd.SetHideCountdownNumbers, cd, true)
+            Quiet("Cooldown:SetReverse", cd.SetReverse, cd, false)
+            if fine then r.cd = cd; Quiet("Cooldown:Show", cd.Show, cd) else Quiet("Cooldown:Hide", cd.Hide, cd) end
         end
     end
+    if not r.cd then ringDots(r) end
     r.frac = 0
     -- remaining and total seconds; frac = remaining / total
     function r:SetCountdown(remaining, total, label)
@@ -523,9 +598,10 @@ function K.Ring(parent, size)
             local finish = (GetTime and GetTime() or 0) + remaining
             if not self.finish or math.abs(self.finish - finish) > 0.25 or self.total ~= total then
                 self.finish, self.total = finish, total
-                if not Quiet("Cooldown:SetCooldown", self.cd.SetCooldown, self.cd, finish - total, total) then
-                    self.cd:Hide(); self.cd = nil
-                    uidb().ring = "dots"
+                if Quiet("Cooldown:SetCooldown", self.cd.SetCooldown, self.cd, finish - total, total) then
+                    Quiet("Cooldown:Show", self.cd.Show, self.cd)
+                else
+                    ringFallback(self)
                 end
             end
         end
@@ -535,7 +611,8 @@ function K.Ring(parent, size)
         end
     end
     function r:SetColor(c)
-        if self.cd then Quiet("Cooldown:SetSwipeColor", self.cd.SetSwipeColor, self.cd, c[1], c[2], c[3], 1) end
+        self.color = c
+        if self.cd and not Quiet("Cooldown:SetSwipeColor", self.cd.SetSwipeColor, self.cd, c[1], c[2], c[3], 1) then ringFallback(self) end
         if self.dots then for _, d in ipairs(self.dots) do K.Tint(d, c, 1) end end
     end
     return r
@@ -574,4 +651,76 @@ function K.Row(parent, width)
         K.Color(self.right, v and C.teal or C.text2)
     end
     return row
+end
+
+
+-------------------------------------------------------------------------------
+--  Minimap buttons: K.PlaceOnMinimap(button, angleDeg) puts `button` on the
+--  minimap's edge at angleDeg (0 = east, counter-clockwise). Square minimaps
+--  (GetMinimapShape(): SQUARE, CORNER-*, SIDE-*, TRICORNER-*) clamp the button
+--  to the square edge in their square quadrants. Placed buttons follow the
+--  minimap when it is resized.
+-------------------------------------------------------------------------------
+-- per shape: is quadrant q round? q = 1 (+x,-y), 2 (-x,-y), 3 (+x,+y), 4 (-x,+y)
+local MINIMAP_SHAPES = {
+    ["ROUND"] = { true, true, true, true },
+    ["SQUARE"] = { false, false, false, false },
+    ["CORNER-TOPLEFT"] = { false, false, false, true },
+    ["CORNER-TOPRIGHT"] = { false, false, true, false },
+    ["CORNER-BOTTOMLEFT"] = { false, true, false, false },
+    ["CORNER-BOTTOMRIGHT"] = { true, false, false, false },
+    ["SIDE-LEFT"] = { false, true, false, true },
+    ["SIDE-RIGHT"] = { true, false, true, false },
+    ["SIDE-TOP"] = { false, false, true, true },
+    ["SIDE-BOTTOM"] = { true, true, false, false },
+    ["TRICORNER-TOPLEFT"] = { false, true, true, true },
+    ["TRICORNER-TOPRIGHT"] = { true, false, true, true },
+    ["TRICORNER-BOTTOMLEFT"] = { true, true, false, true },
+    ["TRICORNER-BOTTOMRIGHT"] = { true, true, true, false },
+}
+K.MINIMAP_SHAPES = MINIMAP_SHAPES
+local onMinimap = setmetatable({}, { __mode = "k" })   -- button -> angle in degrees
+local minimapHooked = false
+
+local function minimapOffset(deg)
+    local rad = math.rad(deg or 0)
+    local x, y = math.cos(rad), math.sin(rad)
+    local okW, mw = Quiet("Minimap GetWidth", Minimap.GetWidth, Minimap)
+    local okH, mh = Quiet("Minimap GetHeight", Minimap.GetHeight, Minimap)
+    mw = okW and WS.Num(mw) or 140
+    mh = okH and WS.Num(mh) or mw
+    local w, h = mw / 2 + 6, mh / 2 + 6
+    local shape = "ROUND"
+    if type(GetMinimapShape) == "function" then
+        local ok, s = pcall(GetMinimapShape)
+        if ok and type(s) == "string" and MINIMAP_SHAPES[s] then shape = s end
+    end
+    local q = 1
+    if x < 0 then q = q + 1 end
+    if y > 0 then q = q + 2 end
+    if MINIMAP_SHAPES[shape][q] then return x * w, y * h end
+    -- square quadrant: push out along the diagonal, then clamp to the square's edge
+    local dw, dh = math.sqrt(2 * w * w) - 10, math.sqrt(2 * h * h) - 10
+    return max(-w, min(x * dw, w)), max(-h, min(y * dh, h))
+end
+K.MinimapOffset = minimapOffset
+
+local function placeOne(button, deg)
+    local ox, oy = minimapOffset(deg)
+    Quiet("minimap button ClearAllPoints", button.ClearAllPoints, button)
+    Quiet("minimap button SetPoint", button.SetPoint, button, "CENTER", Minimap, "CENTER", ox, oy)
+end
+
+function K.PlaceOnMinimap(button, angleDeg)
+    if type(button) ~= "table" or type(Minimap) ~= "table" then return false end
+    local deg = WS.Num(angleDeg) or onMinimap[button] or 195
+    deg = deg % 360
+    onMinimap[button] = deg
+    placeOne(button, deg)
+    if not minimapHooked and type(Minimap.HookScript) == "function" then
+        minimapHooked = pcall(Minimap.HookScript, Minimap, "OnSizeChanged", function()
+            for b, d in pairs(onMinimap) do placeOne(b, d) end
+        end) and true or false
+    end
+    return true
 end

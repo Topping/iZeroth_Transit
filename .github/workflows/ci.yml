@@ -69,8 +69,26 @@ jobs:
           check "SendAddonMessage is forbidden in Core/Adapters/TripviewClockSync.lua (read-only adapter)" \
             "$(grep -n 'SendAddonMessage' Core/Adapters/TripviewClockSync.lua || true)"
 
-          check "OptionalDeps is forbidden in TOCs" \
-            "$(grep -rn 'OptionalDeps' ./*.toc iZeroth_Transit_Nav_*/*.toc || true)"
+          # TOC dependency ACL (D1-B): Transit runs standalone. OptionalDeps may name only the first-party
+          # iZeroth phone; hard dependencies (Dependencies / RequiredDeps / Dep*) may name only iZeroth_Transit,
+          # and only from the iZeroth_Transit_Nav_* pack TOCs. Every other addon name in any of them fails.
+          toc_deps() { # toc file -> one "file|line|field|name" row per listed addon
+            awk -v f="$1" '{
+              sub(/\r$/, ""); l = tolower($0)
+              if (l !~ /^##[ \t]*(optionaldeps|requireddeps|dep[a-z]*)[ \t]*:/) next
+              field = l; sub(/^##[ \t]*/, "", field); sub(/[ \t]*:.*$/, "", field)
+              list = $0; sub(/^[^:]*:/, "", list)
+              n = split(list, names, ",")
+              for (i = 1; i <= n; i++) { nm = names[i]; gsub(/^[ \t]+|[ \t]+$/, "", nm); if (nm != "") print f "|" NR "|" field "|" nm }
+            }' "$1"
+          }
+          deps="$(for toc in ./*.toc iZeroth_Transit_Nav_*/*.toc; do toc_deps "$toc"; done)"
+
+          check "OptionalDeps may list only the first-party iZeroth addon" \
+            "$(printf '%s\n' "$deps" | awk -F'|' 'NF == 4 && $3 == "optionaldeps" && $4 != "iZeroth"' || true)"
+
+          check "Dependencies/RequiredDeps may list only iZeroth_Transit, and only in iZeroth_Transit_Nav_* TOCs" \
+            "$(printf '%s\n' "$deps" | awk -F'|' 'NF == 4 && $3 != "optionaldeps" && !($4 == "iZeroth_Transit" && $1 ~ /^iZeroth_Transit_Nav_[^\/]+\/[^\/]+\.toc$/)' || true)"
 
           check "Third-party attribution files must not exist" \
             "$(find . -path ./.git -prune -o -path ./tools/node_modules -prune -o \( -name 'CREDITS.md' -o -name 'NOTICE-Wayspirit.md' \) -print)"

@@ -1,6 +1,9 @@
 'use strict';
-// build-media.js - renders Transit's UI textures into ../Media as 32-bit uncompressed TGA files and writes
-// tools/out/media-preview.html (every texture as a PNG data URI on the panel colour). No dependencies.
+// build-media.js - renders Transit's own UI textures into ../Media (Interface\AddOns\iZeroth_Transit\Media) as
+// 32-bit uncompressed TGA files and writes tools/out/media-preview.html (every texture as a PNG data URI on the
+// panel colour). No dependencies. Only what Transit's UI draws is built here: the iZeroth phone ships its own
+// bezel, wallpaper and feed glyphs. Media\Fonts (Inter Regular/Medium + OFL LICENSE.txt) is committed as is.
+// Stale .tga files in Media\ that this script no longer builds are removed.
 //
 //   node tools\build-media.js
 //
@@ -66,55 +69,17 @@ image('glow', 64, 64, 'surface', 'soft glow dot', (x, y) => { const d = Math.hyp
 // dashed rail tile 8x16: a 2 px line (x 3..5), a 7 px dash with round ends, then a gap (tiled vertically)
 image('dash', 8, 16, 'surface', 'dashed rail tile (vertical repeat)', (x, y) => clamp01(1.0 - sdSeg(x, y, 4, 3, 4, 8) + 0.5));
 
-// ------------------------------------------------------------------ phone mode (UI/Phone.lua)
-// colour images: rgbaAt(x, y) -> [r, g, b, a] in 0..1 (written as is, not tinted)
-function imageRGBA(name, w, h, group, note, rgbaAt) {
-  if (!isPow2(w) || !isPow2(h)) throw new Error(name + ': size must be a power of two');
-  const a = new Float32Array(w * h), rgb = new Float32Array(w * h * 3);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const c = rgbaAt(x + 0.5, y + 0.5), i = y * w + x;
-    rgb[i * 3] = clamp01(c[0]); rgb[i * 3 + 1] = clamp01(c[1]); rgb[i * 3 + 2] = clamp01(c[2]); a[i] = clamp01(c[3]);
-  }
-  images.push({ name, w, h, a, rgb, group, note });
-}
-// device bezel: radius 44 in a 128 texture, 9-slice margin 48 (fill and 1 px border)
-image('rr44', 128, 128, 'phone', 'phone bezel fill, radius 44, 9-slice 48', (x, y) => fill(sdRoundRect(x, y, 0, 0, 128, 128, 44)));
-image('rr44b', 128, 128, 'phone', 'phone bezel 1 px rim, radius 44, 9-slice 48', (x, y) => band(sdRoundRect(x, y, 0, 0, 128, 128, 44), 1.5));
-// screen corner: opaque outside a quarter circle (top-left corner, radius = texture size); flipped per corner
-image('corner', 64, 64, 'phone', 'screen corner cover (outside a quarter circle), top-left', (x, y) => clamp01(Math.hypot(x - 64, y - 64) - 64 + 0.5));
-// app tile: a superellipse ("squircle", n = 5) and a top sheen inside it
+// ------------------------------------------------------------------ map and departures (UI/PhoneMap.lua, UI/Departures.lua)
+// row tile: a superellipse ("squircle", n = 5)
 const squircle = (x, y, s) => { const u = Math.abs((x - s / 2) / (s / 2 - 1)), v = Math.abs((y - s / 2) / (s / 2 - 1)); return Math.pow(Math.pow(u, 5) + Math.pow(v, 5), 1 / 5); };
-image('squircle', 128, 128, 'phone', 'app icon tile (superellipse n=5)', (x, y) => clamp01((1 - squircle(x, y, 128)) * 63 + 0.5));
-image('squircle-sheen', 128, 128, 'phone', 'app tile sheen: top-to-bottom fade inside the tile', (x, y) => clamp01((1 - squircle(x, y, 128)) * 63 + 0.5) * Math.pow(1 - y / 128, 1.6));
+image('squircle', 128, 128, 'map', 'departure row tile (superellipse n=5)', (x, y) => clamp01((1 - squircle(x, y, 128)) * 63 + 0.5));
 // facing wedge: a 70-degree cone pointing up from the centre, fading outwards
-image('wedge', 64, 64, 'phone', 'facing cone for the map dot (points up, rotate with SetRotation)', (x, y) => {
+image('wedge', 64, 64, 'map', 'facing cone for the map dot (points up, rotate with SetRotation)', (x, y) => {
   const dx = x - 32, dy = 32 - y, d = Math.hypot(dx, dy);
   if (d < 1 || dy <= 0) return 0;
   const ang = Math.abs(Math.atan2(dx, dy)) * 180 / Math.PI;
   return clamp01((35 - ang) / 6) * clamp01(1 - d / 31) * 0.95;
 });
-// battery outline 32x16 display units (2x): body x 1..27, y 2..14, radius 3.5; nub 28.5..30.5 x 6..10
-image('battery', 64, 32, 'phone', 'battery outline (fill drawn inside: x 3..25, y 4..12 of 32x16)', (x, y) => {
-  const body = band(sdRoundRect(x, y, 2, 4, 54, 28, 7), 2.2);
-  const nub = fill(sdRoundRect(x, y, 57, 12, 61, 20, 1.5));
-  return Math.max(body * 0.9, nub * 0.9);
-});
-// wallpaper: deep teal to ink, a soft teal glow upper left and a faint blue one lower right, dithered
-(() => {
-  let seed = 1234567;
-  const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
-  const lerp = (a, b, t) => a + (b - a) * t;
-  const hex = s => [parseInt(s.slice(0, 2), 16) / 255, parseInt(s.slice(2, 4), 16) / 255, parseInt(s.slice(4, 6), 16) / 255];
-  const top = hex('0F3A3B'), mid = hex('0B1F2A'), bot = hex('06080C'), teal = hex('5DCAA5'), blue = hex('3E6FB0');
-  imageRGBA('wallpaper', 256, 512, 'phone', 'home screen wallpaper (colour)', (x, y) => {
-    const t = y / 512;
-    const c = t < 0.45 ? top.map((v, i) => lerp(v, mid[i], t / 0.45)) : mid.map((v, i) => lerp(v, bot[i], (t - 0.45) / 0.55));
-    const g1 = Math.exp(-(((x - 70) / 150) ** 2 + ((y - 120) / 170) ** 2)) * 0.30;
-    const g2 = Math.exp(-(((x - 230) / 130) ** 2 + ((y - 410) / 140) ** 2)) * 0.16;
-    const n = (rnd() - 0.5) / 255;
-    return [0, 1, 2].map(i => c[i] + (teal[i] - c[i]) * g1 + (blue[i] - c[i]) * g2 + n).concat([1]);
-  });
-})();
 
 // ------------------------------------------------------------------ icons (24-unit grid)
 const U = 64 / 24;            // pixels per grid unit
@@ -209,30 +174,14 @@ const ICONS = {
   castle: { strokes: [[[5, 21], [5, 7], [8, 7], [8, 9.6], [10.5, 9.6], [10.5, 7], [13.5, 7], [13.5, 9.6], [16, 9.6], [16, 7], [19, 7], [19, 21], [5, 21]],
                       [[10, 21], [10, 17.2]].concat(arc(12, 17.2, 2, 180, 360), [[14, 21]])] },
   check: { strokes: [[[5.5, 12.5], [10, 17], [18.5, 7.5]]] },
-  // phone mode app glyphs and controls
+  // app glyphs (IconTexture, iZeroth app tiles, notifications) and map controls
   route: { strokes: [[[6, 18]].concat(cubic([6, 18], [6, 11], [18, 13], [18, 6]))], dots: [[6, 18.5, 2.6], [18, 5.5, 2.6]] },
   board: { strokes: [rrect(3, 4, 21, 20, 2.5), [[3, 9], [21, 9]], [[6.5, 13], [12, 13]], [[15, 13], [17.5, 13]], [[6.5, 16.5], [12, 16.5]], [[15, 16.5], [17.5, 16.5]]] },
   map: { strokes: [[[3, 6], [9, 3.5], [15, 6], [21, 3.5], [21, 18], [15, 20.5], [9, 18], [3, 20.5], [3, 6]], [[9, 3.5], [9, 18]], [[15, 6], [15, 20.5]]] },
-  gear: (() => {
-    const pts = [];
-    for (let i = 0; i <= 8 * 24; i++) {
-      const a = (i / (8 * 24)) * 360, k = (a % 45) / 45;
-      const r = (k < 0.18 || k > 0.82) ? 8.6 : (k > 0.32 && k < 0.68) ? 6.6 : (k <= 0.32 ? 8.6 - (k - 0.18) / 0.14 * 2 : 6.6 + (k - 0.68) / 0.14 * 2);
-      pts.push(at(12, 12, r, a));
-    }
-    return { strokes: [pts, arc(12, 12, 2.8, 0, 360)] };
-  })(),
   locate: { strokes: [arc(12, 12, 6.5, 0, 360), [[12, 2.5], [12, 5.5]], [[12, 18.5], [12, 21.5]], [[2.5, 12], [5.5, 12]], [[18.5, 12], [21.5, 12]]], dots: [[12, 12, 2.4]] },
-  layers: { strokes: [[[12, 4], [21, 8.5], [12, 13], [3, 8.5], [12, 4]], [[3, 12.5], [12, 17], [21, 12.5]], [[3, 16.5], [12, 21], [21, 16.5]]] },
   plus: { strokes: [[[12, 5.5], [12, 18.5]], [[5.5, 12], [18.5, 12]]] },
   minus: { strokes: [[[5.5, 12], [18.5, 12]]] },
-  phone: { strokes: [rrect(6.5, 2.5, 17.5, 21.5, 3), [[10.5, 18.5], [13.5, 18.5]]] },
   stop: { strokes: [rrect(6.5, 6.5, 17.5, 17.5, 2)] },
-  // iZeroth feed app
-  heart: { strokes: [cubic([12, 20.2], [4, 14.5], [3, 11], [3, 8.5]).concat(arc(7.5, 8.5, 4.5, 180, 360), arc(16.5, 8.5, 4.5, 180, 360), cubic([21, 8.5], [21, 11], [20, 14.5], [12, 20.2]))] },
-  reply: { strokes: [rrect(3, 4, 21, 16.5, 3).concat([[6, 4]]), [[8, 16.5], [8, 20.5], [12.5, 16.5]]] },
-  megaphone: { strokes: [[[4, 10], [9, 10], [19, 5], [19, 19], [9, 14], [4, 14], [4, 10]], [[7, 14], [8.5, 19.5], [11, 19.5], [10, 14.3]]] },
-  'arrow-up': { strokes: [[[12, 19], [12, 5.5]], [[6.5, 11], [12, 5.5], [17.5, 11]]] },
   mail: { strokes: [rrect(3, 5.5, 21, 18.5, 2), [[3.5, 6.5], [12, 13], [20.5, 6.5]]] },
 };
 function renderIcon(name, def) {
@@ -318,13 +267,15 @@ function build() {
   fs.mkdirSync(MEDIA, { recursive: true });
   fs.mkdirSync(path.join(MEDIA, 'Fonts'), { recursive: true });
   fs.mkdirSync(OUT, { recursive: true });
+  const built = new Set(images.map(img => img.name + '.tga'));
+  for (const f of fs.readdirSync(MEDIA)) if (f.endsWith('.tga') && !built.has(f)) fs.unlinkSync(path.join(MEDIA, f));
   for (const img of images) fs.writeFileSync(path.join(MEDIA, img.name + '.tga'), tga(img));
   const uri = (img, rgb) => 'data:image/png;base64,' + png(img.w, img.h, rgbaOf(img, rgb)).toString('base64');
   const WHITE = [233, 236, 239], TEAL = [93, 202, 165], SEC = [139, 147, 158];
   const cell = (img, rgb, scale) => `<img src="${uri(img, rgb)}" width="${img.w * scale}" height="${img.h * scale}" alt="${img.name}">`;
   const surfaces = images.filter(i => i.group === 'surface').map(i =>
     `<figure>${cell(i, WHITE, i.w <= 32 ? 3 : i.w >= 128 ? 1 : 2)}<figcaption><b>${i.name}</b> ${i.w}x${i.h}<br>${i.note}</figcaption></figure>`).join('\n');
-  const phone = images.filter(i => i.group === 'phone').map(i =>
+  const map = images.filter(i => i.group === 'map').map(i =>
     `<figure>${cell(i, WHITE, i.w >= 256 ? 0.5 : 1)}<figcaption><b>${i.name}</b> ${i.w}x${i.h}<br>${i.note}</figcaption></figure>`).join('\n');
   const icons = images.filter(i => i.group === 'icon').map(i =>
     `<figure class="ic">${cell(i, WHITE, 1)}<span class="s20">${cell(i, TEAL, 20 / 64)}</span><span class="s16">${cell(i, SEC, 16 / 64)}</span><figcaption>${i.note}</figcaption></figure>`).join('\n');
@@ -343,7 +294,7 @@ figcaption{font-size:11px;color:var(--sec);text-align:center;max-width:150px}
 </style></head><body>
 <h1>Transit media</h1><p>${images.length} textures generated by tools/build-media.js, shown on the panel colour. Icons: 64 px, 20 px in teal, 16 px in secondary.</p>
 <h2>Surfaces</h2><div class="grid">${surfaces}</div>
-<h2>Phone mode</h2><div class="grid">${phone}</div>
+<h2>Map and departures</h2><div class="grid">${map}</div>
 <h2>Icons</h2><div class="grid">${icons}</div>
 </body></html>`;
   fs.writeFileSync(path.join(OUT, 'media-preview.html'), html);

@@ -3,12 +3,12 @@
 ## Notes: Route planner, live departures, and interactive map on iZeroth — walk, ride, flights, boats, zeppelins, trams, portals, hearth, and teleports. /transit
 ## Author: Topping
 ## Version: @project-version@
-## IconTexture: Interface\AddOns\iZeroth\Media\i-route
+## IconTexture: Interface\AddOns\iZeroth_Transit\Media\i-route
 ## Category-enUS: Map & Minimap
 ## X-Category: Map & Minimap
 ## X-Website: https://github.com/Topping/iZeroth_Transit
 ## X-Curse-Project-ID: 1853784
-## Dependencies: iZeroth
+## OptionalDeps: iZeroth
 ## SavedVariables: TransitDB
 
 Data\Graph.lua
