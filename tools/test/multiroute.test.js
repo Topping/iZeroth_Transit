@@ -10,14 +10,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { newState, PLANNER_FILES, ROOT } = require('./lua-harness');
+const { newState, PLANNER_FILES, ROOT, readToc } = require('./lua-harness');
 
-const OUT = path.join(__dirname, '..', 'out');
-const graph = JSON.parse(fs.readFileSync(path.join(OUT, 'graph.json'), 'utf8'));
-const TOC = fs.readFileSync(path.join(ROOT, 'iZeroth_Transit.toc'), 'utf8')
-  .split(/\r?\n/)
-  .filter(l => l && !l.startsWith('#'))
-  .map(l => l.trim());
+// tools/out/graph.json when built, else committed Data/Graph.lua (fresh checkout / CI)
+const { graph } = require('./graph-loader');
+const TOC = readToc('iZeroth_Transit.toc');
 
 const EPS = 1e-6;
 
@@ -55,7 +52,7 @@ function rng(seed) {
 function newPlannerState() {
   const h = newState();
   for (const f of PLANNER_FILES) h.file(f);
-  h.file('Core\\MultiRoute.lua');
+  h.file('Core/MultiRoute.lua');
   // Synthetic graph on map 99 (no WalkNet -> straight * 1.3 detour at 10 yd/s)
   h.exec(`
     __synGraph = {
@@ -802,12 +799,12 @@ test('SolveAndChain Mode 1 (ordered + Suggest order) and Mode 2 (fastest) with f
 
 test('PlanAsync runs via Jobs.Foreground("plan") coroutine, yields across frames, resolves Nav.SettingBans, and skips Terrain', () => {
   const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
+  h.file('tools/test/wow-mock.lua');
   // Load TOC up to Core/Main.lua (so State, Jobs, MultiRoute, and Nav exist)
   const upToMain = [];
   for (const f of TOC) {
     upToMain.push(f);
-    if (f === 'Core\\Main.lua') break;
+    if (f === 'Core/Main.lua') break;
   }
   for (const f of upToMain) h.file(f);
 
@@ -908,11 +905,11 @@ test('6-stop real TransitGraph SolveAndChain with Hearthstone respects <= 42 sea
 
 test('Lua 5.1 pcall yield safety: PlanAsync & OptimizeAndPlan never yield inside pcall/xpcall and validate inputs upfront', () => {
   const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
+  h.file('tools/test/wow-mock.lua');
   const upToMain = [];
   for (const f of TOC) {
     upToMain.push(f);
-    if (f === 'Core\\Main.lua') break;
+    if (f === 'Core/Main.lua') break;
   }
   for (const f of upToMain) h.file(f);
 
@@ -1511,11 +1508,11 @@ test('Opportunistic mid-trip Hearthstone/Astral Recall when solved.hearthLeg/ast
 
 test('validatePlanInputs rejects malformed baseCtx.origin missing map/x/y via cb(nil, "missing origin")', () => {
   const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
+  h.file('tools/test/wow-mock.lua');
   const upToMain = [];
   for (const f of TOC) {
     upToMain.push(f);
-    if (f === 'Core\\Main.lua') break;
+    if (f === 'Core/Main.lua') break;
   }
   for (const f of upToMain) h.file(f);
 

@@ -8,9 +8,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { newState, ROOT } = require('./lua-harness');
+const { newState, ROOT, readToc } = require('./lua-harness');
 
-const TOC = fs.readFileSync(path.join(ROOT, 'iZeroth_Transit.toc'), 'utf8').split(/\r?\n/).filter(l => l && !l.startsWith('#')).map(l => l.trim());
+const TOC = readToc('iZeroth_Transit.toc');
+// Transit's own textures (UI/Kit.lua K.MEDIA = Interface\AddOns\iZeroth_Transit\Media): no ../iZeroth needed.
+const MEDIA = path.join(ROOT, 'Media');
 
 function loadAddon(h) {
   for (const f of TOC) h.file(f);
@@ -18,7 +20,7 @@ function loadAddon(h) {
 
 test('palette -> route sheet -> follow -> pill -> arrival, without Lua errors', () => {
   const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
+  h.file('tools/test/wow-mock.lua');
   h.exec('__mock.knowGadgetzan = true');
   loadAddon(h);
   h.exec(`
@@ -90,12 +92,10 @@ test('palette -> route sheet -> follow -> pill -> arrival, without Lua errors', 
   assert.equal(o.arrived.line1, 'You have arrived');
   assert.ok(!o.after.shown, 'the pill fades after arrival');
   assert.ok(o.gallerySheet.shown && o.galleryPill.shown, '/transit ui shows the surfaces');
-  const MEDIA = path.join(ROOT, '..', 'iZeroth', 'Media');
-  for (const name of o.used) assert.ok(fs.existsSync(path.join(MEDIA, name + '.tga')), 'missing iZeroth Media\\' + name + '.tga');
+  for (const name of o.used) assert.ok(fs.existsSync(path.join(MEDIA, name + '.tga')), 'missing Media/' + name + '.tga');
 });
 
 test('static: icon names used in UI Lua exist; every TGA has a valid header and power-of-two size', () => {
-  const MEDIA = path.join(ROOT, '..', 'iZeroth', 'Media');
   const ui = fs.readdirSync(path.join(ROOT, 'UI')).map(f => fs.readFileSync(path.join(ROOT, 'UI', f), 'utf8')).join('\n');
   const names = new Set();
   for (const m of ui.matchAll(/icon\s*=\s*"([a-z0-9-]+)"/g)) names.add('i-' + m[1]);
@@ -104,7 +104,7 @@ test('static: icon names used in UI Lua exist; every TGA has a valid header and 
   const kit = fs.readFileSync(path.join(ROOT, 'UI', 'Kit.lua'), 'utf8');
   for (const m of /K\.ICONS = \{([^}]*)\}/.exec(kit)[1].matchAll(/"([a-z0-9-]+)"/g)) names.add('i-' + m[1]);
   names.delete('i-');      // K.Tex(parent, "i-" .. name): the name part is checked above
-  for (const n of names) assert.ok(fs.existsSync(path.join(MEDIA, n + '.tga')), 'missing iZeroth Media\\' + n + '.tga');
+  for (const n of names) assert.ok(fs.existsSync(path.join(MEDIA, n + '.tga')), 'missing Media/' + n + '.tga');
   const tgas = fs.readdirSync(MEDIA).filter(f => f.endsWith('.tga'));
   assert.ok(tgas.length >= 30);
   for (const f of tgas) {
@@ -178,7 +178,7 @@ test('POI ACL: hides chips & degrades gracefully without provider, and respects 
 
   function runSession(faction, script) {
     const h = newState();
-    h.file('tools\\test\\wow-mock.lua');
+    h.file('tools/test/wow-mock.lua');
     h.exec(`__mock.faction = "${faction}"`);
     loadAddon(h);
     h.exec(`
@@ -281,11 +281,11 @@ test('POI ACL: hides chips & degrades gracefully without provider, and respects 
 const IZEROTH_DIR = path.resolve(ROOT, process.env.IZEROTH_DIR || path.join('..', 'iZeroth'));
 const IZEROTH_FILES = ['Base.lua', 'Kit.lua', 'Phone.lua', 'Apps.lua'];
 const NO_IZEROTH = IZEROTH_FILES.every(f => fs.existsSync(path.join(IZEROTH_DIR, f)))
-  ? false : `iZeroth host addon not found at ${IZEROTH_DIR} (set IZEROTH_DIR)`;
+  ? false : `iZeroth host addon not found at ${IZEROTH_DIR} (set IZEROTH_DIR or check out ../iZeroth)`;
 
 test('PLAYER_REGEN_DISABLED clears focus on floating and hosted palette edit boxes (one module-level watcher)', () => {
   const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
+  h.file('tools/test/wow-mock.lua');
   loadAddon(h);
   h.exec(`
     __fire("ADDON_LOADED", "iZeroth_Transit")
@@ -331,7 +331,7 @@ test('PLAYER_REGEN_DISABLED clears focus on floating and hosted palette edit box
 
 test('Nav.SETTINGS drives defaults and the RouteSheet popover (incl. allowFriendLoc); replan switches call SettingsChanged', () => {
   const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
+  h.file('tools/test/wow-mock.lua');
   loadAddon(h);
   h.exec(`
     __fire("ADDON_LOADED", "iZeroth_Transit")
@@ -383,7 +383,7 @@ test('Nav.SETTINGS drives defaults and the RouteSheet popover (incl. allowFriend
 
 test('Nav.SETTINGS parity: iZeroth phone Settings registers exactly the same switches', { skip: NO_IZEROTH }, () => {
   const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
+  h.file('tools/test/wow-mock.lua');
   for (const f of IZEROTH_FILES) h.file(path.join(IZEROTH_DIR, f));
   loadAddon(h);
   h.exec(`

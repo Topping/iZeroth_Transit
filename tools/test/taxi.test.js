@@ -177,9 +177,12 @@ const jsRouter = require('../lib/router');
 
 const DB2 = path.join(ROOT, 'tools', 'data', 'db2');
 const OVERRIDES = path.join(ROOT, 'tools', 'data', 'flight-times.json');
-const OUT = path.join(ROOT, 'tools', 'out');
-const HAVE_DB2 = fs.existsSync(path.join(DB2, 'TaxiPathNode.csv')) && fs.existsSync(path.join(OUT, 'graph.json'));
-const SKIP = HAVE_DB2 ? false : 'needs tools/data/db2 and tools/out (npm run build:data)';
+// Only the flights.js compiler tests need the gitignored DB2 CSVs. The JS router and every Lua runtime test below
+// run against the committed Data/Graph.lua + Data/FlightPaths.lua (what the addon ships), so they run in CI too.
+const loader = require('./graph-loader');
+const HAVE_DB2 = loader.haveDb2(['TaxiNodes', 'TaxiPath', 'TaxiPathNode']);
+const DB2_SKIP = HAVE_DB2 ? false : 'needs tools/data/db2 (TaxiNodes, TaxiPath, TaxiPathNode CSVs)';
+const committedFp = () => loader.loadLuaGlobal('Data/FlightPaths.lua', 'TransitFlightPaths');
 const BUILD = '1.60.1.71309';
 let compiledCache;
 const compiled = () => compiledCache || (compiledCache = compileFlights({ db2Dir: DB2, overridesPath: OVERRIDES, db2Build: BUILD }));
@@ -191,7 +194,7 @@ function decodePath(p) {
   return dx.map((_, i) => { x += dx[i]; y += dy[i]; s += ds[i]; return { x: x / 10, y: y / 10, f: s / 1000 }; });
 }
 
-test('flights.js: every direct hop has DB2 yards, delay, straightYards, cost and baseline seconds = yards / 30 + delay', { skip: SKIP }, () => {
+test('flights.js: every direct hop has DB2 yards, delay, straightYards, cost and baseline seconds = yards / 30 + delay', { skip: DB2_SKIP }, () => {
   const { flights, fp, stats } = compiled();
   assert.ok(flights.length > 250, 'hops: ' + flights.length);
   assert.equal(stats.measured, 0, 'no own measurements yet');
@@ -223,7 +226,7 @@ test('flights.js: every direct hop has DB2 yards, delay, straightYards, cost and
   assert.ok(fp.paths[398].ds.split(',').length >= 4);
 });
 
-test('flights.js: Douglas-Peucker polyline stays near the real path, and Data/FlightPaths.lua text is valid Lua 5.1 data', { skip: SKIP }, () => {
+test('flights.js: Douglas-Peucker polyline stays near the real path, and Data/FlightPaths.lua text is valid Lua 5.1 data', { skip: DB2_SKIP }, () => {
   const { fp } = compiled();
   const text = formatFlightPathsLua(fp);
   assert.ok(text.length < 60000, 'compact: ' + text.length + ' bytes');
@@ -254,7 +257,7 @@ test('flights.js: Douglas-Peucker polyline stays near the real path, and Data/Fl
   assert.ok(Math.abs(poly[poly.length - 1].x - Number(last.Loc_0)) < 0.2, 'ends at the last node');
 });
 
-test('flights.js: flight-times.json overrides a hop (src = measured); the shipped file starts empty', { skip: SKIP }, () => {
+test('flights.js: flight-times.json overrides a hop (src = measured); the shipped file starts empty', { skip: DB2_SKIP }, () => {
   const shipped = JSON.parse(fs.readFileSync(OVERRIDES, 'utf8'));
   assert.equal(shipped.db2Build, BUILD);
   assert.deepEqual(shipped.overrides, {});
@@ -269,19 +272,25 @@ test('flights.js: flight-times.json overrides a hop (src = measured); the shippe
   } finally { fs.unlinkSync(tmp); }
 });
 
-// ---- JS reference router -----------------------------------------------------------------------------
-function jsGraph() {
-  const graph = JSON.parse(fs.readFileSync(path.join(OUT, 'graph.json'), 'utf8'));
-  const walknet = JSON.parse(fs.readFileSync(path.join(OUT, 'walknet.json'), 'utf8'));
+test('flights.js: committed Data/FlightPaths.lua and Data/Graph.lua flights match a fresh DB2 compile', { skip: DB2_SKIP }, () => {
+  const { flights, fp } = compiled();
+  assert.equal(formatFlightPathsLua(fp), fs.readFileSync(path.join(ROOT, 'Data', 'FlightPaths.lua'), 'utf8'), 'Data/FlightPaths.lua is stale: npm run build:data');
+  const graph = loader.graph;
   const ids = new Set(graph.hubs.map(h => h.id));
-  graph.flights = compiled().flights.filter(f => ids.has(f.from) && ids.has(f.to));
-  return { graph, walknet };
+  const strip = f => { const o = Object.assign({}, f); delete o.class; return o; }; // build-data tags class-only (druid) hops
+  assert.deepStrictEqual(graph.flights.map(strip), flights.filter(f => ids.has(f.from) && ids.has(f.to)).map(strip), 'Data/Graph.lua flights are stale: npm run build:data');
+});
+
+// ---- JS reference router -----------------------------------------------------------------------------
+// committed graph (tools/out/graph.json when built, else Data/Graph.lua); a fresh copy per test
+function jsGraph() {
+  return { graph: structuredClone(loader.graph), walknet: loader.walknet };
 }
 const place = (g, id) => { const h = g.hubs.find(x => x.id === id); return { name: h.name, map: h.map, x: h.x, y: h.y }; };
 const baseCtx = o => Object.assign({ faction: 'Horde', now: 0, speeds: { run: 7, mounted: 11.2, form: null }, knownTaxi: 'all', hearth: null, teleports: [], epochs: {} }, o);
 const flyLegs = it => it.legs.filter(l => l.mode === 'fly');
 
-test('router.js: Everlook -> Orgrimmar one click is Blizzard\'s direct path 398 (~304 s), not a chain through Valormok', { skip: SKIP }, () => {
+test('router.js: Everlook -> Orgrimmar one click is Blizzard\'s direct path 398 (~304 s), not a chain through Valormok', () => {
   const { graph, walknet } = jsGraph();
   const res = jsRouter.plan(graph, walknet, baseCtx({ allowSplitFlights: false, origin: place(graph, 'fp53'), dest: place(graph, 'fp23') }));
   const fly = flyLegs(res.best);
@@ -293,7 +302,7 @@ test('router.js: Everlook -> Orgrimmar one click is Blizzard\'s direct path 398 
   assert.equal(res.alternatives.filter(a => a.splitAlternative).length, 0);
 });
 
-test('router.js: split ticket Everlook -> Valormok -> Orgrimmar is tagged, paired with its direct alternative, and suppressible', { skip: SKIP }, () => {
+test('router.js: split ticket Everlook -> Valormok -> Orgrimmar is tagged, paired with its direct alternative, and suppressible', () => {
   const { graph, walknet } = jsGraph();
   const c = baseCtx({ origin: place(graph, 'fp53'), dest: place(graph, 'fp23') });
   const res = jsRouter.plan(graph, walknet, c);
@@ -322,7 +331,7 @@ test('router.js: split ticket Everlook -> Valormok -> Orgrimmar is tagged, paire
   assert.ok(!strict.best.splitAlternative);
 });
 
-test('router.js: ctx.flightTimes overrides a chain or a single hop', { skip: SKIP }, () => {
+test('router.js: ctx.flightTimes overrides a chain or a single hop', () => {
   const { graph, walknet } = jsGraph();
   const c = baseCtx({ allowSplitFlights: false, origin: place(graph, 'fp53'), dest: place(graph, 'fp23') });
   const learned = jsRouter.plan(graph, walknet, Object.assign({}, c, { flightTimes: { 'fp53>fp23': 250 } }));
@@ -334,7 +343,7 @@ test('router.js: ctx.flightTimes overrides a chain or a single hop', { skip: SKI
   assert.deepEqual(flyLegs(slow.best).map(l => l.hops), [[398]], 'a slow hop kills the split');
 });
 
-test('router.js: knownTaxi multi-hop parity - one click follows Dijkstra over known direct hops weighted by straightYards', { skip: SKIP }, () => {
+test('router.js: knownTaxi multi-hop parity - one click follows Dijkstra over known direct hops weighted by straightYards', () => {
   const { graph, walknet } = jsGraph();
   const fps = graph.hubs.filter(h => h.kind === 'fp' && h.faction === 2 && h.map === 1 && !h.class);
   let seed = 12345;
@@ -369,11 +378,7 @@ test('router.js: knownTaxi multi-hop parity - one click follows Dijkstra over kn
 });
 
 // ---- Lua: router parity, tracker, pill -----------------------------------------------------------------
-const luaStr = s => JSON.stringify(s);
-function flightsLua(flights) {
-  const rows = flights.map(f => `if ids[${luaStr(f.from)}] and ids[${luaStr(f.to)}] then out[#out+1]={from=${luaStr(f.from)},to=${luaStr(f.to)},pathId=${f.pathId},seconds=${f.seconds},faction=${f.faction},src="${f.src}",yards=${f.yards},straightYards=${f.straightYards},cost=${f.cost},delay=${f.delay}} end`);
-  return 'local ids = {}\nfor _, h in ipairs(TransitGraph.hubs) do ids[h.id] = true end\nlocal out = {}\n' + rows.join('\n') + '\nTransitGraph.flights = out';
-}
+// Lua runtime: the TOC loads the committed Data/Graph.lua + Data/FlightPaths.lua (no DB2 recompile injected).
 
 const TAXI_API = `
   Enum = { FlightPathState = { Current = 0, Reachable = 1, Unreachable = 2 } }
@@ -419,8 +424,6 @@ const TAXI_API = `
 
 function bootFlight(extra = '') {
   const h = boot(TAXI_API + extra);
-  h.exec(flightsLua(compiled().flights));
-  h.exec(formatFlightPathsLua(compiled().fp), '@Data/FlightPaths.lua');
   h.exec(`
     __mock.px, __mock.py, __mock.inst, __mock.taxi = 6813.1, -4611.1, 1, false
     __fire("ADDON_LOADED", "iZeroth_Transit")
@@ -440,7 +443,7 @@ const CLICK = slot => `
   __tick(0.3)
 `;
 
-test('Router.lua: same split-ticket plan as the JS reference (one click, tags, hops, via, direct alternative)', { skip: SKIP }, () => {
+test('Router.lua: same split-ticket plan as the JS reference (one click, tags, hops, via, direct alternative)', () => {
   const h = bootFlight();
   const run = `
     local function hub(id) for _, x in ipairs(TransitGraph.hubs) do if x.id == id then return { name = x.name, map = x.map, x = x.x, y = x.y } end end end
@@ -477,7 +480,7 @@ test('Router.lua: same split-ticket plan as the JS reference (one click, tags, h
   assert.ok(Math.abs(o.learnedSeconds - 258) < 1e-6);
 });
 
-test('Router.lua: Auberdine -> Theramore split is paired with a direct flight alternative (boats banned)', { skip: SKIP }, () => {
+test('Router.lua: Auberdine -> Theramore split is paired with a direct flight alternative (boats banned)', () => {
   const h = bootFlight(`__mock.faction = "Alliance"`);
   h.exec(`
     local function hub(id) for _, x in ipairs(TransitGraph.hubs) do if x.id == id then return { name = x.name, map = x.map, x = x.x, y = x.y } end end end
@@ -506,7 +509,7 @@ test('Router.lua: Auberdine -> Theramore split is paired with a direct flight al
   assert.ok(Math.abs(o.offSeconds - o.altSeconds) < 1e-6, 'suppressed plan = the direct alternative');
 });
 
-test('State.BuildCtx passes learned flightTimes and allowSplitFlights; settings default on', { skip: SKIP }, () => {
+test('State.BuildCtx passes learned flightTimes and allowSplitFlights; settings default on', () => {
   const h = bootFlight();
   h.exec(`
     TransitDB.flightTimes = { ["fp53>fp23"] = { sec = 250, n = 3, at = 1 }, junk = "x" }
@@ -523,7 +526,7 @@ test('State.BuildCtx passes learned flightTimes and allowSplitFlights; settings 
   assert.equal(o.adhoc, true);
 });
 
-test('Flight: TakeTaxiNode captures the real route, a 49 yd/s flight self-corrects after 6 s, and the landing is learned', { skip: SKIP }, () => {
+test('Flight: TakeTaxiNode captures the real route, a 49 yd/s flight self-corrects after 6 s, and the landing is learned', () => {
   const h = bootFlight();
   h.exec(CLICK(2));
   h.exec(`
@@ -585,7 +588,7 @@ test('Flight: TakeTaxiNode captures the real route, a 49 yd/s flight self-correc
   assert.deepEqual(o.hops, [398]);
 });
 
-test('Flight: split suggested but the player clicks direct - TakeTaxiNode drives the true direct ETA', { skip: SKIP }, () => {
+test('Flight: split suggested but the player clicks direct - TakeTaxiNode drives the true direct ETA', () => {
   const h = bootFlight();
   // the router suggested Everlook -> Valormok (re-book) -> Orgrimmar; the player clicks Orgrimmar
   h.exec(`
@@ -606,7 +609,7 @@ test('Flight: split suggested but the player clicks direct - TakeTaxiNode drives
   assert.ok(Math.abs(o.planned - 303.8) < 0.3 && o.remaining > 290);
 });
 
-test('Flight: multi-hop chain from GetNumRoutes/TaxiGetNodeSlot is learned under its exact chain key; Polyline concatenates the hops', { skip: SKIP }, () => {
+test('Flight: multi-hop chain from GetNumRoutes/TaxiGetNodeSlot is learned under its exact chain key; Polyline concatenates the hops', () => {
   const h = bootFlight(`__routes[2] = { { 1, 3 }, { 3, 2 } }`);
   h.exec(CLICK(2));
   h.exec(`
@@ -627,7 +630,7 @@ test('Flight: multi-hop chain from GetNumRoutes/TaxiGetNodeSlot is learned under
   const o = h.json('__out');
   assert.deepEqual(o.chain, [53, 44, 23]);
   assert.deepEqual(o.hops, [499, 242]);
-  const f = compiled().flights;
+  const f = loader.graph.flights;
   const sum = f.find(x => x.pathId === 499).seconds + f.find(x => x.pathId === 242).seconds;
   assert.ok(Math.abs(o.planned - sum) < 0.01, `planned ${o.planned} vs ${sum}`);
   assert.deepEqual(Object.keys(o.learned), ['fp53>fp44>fp23']);
@@ -636,11 +639,11 @@ test('Flight: multi-hop chain from GetNumRoutes/TaxiGetNodeSlot is learned under
   assert.deepEqual(o.first, o.f1);
   assert.deepEqual(o.last, o.l2);
   assert.ok(o.none && o.empty);
-  const p499 = decodePath(compiled().fp.paths[499]);
+  const p499 = decodePath(committedFp().paths[499]);
   assert.ok(Math.abs(o.first.x - p499[0].x) < 1e-6 && Math.abs(o.first.y - p499[0].y) < 1e-6);
 });
 
-test('Flight: aborted flights (TaxiRequestEarlyLanding), reloads and disconnects are never learned', { skip: SKIP }, () => {
+test('Flight: aborted flights (TaxiRequestEarlyLanding), reloads and disconnects are never learned', () => {
   // early landing
   let h = bootFlight();
   h.exec(CLICK(2));
@@ -681,8 +684,6 @@ test('Flight: aborted flights (TaxiRequestEarlyLanding), reloads and disconnects
   assert.equal(h.json('__out').db, true, 'disconnect gap not stored');
   // logged in mid-flight: no takeoff seen, so the duration is unknown
   h = boot(TAXI_API);
-  h.exec(flightsLua(compiled().flights));
-  h.exec(formatFlightPathsLua(compiled().fp), '@Data/FlightPaths.lua');
   h.exec(`
     __mock.px, __mock.py, __mock.inst, __mock.taxi = 6813.1, -4611.1, 1, true
     __fire("ADDON_LOADED", "iZeroth_Transit")
@@ -714,7 +715,7 @@ test('Flight: aborted flights (TaxiRequestEarlyLanding), reloads and disconnects
   assert.equal(h.json('__out').n, 1);
 });
 
-test('Flight: repeated flights average into TransitDB.flightTimes (n counts, sec is a mean)', { skip: SKIP }, () => {
+test('Flight: repeated flights average into TransitDB.flightTimes (n counts, sec is a mean)', () => {
   const h = bootFlight();
   for (const secs of [100, 120]) {
     h.exec(CLICK(2));
@@ -731,7 +732,7 @@ test('Flight: repeated flights average into TransitDB.flightTimes (n counts, sec
   assert.ok(e.at > 1.7e9);
 });
 
-test('Pill: an unplanned flight pops an ad-hoc pill with the live countdown, and it hides on landing', { skip: SKIP }, () => {
+test('Pill: an unplanned flight pops an ad-hoc pill with the live countdown, and it hides on landing', () => {
   const h = bootFlight();
   h.exec(CLICK(2));
   h.exec(`
@@ -760,7 +761,7 @@ test('Pill: an unplanned flight pops an ad-hoc pill with the live countdown, and
   assert.equal(h2.json('__out').shown, false);
 });
 
-test('Pill / RouteSheet: split-ticket prompt, "Land & re-book" badge and Direct / Split chips', { skip: SKIP }, () => {
+test('Pill / RouteSheet: split-ticket prompt, "Land & re-book" badge and Direct / Split chips', () => {
   const h = bootFlight();
   h.exec(`
     __fire("TAXIMAP_OPENED")
@@ -789,7 +790,7 @@ test('Pill / RouteSheet: split-ticket prompt, "Land & re-book" badge and Direct 
   assert.equal(o.s2, 'Talk to the flight master');
 });
 
-test('Main: computePolys draws fly legs along the DB2 flight path (crooked curve instead of a straight line)', { skip: SKIP }, () => {
+test('Main: computePolys draws fly legs along the DB2 flight path (crooked curve instead of a straight line)', () => {
   const h = bootFlight();
   h.exec(`
     __fire("TAXIMAP_OPENED")

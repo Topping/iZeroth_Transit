@@ -14,14 +14,19 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { newState, ROOT } = require('./lua-harness');
+const { newState, ROOT, readToc } = require('./lua-harness');
 
-const TOC = fs.readFileSync(path.join(ROOT, 'iZeroth_Transit.toc'), 'utf8')
-  .split(/\r?\n/)
-  .filter(l => l && !l.startsWith('#'))
-  .map(l => l.trim());
+const TOC = readToc('iZeroth_Transit.toc');
 
-const MEDIA = path.join(ROOT, '..', 'iZeroth', 'Media');
+// Transit's own textures (UI/Kit.lua K.MEDIA): no ../iZeroth needed.
+const MEDIA = path.join(ROOT, 'Media');
+
+// Optional host phone addon: IZEROTH_DIR, else the sibling checkout ../iZeroth. MapLayer tests always run; the
+// PhoneMap tests open the phone's map app and skip with a clear message when the host addon is absent.
+const IZEROTH_DIR = path.resolve(ROOT, process.env.IZEROTH_DIR || path.join('..', 'iZeroth'));
+const IZEROTH_FILES = ['Base.lua', 'Kit.lua', 'Phone.lua', 'Apps.lua'];
+const HAVE_IZEROTH = IZEROTH_FILES.every(f => fs.existsSync(path.join(IZEROTH_DIR, f)));
+const NO_IZEROTH = HAVE_IZEROTH ? false : `iZeroth host addon not found at ${IZEROTH_DIR} (set IZEROTH_DIR or check out ../iZeroth)`;
 
 const H = {
   OG: { key: 'fp23', name: 'Orgrimmar', zone: 'Durotar', kind: 'Flight master', icon: 'feather', map: 1, x: 1677.6, y: -4315.7 },
@@ -63,7 +68,7 @@ function luaVal(v) {
 
 function createMapVM(opts = {}) {
   const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
+  h.file('tools/test/wow-mock.lua');
   h.exec(`
     __mock.faction = ${luaVal(opts.faction || 'Horde')}
     __mock.inst = ${opts.map !== undefined ? opts.map : 1}
@@ -250,7 +255,7 @@ function createMapVM(opts = {}) {
     end
   `);
 
-  for (const f of ['Base.lua', 'Kit.lua', 'Phone.lua', 'Apps.lua']) h.file('..\\iZeroth\\' + f);
+  if (HAVE_IZEROTH) for (const f of IZEROTH_FILES) h.file(path.join(IZEROTH_DIR, f));
   for (const f of TOC) h.file(f);
 
   h.exec(`
@@ -366,7 +371,7 @@ function assertClean(h) {
   assert.equal(keys.length, 0, 'Transit.failures must be empty: ' + JSON.stringify(out.failures));
 }
 
-test('1. Single-stop backward compatibility on MapLayer and PhoneMap', () => {
+test('1. Single-stop backward compatibility on MapLayer and PhoneMap', { skip: NO_IZEROTH }, () => {
   const h = createMapVM({ faction: 'Horde', map: 1, x: H.OG.x, y: H.OG.y, worldMapID: 1414 });
   h.exec(`
     iZeroth.SetMode(true)
@@ -399,7 +404,7 @@ test('1. Single-stop backward compatibility on MapLayer and PhoneMap', () => {
   assertClean(h);
 });
 
-test('2. Multi-stop full path, numbered pins 1..N, active highlight, completed dimming, and pause/step/refresh events', () => {
+test('2. Multi-stop full path, numbered pins 1..N, active highlight, completed dimming, and pause/step/refresh events', { skip: NO_IZEROTH }, () => {
   const h = createMapVM({ faction: 'Horde', map: 1, x: H.OG.x, y: H.OG.y, worldMapID: 1414 });
   h.exec(`
     iZeroth.SetMode(true)
@@ -495,7 +500,7 @@ test('3. Cross-continent filtering and Hearthstone jump leg omission with destin
   assertClean(h);
 });
 
-test('4. 6-stop line & dot caps (MapLayer <= 600/40, PhoneMap <= 320), active leg not truncated, and mapArt=false fallback', () => {
+test('4. 6-stop line & dot caps (MapLayer <= 600/40, PhoneMap <= 320), active leg not truncated, and mapArt=false fallback', { skip: NO_IZEROTH }, () => {
   const h = createMapVM({ faction: 'Alliance', map: 0, x: A.SW.x, y: A.SW.y, worldMapID: 1415, mapArt: false });
   h.exec(`
     iZeroth.SetMode(true)
@@ -578,22 +583,25 @@ test('5. Shift+Alt+Click calls AddStop when present, PlanTo without Shift, and f
     __mock.shift = false
     Transit.MapLayer.OnMapClick(WorldMapFrame.ScrollContainer, "LeftButton")
 
-    -- PhoneMap Alt+Shift click via OnMouseUp
-    iZeroth.SetMode(true)
-    __script(iZeroth.AppButton("map"), "OnClick")
-    __tick(0.2)
-    Transit.PhoneMap.Load("continent")
-    __mock.shift = true
-    local clip = Transit.PhoneMap.Clip()
-    function GetCursorPosition() return 140, 480 end
-    __script(clip, "OnMouseDown", "LeftButton")
-    __script(clip, "OnMouseUp", "LeftButton")
+    -- PhoneMap Alt+Shift click via OnMouseUp (hosted phone only)
+    if iZeroth then
+      iZeroth.SetMode(true)
+      __script(iZeroth.AppButton("map"), "OnClick")
+      __tick(0.2)
+      Transit.PhoneMap.Load("continent")
+      __mock.shift = true
+      local clip = Transit.PhoneMap.Clip()
+      function GetCursorPosition() return 140, 480 end
+      __script(clip, "OnMouseDown", "LeftButton")
+      __script(clip, "OnMouseUp", "LeftButton")
+    end
   `);
   const callsA = hA.json('__calls');
-  assert.equal(callsA.length, 3);
+  assert.equal(callsA.length, HAVE_IZEROTH ? 3 : 2);
   assert.equal(callsA[0].fn, 'AddStop');
   assert.equal(callsA[1].fn, 'PlanTo');
-  assert.equal(callsA[2].fn, 'AddStop');
+  if (HAVE_IZEROTH) assert.equal(callsA[2].fn, 'AddStop');
+  else console.log('# note: PhoneMap Shift+Alt part skipped - ' + NO_IZEROTH);
   assertClean(hA);
 
   // Part B: With IsShiftKeyDown == nil AND RouteSheet.AddStop == nil (no Transit.failures!)
@@ -643,19 +651,21 @@ test('6. MapLayer signature() triggers OnUpdate redraw when _rev / stopIdx / pau
   assertClean(h);
 });
 
-test('7. Media TGA check: every media name used by MapLayer and PhoneMap exists', () => {
+test('7. Media TGA check: every media name used by MapLayer and PhoneMap (when hosted) exists', () => {
   const h = createMapVM();
   h.exec(`
-    iZeroth.SetMode(true)
+    if iZeroth then iZeroth.SetMode(true) end
     __mp = nil
     Transit.MultiRoute.PlanAsync(${luaVal([H.XR, H.GZ])}, { mode = "ordered" }, function(p) __mp = p end)
     __drain()
     Transit.Nav.FollowMulti(__mp)
     __drain()
     Transit.MapLayer.Redraw()
-    __script(iZeroth.AppButton("map"), "OnClick")
-    __tick(0.2)
-    Transit.PhoneMap.Load("continent")
+    if iZeroth then
+      __script(iZeroth.AppButton("map"), "OnClick")
+      __tick(0.2)
+      Transit.PhoneMap.Load("continent")
+    end
     local used = {}
     for k in pairs(Transit.Kit.used) do used[#used + 1] = k end
     __used = used
@@ -679,7 +689,7 @@ test('8. MapLayer sparse-pin cleanup when stop 1 is off-continent across Stop, U
     worldMapID: 1415,
   });
   h.exec(`
-    iZeroth.SetMode(true)
+    if iZeroth then iZeroth.SetMode(true) end
     __mp = nil
     Transit.MultiRoute.PlanAsync(${luaVal([H.GZ, H.UC, H.BB])}, { mode = "ordered" }, function(p) __mp = p end)
     __drain()
@@ -737,7 +747,7 @@ test('8. MapLayer sparse-pin cleanup when stop 1 is off-continent across Stop, U
   assertClean(h);
 });
 
-test('9. PhoneMap sparse-pin cleanup in zone view when stop 1 is out of bounds across Nav.Stop() and mapArt=false placeholder', () => {
+test('9. PhoneMap sparse-pin cleanup in zone view when stop 1 is out of bounds across Nav.Stop() and mapArt=false placeholder', { skip: NO_IZEROTH }, () => {
   const h = createMapVM({ faction: 'Horde', map: 1, x: H.OG.x, y: H.OG.y, worldMapID: 1414 });
   h.exec(`
     C_Map.GetBestMapForUnit = function() return 1411 end

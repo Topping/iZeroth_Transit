@@ -9,18 +9,19 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { newState, ROOT } = require('./lua-harness');
+const { newState, ROOT, readToc } = require('./lua-harness');
 
-// host addon: sibling checkout (../iZeroth) or IZEROTH_DIR (isolated worktrees)
+// Optional host phone addon: IZEROTH_DIR, else the sibling checkout ../iZeroth. Standalone tests never touch it;
+// the hosted-phone variant runs when it is present and skips with a clear message when it is not.
 const IZEROTH_ROOT = path.resolve(ROOT, process.env.IZEROTH_DIR || path.join('..', 'iZeroth'));
-const readToc = (dir, name) => fs.readFileSync(path.join(dir, name), 'utf8')
-  .split(/\r?\n/).filter(l => l && !l.startsWith('#')).map(l => l.trim());
-const IZEROTH_TOC = readToc(IZEROTH_ROOT, 'iZeroth.toc');
-const TRANSIT_TOC = readToc(ROOT, 'iZeroth_Transit.toc');
+const HAVE_IZEROTH = fs.existsSync(path.join(IZEROTH_ROOT, 'iZeroth.toc'));
+const NO_IZEROTH = HAVE_IZEROTH ? false : `iZeroth host addon not found at ${IZEROTH_ROOT} (set IZEROTH_DIR or check out ../iZeroth)`;
+const IZEROTH_TOC = HAVE_IZEROTH ? readToc(IZEROTH_ROOT, 'iZeroth.toc') : [];
+const TRANSIT_TOC = readToc('iZeroth_Transit.toc');
 
 function bootPlayer({ name, faction, map, x, y, subzone, zone, inInstance, instanceName, withPhone }) {
   const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
+  h.file('tools/test/wow-mock.lua');
   h.exec(`
     __mock.faction = "${faction || 'Horde'}"
     __mock.playerName = "${name}"
@@ -75,10 +76,10 @@ function bootPlayer({ name, faction, map, x, y, subzone, zone, inInstance, insta
   return h;
 }
 
-test('two-player Find a Friend over Battle.net with iZeroth phone notifications and route planning', () => {
+function twoPlayerBnet(withPhone) {
   // Player A in Orgrimmar, Player B at Crossroads
-  const A = bootPlayer({ name: 'Arthas', faction: 'Horde', map: 1, x: 1630, y: -4430, zone: 'Orgrimmar', withPhone: true });
-  const B = bootPlayer({ name: 'Baine', faction: 'Horde', map: 1, x: -440, y: -2596, zone: 'The Barrens', subzone: 'Crossroads', withPhone: true });
+  const A = bootPlayer({ name: 'Arthas', faction: 'Horde', map: 1, x: 1630, y: -4430, zone: 'Orgrimmar', withPhone });
+  const B = bootPlayer({ name: 'Baine', faction: 'Horde', map: 1, x: -440, y: -2596, zone: 'The Barrens', subzone: 'Crossroads', withPhone });
 
   // Player A has Baine as an online Battle.net friend (gameAccountID 42)
   A.exec(`
@@ -105,8 +106,8 @@ test('two-player Find a Friend over Battle.net with iZeroth phone notifications 
     __fire("BN_CHAT_MSG_ADDON", "iZTransitLoc", ${JSON.stringify(reqMsg)}, "WHISPER", 77)
     local inc = Transit.Friends.Incoming()
     local reqId = inc[1] and inc[1].id
-    -- Tapping the notification opens transit with { friendReq = reqId }
-    iZeroth.Open("transit", { friendReq = reqId })
+    -- hosted: tapping the phone notification opens transit with { friendReq = reqId }; standalone: the Friends window
+    ${withPhone ? 'iZeroth.Open("transit", { friendReq = reqId })' : 'Transit.FriendsUI.Open()'}
     local beforeAccept = Transit.FriendsUI.State()
     Transit.Friends.Accept(reqId)
     __out = {
@@ -119,7 +120,7 @@ test('two-player Find a Friend over Battle.net with iZeroth phone notifications 
   `);
   const bStep = B.json('__out');
   assert.ok(!/error/i.test(bStep.log.join('\n')), bStep.log.join('\n'));
-  assert.equal(bStep.beforeAccept.shown, true, 'tapping notification opens FriendsUI');
+  assert.equal(bStep.beforeAccept.shown, true, withPhone ? 'tapping notification opens FriendsUI' : 'FriendsUI opens');
   assert.equal(bStep.beforeAccept.incoming.length, 1);
   assert.equal(bStep.beforeAccept.incoming[0].short, 'Arthas');
   assert.equal(bStep.afterAccept.incoming.length, 0, 'incoming request cleared after accept');
@@ -144,7 +145,11 @@ test('two-player Find a Friend over Battle.net with iZeroth phone notifications 
   assert.ok(aStep2.sheet.shown && !aStep2.sheet.err, 'RouteSheet planned route to friend: ' + aStep2.sheet.err);
   assert.match(aStep2.sheet.subtitle, /Baine/, 'RouteSheet destination is Baine');
   assert.ok(aStep2.sheet.legs.length >= 1, 'route has at least 1 leg');
-});
+}
+
+test('two-player Find a Friend over Battle.net and route planning (standalone, no phone)', () => twoPlayerBnet(false));
+
+test('two-player Find a Friend over Battle.net with iZeroth phone notifications and route planning (hosted)', { skip: NO_IZEROTH }, () => twoPlayerBnet(true));
 
 test('WHISPER flow: decline, inside instance, ignored sender, privacy toggle, and timeout', () => {
   const A = bootPlayer({ name: 'Arthas', faction: 'Horde', map: 1, x: 1630, y: -4430, withPhone: false });

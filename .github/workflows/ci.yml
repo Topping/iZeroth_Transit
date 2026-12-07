@@ -96,9 +96,14 @@ jobs:
           if [ "$fail" -ne 0 ]; then exit 1; fi
           echo "Clean-room hygiene OK."
 
-  node-tests:
-    name: Node tests (standalone)
+  node-tests-standalone:
+    # D5: Transit must stand alone. No ../iZeroth checkout here, and IZEROTH_DIR points nowhere, so every
+    # hosted-phone subtest skips cleanly while all standalone coverage runs. Graph/router/taxi/transports tests
+    # read the committed Data/*.lua (tools/test/graph-loader.js) - no tools/out or tools/data/db2 needed.
+    name: Node tests (standalone, no iZeroth)
     runs-on: ubuntu-latest
+    env:
+      IZEROTH_DIR: /nonexistent
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -109,10 +114,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y lua5.1
       - name: Install tools dependencies
         run: npm ci --prefix tools
+      - name: Assert no iZeroth host addon is reachable
+        run: test ! -e ../iZeroth && test ! -e "$IZEROTH_DIR"
       - name: Run standalone tests
-        # Excludes suites that need gitignored local inputs (tools/data/db2, tools/out, ../iZeroth):
-        # router, graph, lua-run, multiroute, maps-multi, phone, friends, ui-flow, nav-pill-multi,
-        # routesheet-palette-multi, izeroth-yell, e2e/tier1..5. Those run via `npm run build:data && npm test` locally.
+        # Not here: phone, izeroth-yell and e2e/tier1..5 (host-addon or full local build suites).
         run: >
           node --test
           tools/test/clock.test.js
@@ -123,7 +128,53 @@ jobs:
           tools/test/nav-bake-ek.test.js
           tools/test/nav-bake-kal.test.js
           tools/test/nav-bake-zep.test.js
-          tools/test/taxi.test.js
-          tools/test/transports.test.js
           tools/test/nav-zones.test.js
           tools/test/smart-nav-runtime.test.js
+          tools/test/taxi.test.js
+          tools/test/transports.test.js
+          tools/test/graph.test.js
+          tools/test/router.test.js
+          tools/test/lua-run.test.js
+          tools/test/multiroute.test.js
+          tools/test/nav-pill-multi.test.js
+          tools/test/ui-flow.test.js
+          tools/test/friends.test.js
+          tools/test/routesheet-palette-multi.test.js
+          tools/test/maps-multi.test.js
+
+  node-tests-izeroth-integration:
+    # Hosted phone mode: Transit + the first-party iZeroth phone side by side (../iZeroth), as players run it.
+    # Override the phone revision with the repository variable IZEROTH_REF (default: main).
+    name: Node tests (iZeroth hosted integration)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: iZeroth_Transit
+      - uses: actions/checkout@v4
+        with:
+          repository: Topping/iZeroth
+          ref: ${{ vars.IZEROTH_REF || 'main' }}
+          path: iZeroth
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install Lua 5.1
+        run: sudo apt-get update && sudo apt-get install -y lua5.1
+      - name: Install tools dependencies
+        run: npm ci --prefix tools
+        working-directory: iZeroth_Transit
+      - name: Run hosted integration tests
+        working-directory: iZeroth_Transit
+        env:
+          IZEROTH_DIR: ${{ github.workspace }}/iZeroth
+        run: >
+          node --test
+          tools/test/friends.test.js
+          tools/test/maps-multi.test.js
+          tools/test/routesheet-palette-multi.test.js
+          tools/test/ui-flow.test.js
+          tools/test/smart-nav-runtime.test.js
+          tools/test/phone.test.js
+          tools/test/e2e/tier4-scenarios.test.js
+          tools/test/e2e/tier5-adversarial.test.js
