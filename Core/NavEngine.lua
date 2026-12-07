@@ -14,19 +14,18 @@
 --  iZeroth_Transit_Nav_EK / _Kalimdor / _Zephras) registers:
 --
 --    TransitNavPacks[mapId] = {
---      schema = 1 | 2, build = "1.60.1.x", map = mapId,
+--      schema = 2, build = "1.60.1.x", map = mapId,   -- any other schema is not registered
 --      encoding = "b64zlib",     -- "b64zlib" | "b64deflate" | "raw" (raw = binary strings, tools/tests only)
 --      clusterSize = 533.33333,  -- yards per cluster side
 --      cellSize = 4.0,           -- requested fine cell size; default N = round(clusterSize / cellSize)
 --                                -- cells per cluster side, effective cell = clusterSize / N
 --      originX = -17066.66656,   -- optional: world x of cluster (0,0)'s low corner (default -32 * 533.33333)
 --      originY = -17066.66656,   -- optional: likewise for y
---      waterCost = 4,            -- optional: schema 1: cost multiplier for swimming (default 4)
---                                --           schema 2: swim penalty factor (default 1), see STEP COST
+--      waterCost = 1,            -- optional: swim penalty factor (default 1), see STEP COST
 --      climbCost = 1,            -- optional: extra cost per yard climbed (default 1)
 --      coarse = { portals = "<enc>", edges = "<enc>" },
 --      regions = { ["cx:cy"] = "<enc>", ... },   -- missing key: cluster has no walkable cell
---      -- schema 2 only (all optional):
+--      -- all optional:
 --      clusterN = { ["cx:cy"] = N, ... },   -- per-cluster N where it differs from the default N
 --                                           -- (packers SHOULD emit it; the engine self-heals on decode)
 --      maxStepDown = 6,          -- yards; a link step with dz < -maxStepDown is a one-way drop
@@ -40,14 +39,14 @@
 --  and inside cluster (cx, cy), whose own grid is N x N (N from its region header):
 --    cell = clusterSize / N, i = floor((x - originX - cx * clusterSize) / cell), j likewise.
 --  Clusters with equal N share one global grid gi = cx * N + i (cell centre
---  x = originX + (gi + 0.5) * cell). Schema 1 packs use one N everywhere.
+--  x = originX + (gi + 0.5) * cell).
 --
 --  All integers are little-endian. "q" = quarter yards (value * 4, rounded).
 --  Byte offsets below are 0-based.
 --
 --  FINE REGION  regions["cx:cy"] (decoded):
 --    0  u8   version = 1
---    1  u16  N (cells per side of THIS cluster; schema 2 packs may vary it per cluster)
+--    1  u16  N (cells per side of THIS cluster; packs may vary it per cluster)
 --    3  u8   max layers in any column (informational, <= 15)
 --    4  u24  S = span count
 --    7  u8   reserved (0)
@@ -56,7 +55,7 @@
 --    8 + 4*N*N  span table, S records of 8 bytes:
 --         +0 i16 z (q)            floor height of this walkable layer
 --         +2 u8  surface          0 = blocked, 1 = ground, 2 = water, 3 = reserved (treated as ground)
---         +3 u8  flags            schema 1: reserved (0, ignored). schema 2: bit set below
+--         +3 u8  flags            bit set below (0 = plain outdoor ground)
 --         +4 4 bytes of links     one nibble per direction d = 0..7, byte 4 + floor(d / 2),
 --                                 low nibble for even d, high nibble for odd d:
 --                                 0 = no step that way, k = 1..15 -> layer k - 1 of the neighbour column
@@ -67,7 +66,7 @@
 --    diagonal link when the corner is clear. Border cells link into the
 --    neighbouring cluster's column (the same layer numbering applies there).
 --
---  SPAN FLAGS (schema 2, span +3):
+--  SPAN FLAGS (span +3):
 --    bit 0 (1)  F_ROAD       paved / dirt road: outdoor dry step cost * roadDiscount (opts.preferRoads)
 --    bit 1 (2)  F_INDOORS    WMO indoor surface: moves at opts.footSpeed (mounts dismount)
 --    bit 2 (4)  F_HOSTILE_A  hostile to Alliance: cost * opts.hostilePenalty for profile "Alliance"
@@ -77,7 +76,7 @@
 --                            is a drop (blocked by opts.allowDrops = false)
 --    bits 6-7   reserved (0)
 --
---  MIXED N ACROSS A BORDER (schema 2): a border link in direction d from cell
+--  MIXED N ACROSS A BORDER: a border link in direction d from cell
 --  (i, j) of cluster A (N_a) into neighbour cluster B (N_b) lands, per axis, on
 --    the far edge (0 or N_b - 1) for the axis that leaves A, and on
 --    clamp(floor((c + 0.5) * N_b / N_a), 0, N_b - 1) for an axis that stays inside
@@ -91,10 +90,9 @@
 --    mul(b):  water   -> waterWalking and 1 / mountSpeed or swimMul
 --             indoors -> 1 / footSpeed;  else 1 / mountSpeed (* roadDiscount on F_ROAD when preferRoads)
 --             then * hostilePenalty when b carries the profile's F_HOSTILE_* bit and not ghost
---    swimMul: schema 1: waterCost (or 1 / opts.swimSpeed when given) -- exactly the v0.3 model
---             schema 2: waterCost / (opts.swimSpeed or 0.67)
+--    swimMul: waterCost / (opts.swimSpeed or 0.67)
 --    groundMul(b) = 1 / footSpeed indoors, else 1 / mountSpeed
---    dismountPenalty is added on an outdoor -> indoor step when mountSpeed > footSpeed (schema 2).
+--    dismountPenalty is added on an outdoor -> indoor step when mountSpeed > footSpeed.
 --    With opts.allowDrops == false a step with dz < -maxStepDown (or into F_DROP_LAND with
 --    dz < -1.1) is blocked, and so are kind-2 off-mesh links.
 --    yards += len (physical yards, never speed scaled). Costs are travel-time equivalents in
@@ -105,19 +103,12 @@
 --    4  P records of 9 bytes: i16 cx, i16 cy, u16 i, u16 j, u8 layer
 --    i, j are in the portal's own cluster grid (its own N).
 --    A portal is a border span that is the source or target of a link into
---    another cluster, or (schema 2) an off-mesh link endpoint. Portal ids are 0-based record indices.
+--    another cluster, or an off-mesh link endpoint. Portal ids are 0-based record indices.
 --
---  COARSE EDGES  coarse.edges (decoded), version 1 (schema 1 or 2):
---    0  u8 version = 1,  1  u24 E = edge count
---    4  E records of 19 bytes:
---         u24 from portal, u24 to portal,
---         u24 cost (q), u24 costWaterWalking (q),
---         u24 yards (q), u24 yardsWaterWalking (q),   -- walked yards of that cheapest path
---         u8  flags: bit 0 = inter-cluster (a single link step), else intra-cluster
+--  COARSE EDGES  coarse.edges (decoded), version 2 (any other version is refused).
 --    Intra edges: cheapest path between two portals of one cluster that stays
 --    inside it (cost model above). Inter edges: one link across a border.
 --
---  COARSE EDGES version 2 (schema 2 only):
 --    0  u8 version = 2,  1  u24 E = edge count
 --    4  E records of 28 bytes:
 --         +0  u24 from portal       +3  u24 to portal
@@ -145,10 +136,10 @@
 --    extra edge (same from / to, own costs and flags); the coarse search keeps the cheapest.
 --    Off-mesh links need NOT appear in coarse.edges (the engine adds them as edges itself), but
 --    both endpoints MUST be listed in coarse.portals with intra edges to their cluster's portals.
---    Find refines the chosen portal chain with exact fine searches; schema 2 Find reports the
---    exact cost of the returned path.
+--    Find refines the chosen portal chain with exact fine searches and reports the exact cost
+--    of the returned path.
 --
---  OFF-MESH LINKS (schema 2)  TransitNavPacks[map].offmesh = array of links, each a flat array
+--  OFF-MESH LINKS  TransitNavPacks[map].offmesh = array of links, each a flat array
 --    { cx1, cy1, i1, j1, l1, x1, y1, z1,  cx2, cy2, i2, j2, l2, x2, y2, z2,  cost, yards, bidir, kind, label }
 --      endpoint 1 -> endpoint 2: cluster, cell (own grid), layer and exact world x, y, z
 --      cost  = travel-time-equivalent cost (wait + ride, or fall), NOT speed scaled (default yards)
@@ -161,10 +152,10 @@
 --    across a link: both endpoints stay waypoints, tagged { kind = "elevator" | "drop", label = s }
 --    (the arrival point also carries arrive = true).
 --
---  OPTS (Find / FindMany, all optional; omitted = the v0.3 cost model):
+--  OPTS (Find / FindMany, all optional):
 --    profile = "Alliance" | "Horde", ghost (ignore F_HOSTILE_*), mountSpeed (1), footSpeed (1),
---    swimSpeed, waterWalking, preferRoads (true), allowDrops (true), dismountPenalty (10.5 yards),
---    hostilePenalty (6), onProgress.
+--    swimSpeed (0.67), waterWalking, preferRoads (true), allowDrops (true), dismountPenalty (10.5 yards),
+--    hostilePenalty (6), lane = "background" | priority = "low" (see SCHEDULING).
 --
 --  ENCODING: "b64zlib" -> C_EncodingUtil.DecodeBase64 then
 --  C_EncodingUtil.DecompressString(raw, Enum.CompressionMethod.Zlib) (Deflate tried
@@ -173,6 +164,8 @@
 --  MEMORY: decoded fine regions stay flat strings read with string.byte (no
 --  per-cell tables), in an LRU cache of at most config.maxCachedRegions (24).
 --  Cost profiles are 4 small lookup tables per distinct opts set, cached per pack.
+--  Fine searches reuse generation-stamped scratch tables (one bundle of 3 per lane,
+--  see SCRATCH) instead of allocating dist / yards / parent / via / closed per search.
 --
 --  SCHEDULING: searches run in this file's own time-sliced coroutine queue,
 --  stepped once a frame (an OnUpdate driver in game, NavEngine.Step() in
@@ -200,7 +193,6 @@ E.config = {
     checkEvery = 16,         -- inner-loop iterations between clock reads
     snapCells = 6,           -- search radius (cells) for the nearest walkable cell
     maxLook = 64,            -- string-pull lookahead (raw cells)
-    progressCells = 192,     -- emit opts.onProgress again after this many new raw cells
 }
 local cfg = E.config
 
@@ -244,48 +236,9 @@ local function now()
     return 0
 end
 
-local fallbackHeap
-local function Heap()
-    if WS.Heap and WS.Heap.New then return WS.Heap end
-    if not fallbackHeap then
-        local H = {}
-        function H.New() return { c = {}, n = {}, size = 0 } end
-        function H.Push(h, cost, node)
-            local c, n = h.c, h.n
-            local i = h.size + 1
-            h.size = i
-            while i > 1 do
-                local p = floor(i / 2)
-                if c[p] <= cost then break end
-                c[i] = c[p]; n[i] = n[p]; i = p
-            end
-            c[i] = cost; n[i] = node
-        end
-        function H.Pop(h)
-            local c, n = h.c, h.n
-            local size = h.size
-            local rc, rn = c[1], n[1]
-            local lc, ln = c[size], n[size]
-            c[size] = nil; n[size] = nil
-            size = size - 1
-            h.size = size
-            if size > 0 then
-                local i = 1
-                while true do
-                    local ch = 2 * i
-                    if ch > size then break end
-                    if ch + 1 <= size and c[ch + 1] < c[ch] then ch = ch + 1 end
-                    if c[ch] >= lc then break end
-                    c[i] = c[ch]; n[i] = n[ch]; i = ch
-                end
-                c[i] = lc; n[i] = ln
-            end
-            return rc, rn
-        end
-        fallbackHeap = H
-    end
-    return fallbackHeap
-end
+-- Core/Heap.lua loads first (TOC order; every test harness loads it before this file)
+local HP = WS.Heap
+local heapNew, heapPush, heapPop = HP.New, HP.Push, HP.Pop
 
 -------------------------------------------------------------------------------
 --  Time slicing
@@ -368,7 +321,7 @@ local loadTried = {}      -- map -> true once LoadAddOn was attempted
 local function registered(map)
     local t = TransitNavPacks
     local p = type(t) == "table" and t[map] or nil
-    if type(p) == "table" and (p.schema == 1 or p.schema == 2) and type(p.coarse) == "table" and type(p.regions) == "table" then return p end
+    if type(p) == "table" and p.schema == 2 and type(p.coarse) == "table" and type(p.regions) == "table" then return p end
     return nil
 end
 
@@ -505,7 +458,6 @@ local function parseLink(L)
 end
 
 local function buildPack(map, raw)
-    local schema = raw.schema
     local enc = raw.encoding or "b64zlib"
     local size = tonumber(raw.clusterSize)
     local want = tonumber(raw.cellSize)
@@ -516,15 +468,15 @@ local function buildPack(map, raw)
     local es = decode(enc, raw.coarse.edges)
     if not ps or not es then return nil, "coarse layer did not decode" end
     local ev = byte(es, 1)
-    if byte(ps, 1) ~= 1 or not (ev == 1 or (ev == 2 and schema == 2)) then return nil, "coarse layer version" end
-    local rec = (ev == 2) and 28 or 19
+    if byte(ps, 1) ~= 1 or ev ~= 2 then return nil, "coarse layer version" end
+    local rec = 28
     local np, ne = u24(ps, 2), u24(es, 2)
     if #ps < 4 + np * 9 or #es < 4 + ne * rec then return nil, "coarse layer truncated" end
     local defOrigin = -32 * 533.33333
     local P = {
-        map = map, raw = raw, enc = enc, n = n, size = size, cs = size / n, schema = schema, ev = ev,
+        map = map, raw = raw, enc = enc, n = n, size = size, cs = size / n, schema = 2,
         ox = tonumber(raw.originX) or defOrigin, oy = tonumber(raw.originY) or defOrigin,
-        waterCost = tonumber(raw.waterCost) or (schema == 2 and 1 or 4), climbCost = tonumber(raw.climbCost) or 1,
+        waterCost = tonumber(raw.waterCost) or 1, climbCost = tonumber(raw.climbCost) or 1,
         maxDown = tonumber(raw.maxStepDown) or 6, roadDiscount = tonumber(raw.roadDiscount) or 0.9,
         refMount = tonumber(raw.refMountSpeed) or 2,
         live = {}, none = {}, cN = {}, cOk = {}, prof = {}, nprof = 0,
@@ -547,22 +499,15 @@ local function buildPack(map, raw)
         local f, t = u24(es, o) + 1, u24(es, o + 3) + 1
         if f > np or t > np then return nil, "coarse edge out of range" end
         P.eFrom[e], P.eTo[e] = f, t
-        if ev == 1 then
-            P.eCost[e], P.eCostW[e] = u24(es, o + 6) / 4, u24(es, o + 9) / 4
-            P.eYd[e], P.eYdW[e] = u24(es, o + 12) / 4, u24(es, o + 15) / 4
-            P.eCostM[e], P.eYdM[e] = P.eCost[e], P.eYd[e]
-            P.eFl[e] = byte(es, o + 18) % 2
-        else
-            P.eCost[e], P.eCostM[e], P.eCostW[e] = u24(es, o + 6) / 4, u24(es, o + 9) / 4, u24(es, o + 12) / 4
-            P.eYd[e], P.eYdM[e], P.eYdW[e] = u24(es, o + 15) / 4, u24(es, o + 18) / 4, u24(es, o + 21) / 4
-            P.eHost[e] = u24(es, o + 24) / 4
-            P.eFl[e] = byte(es, o + 27)
-        end
+        P.eCost[e], P.eCostM[e], P.eCostW[e] = u24(es, o + 6) / 4, u24(es, o + 9) / 4, u24(es, o + 12) / 4
+        P.eYd[e], P.eYdM[e], P.eYdW[e] = u24(es, o + 15) / 4, u24(es, o + 18) / 4, u24(es, o + 21) / 4
+        P.eHost[e] = u24(es, o + 24) / 4
+        P.eFl[e] = byte(es, o + 27)
         P.eInter[e] = (P.eFl[e] % 2) == 1
         check()
     end
-    -- off-mesh links (schema 2): endpoints become portals, each direction an arc + a coarse edge
-    if schema == 2 and type(raw.offmesh) == "table" then
+    -- off-mesh links: endpoints become portals, each direction an arc + a coarse edge
+    if type(raw.offmesh) == "table" then
         for q = 1, #raw.offmesh do
             local ep, cost, yards, bidir, kind, label = parseLink(raw.offmesh[q])
             if ep then
@@ -659,7 +604,7 @@ end
 --  defaults share a key. Speeds are bucketed to 0.05 (pace jitter from
 --  GetUnitSpeed does not split caches); swimSpeed keeps 0.01 so the default
 --  0.67 swim stays distinct from 0.65 / 0.70, and an unset swimSpeed stays its
---  own token (schema 1 and 2 cost an unset swim differently from 0.67).
+--  own token (it resolves to the 0.67 default, but callers that never set it keep their key).
 -------------------------------------------------------------------------------
 local function bucket(v, def, step)
     v = num(v)
@@ -696,21 +641,18 @@ local function profileOf(P, opts)
     local m = num(opts.mountSpeed); if not m or m <= 0 then m = 1 end
     local f = num(opts.footSpeed); if not f or f <= 0 then f = 1 end
     local ww = opts.waterWalking and true or false
-    local flagsOn = P.schema == 2
-    local roads = flagsOn and opts.preferRoads ~= false
+    local roads = opts.preferRoads ~= false
     local drops = opts.allowDrops ~= false
     local hostBit = 0
-    if flagsOn and not opts.ghost then
+    if not opts.ghost then
         if opts.profile == "Alliance" then hostBit = F_HOSTILE_A elseif opts.profile == "Horde" then hostBit = F_HOSTILE_H end
     end
     local hp = num(opts.hostilePenalty); if not hp or hp <= 0 then hp = 6 end
     local dp = 0
-    if flagsOn and m > f then dp = num(opts.dismountPenalty) or 10.5; if dp < 0 then dp = 0 end end
+    if m > f then dp = num(opts.dismountPenalty) or 10.5; if dp < 0 then dp = 0 end end
     local swim = num(opts.swimSpeed)
-    local swimMul
-    if swim and swim > 0 then swimMul = (flagsOn and P.waterCost or 1) / swim
-    elseif flagsOn then swimMul = P.waterCost / 0.67
-    else swimMul = P.waterCost end
+    if not swim or swim <= 0 then swim = 0.67 end
+    local swimMul = P.waterCost / swim
     local sig = table.concat({ m, f, tostring(ww), swimMul, tostring(roads), tostring(drops), hostBit, hp, dp }, "|")
     local pf = P.prof[sig]
     if pf then return pf end
@@ -721,20 +663,19 @@ local function profileOf(P, opts)
     for surf = 1, 3 do
         for fl = 0, 255 do
             local cls = surf * 256 + fl
-            local g = flagsOn and fl or 0
-            local indoor = surf ~= 2 and hasBit(g, F_INDOORS)
+            local indoor = surf ~= 2 and hasBit(fl, F_INDOORS)
             local base
             if surf == 2 then
                 base = ww and outMul or swimMul
             else
                 base = indoor and inMul or outMul
-                if roads and not indoor and hasBit(g, F_ROAD) then base = base * P.roadDiscount end
+                if roads and not indoor and hasBit(fl, F_ROAD) then base = base * P.roadDiscount end
             end
-            if hostBit > 0 and hasBit(g, hostBit) then base = base * hp end
+            if hostBit > 0 and hasBit(fl, hostBit) then base = base * hp end
             mul[cls] = base
             cmul[cls] = P.climbCost * (indoor and inMul or outMul)
             ind[cls] = indoor
-            dl[cls] = hasBit(g, F_DROP_LAND)
+            dl[cls] = hasBit(fl, F_DROP_LAND)
             if base < hmul then hmul = base end
         end
     end
@@ -745,7 +686,7 @@ local function profileOf(P, opts)
     local cArr, cArr2, yArr, w1, w2
     local R = P.refMount
     if ww then cArr, yArr, w1 = P.eCostW, P.eYdW, outMul
-    elseif m > f and m > 1 and P.ev == 2 then
+    elseif m > f and m > 1 then
         if m >= R or R <= 1 then
             cArr, yArr, w1 = P.eCostM, P.eYdM, R / m
         else
@@ -758,17 +699,13 @@ local function profileOf(P, opts)
     cArr2, w2 = cArr2 or cArr, w2 or 0
     local fmul, hx = {}, {}
     for fl = 0, 255 do
-        local v = 1
-        if P.ev == 2 then
-            hx[fl] = (hostBit == F_HOSTILE_A and hasBit(fl, EF_HOSTILE_A)) or (hostBit == F_HOSTILE_H and hasBit(fl, EF_HOSTILE_H))
-            if not drops and hasBit(fl, EF_DROP) then v = nil end
-        end
-        fmul[fl] = v
+        hx[fl] = (hostBit == F_HOSTILE_A and hasBit(fl, EF_HOSTILE_A)) or (hostBit == F_HOSTILE_H and hasBit(fl, EF_HOSTILE_H))
+        if drops or not hasBit(fl, EF_DROP) then fmul[fl] = 1 end   -- nil = edge unusable
     end
 
     pf = { mul = mul, cmul = cmul, ind = ind, dl = dl, dp = dp, noDrops = not drops, hmul = hmul,
            cArr = cArr, cArr2 = cArr2, yArr = yArr, w1 = w1, w2 = w2, fmul = fmul, hx = hx, hxs = (hp - 1) / m,
-           noRoadFloor = (flagsOn and not roads) and outMul or 0 }
+           noRoadFloor = (not roads) and outMul or 0 }
     if P.nprof >= 8 then P.prof = {}; P.nprof = 0 end
     P.prof[sig] = pf
     P.nprof = P.nprof + 1
@@ -915,15 +852,58 @@ local function snap(P, pt)
 end
 
 -------------------------------------------------------------------------------
+--  SCRATCH: fine searches keep their state in reused tables instead of five
+--  fresh sparse tables (+ a heap and a heuristic closure) per call. A set is
+--    { g = generation, st = stamp, dist, yd, par, via, h = heap }
+--  and each search bumps g by 2: st[id] == g means reached (open) in this
+--  search, g + 1 settled (closed); anything lower is a previous search's
+--  leftover and reads as unreached. Every reach writes dist / yd / par AND via
+--  (false for a plain step or a seed, the arc for an off-mesh hop), so a stale
+--  off-mesh pointer never survives into a later search.
+--  A Find holds three sets at once (start cluster, goal cluster, the intra edge
+--  being refined); FindMany two. Each lane owns one bundle of three: a lane only
+--  ever runs its head job, and a parked background search keeps its bundle while
+--  a foreground search runs on the other one.
+-------------------------------------------------------------------------------
+local function newScratch() return { g = 0, st = {}, dist = {}, yd = {}, par = {}, via = {}, h = heapNew() } end
+local scratch = {}       -- lane -> { set1, set2, set3 }
+
+local function scratchFor(lane)
+    local b = scratch[lane]
+    if not b then b = { newScratch(), newScratch(), newScratch() }; scratch[lane] = b end
+    return b
+end
+
+-- cost to id in the set's last search, or nil when it was not reached
+local function reached(S, id)
+    local t = S.st[id]
+    if t and t >= S.g then return S.dist[id] end
+    return nil
+end
+
+-- octile distance (cells) from local id to the goal cell (gi, gj), scaled to the cheapest cost
+local function octile(id, n, gi, gj, hcs)
+    local c = floor(id / 16)
+    local di, dj = abs(c % n - gi), abs(floor(c / n) - gj)
+    if di < dj then di, dj = dj, di end
+    return (di + DIAG * dj) * hcs
+end
+
+-------------------------------------------------------------------------------
 --  Fine search inside one cluster (A* with goalId, else Dijkstra until every
 --  id in `want` is settled). reverse = follow links backwards (costs to the seeds).
---  -> dist, yards, parent (forward: previous id; reverse: next id toward the seeds),
---     via (off-mesh arc used for that parent step, else nil)
+--  Results stay in scratch set S: reached(S, id) -> cost; S.yd, S.par (forward:
+--  previous id; reverse: next id toward the seeds; false at a seed) and S.via
+--  (off-mesh arc used for that parent step, else false) for ids it reached.
 -------------------------------------------------------------------------------
-local function fineSearch(P, cx, cy, seedId, seedCost, seedYards, reverse, goalId, want, wantCount, pf)
+local function fineSearch(S, P, cx, cy, seedId, seedCost, seedYards, reverse, goalId, want, wantCount, pf)
+    local go = S.g + 2
+    S.g = go
+    local gc = go + 1
+    local st, dist, yd, par, via, h = S.st, S.dist, S.yd, S.par, S.via, S.h
+    h.size = 0
     local r = getRegion(P, cx, cy)
-    local dist, yd, par, via = {}, {}, {}, {}
-    if not r then return dist, yd, par, via end
+    if not r then return S end
     local s, n, base, cs = r.s, r.n, r.base, r.cs
     local csD = cs * SQRT2
     local hcs = cs * pf.hmul
@@ -933,34 +913,24 @@ local function fineSearch(P, cx, cy, seedId, seedCost, seedYards, reverse, goalI
     local omT = reverse and P.omIn[key] or P.omOut[key]
     local aOther = reverse and P.aFrom or P.aTo
     local aCost, aYd, aKind, pKey, pLid = P.aCost, P.aYd, P.aKind, P.pKey, P.pLid
-    local HP = Heap()
-    local push, pop = HP.Push, HP.Pop
-    local h = HP.New()
-    local closed = {}
+    local push, pop = heapPush, heapPop
     local gi, gj
     if goalId then
         local c = floor(goalId / 16)
         gi = c % n; gj = floor(c / n)
     end
-    local function heur(id)
-        if not goalId then return 0 end
-        local c = floor(id / 16)
-        local di, dj = abs(c % n - gi), abs(floor(c / n) - gj)
-        if di < dj then di, dj = dj, di end
-        return (di + DIAG * dj) * hcs
-    end
     for k = 1, #seedId do
         local id, c = seedId[k], seedCost[k]
-        if dist[id] == nil or c < dist[id] then
-            dist[id] = c; yd[id] = seedYards[k]; par[id] = false
-            push(h, c + heur(id), id)
+        if st[id] ~= go or c < dist[id] then
+            st[id] = go; dist[id] = c; yd[id] = seedYards[k]; par[id] = false; via[id] = false
+            push(h, c + (goalId and octile(id, n, gi, gj, hcs) or 0), id)
         end
     end
     local settled = 0
     while h.size > 0 do
         local _, id = pop(h)
-        if not closed[id] then
-            closed[id] = true
+        if st[id] ~= gc then
+            st[id] = gc
             check()
             if id == goalId then break end
             if want and want[id] then
@@ -996,7 +966,8 @@ local function fineSearch(P, cx, cy, seedId, seedCost, seedYards, reverse, goalI
                                     if surf > 3 then surf = 1 end
                                     local cls = surf * 256 + fl
                                     local nid = nc * 16 + nl
-                                    if not closed[nid] then
+                                    local sn = st[nid]
+                                    if sn ~= gc then
                                         local hz = DODD[d] and csD or cs
                                         local dz = i16(s, o2) / 4 - z
                                         if not (noDrops and (dz < maxDown or (dl[cls] and dz < -DROP_MIN))) then
@@ -1005,11 +976,9 @@ local function fineSearch(P, cx, cy, seedId, seedCost, seedYards, reverse, goalI
                                             if dz > 0 then cost = cost + dz * cmul[cls] end
                                             if dp > 0 and ind[cls] and not ind[clsA] then cost = cost + dp end
                                             local ng = g + cost
-                                            local old = dist[nid]
-                                            if old == nil or ng < old then
-                                                dist[nid] = ng; yd[nid] = y + len; par[nid] = id
-                                                if omT then via[nid] = nil end
-                                                push(h, ng + heur(nid), nid)
+                                            if sn ~= go or ng < dist[nid] then
+                                                st[nid] = go; dist[nid] = ng; yd[nid] = y + len; par[nid] = id; via[nid] = false
+                                                push(h, ng + (goalId and octile(nid, n, gi, gj, hcs) or 0), nid)
                                             end
                                         end
                                     end
@@ -1034,7 +1003,8 @@ local function fineSearch(P, cx, cy, seedId, seedCost, seedYards, reverse, goalI
                             local su, fu = byte(s, ou + 2, ou + 3)
                             if su ~= 0 and nibble(s, ou, d) == l + 1 then
                                 local uid = uc * 16 + k
-                                if not closed[uid] then
+                                local sn = st[uid]
+                                if sn ~= gc then
                                     local hz = DODD[d] and csD or cs
                                     local dz = z - i16(s, ou) / 4
                                     if not (noDrops and (dz < maxDown or (dlB and dz < -DROP_MIN))) then
@@ -1046,11 +1016,9 @@ local function fineSearch(P, cx, cy, seedId, seedCost, seedYards, reverse, goalI
                                             if not ind[su * 256 + fu] then cost = cost + dp end
                                         end
                                         local ng = g + cost
-                                        local old = dist[uid]
-                                        if old == nil or ng < old then
-                                            dist[uid] = ng; yd[uid] = y + len; par[uid] = id
-                                            if omT then via[uid] = nil end
-                                            push(h, ng + heur(uid), uid)
+                                        if sn ~= go or ng < dist[uid] then
+                                            st[uid] = go; dist[uid] = ng; yd[uid] = y + len; par[uid] = id; via[uid] = false
+                                            push(h, ng + (goalId and octile(uid, n, gi, gj, hcs) or 0), uid)
                                         end
                                     end
                                 end
@@ -1067,12 +1035,12 @@ local function fineSearch(P, cx, cy, seedId, seedCost, seedYards, reverse, goalI
                     local other = aOther[arc]
                     if pKey[other] == key and not (noDrops and aKind[arc] == 2) then
                         local nid = pLid[other]
-                        if not closed[nid] then
+                        local sn = st[nid]
+                        if sn ~= gc then
                             local ng = g + aCost[arc]
-                            local old = dist[nid]
-                            if old == nil or ng < old then
-                                dist[nid] = ng; yd[nid] = y + aYd[arc]; par[nid] = id; via[nid] = arc
-                                push(h, ng + heur(nid), nid)
+                            if sn ~= go or ng < dist[nid] then
+                                st[nid] = go; dist[nid] = ng; yd[nid] = y + aYd[arc]; par[nid] = id; via[nid] = arc
+                                push(h, ng + (goalId and octile(nid, n, gi, gj, hcs) or 0), nid)
                             end
                         end
                     end
@@ -1080,7 +1048,7 @@ local function fineSearch(P, cx, cy, seedId, seedCost, seedYards, reverse, goalI
             end
         end
     end
-    return dist, yd, par, via
+    return S
 end
 
 -------------------------------------------------------------------------------
@@ -1090,9 +1058,8 @@ end
 --  FindMany: want[p] settles, no heuristic.
 -------------------------------------------------------------------------------
 local function coarseSearch(P, seeds, seedCost, seedYards, reverse, pf, goalCost, best, gx, gy, want, wantCount)
-    local HP = Heap()
-    local push, pop = HP.Push, HP.Pop
-    local h = HP.New()
+    local push, pop = heapPush, heapPop
+    local h = heapNew()
     local dist, yd, parE, closed = {}, {}, {}, {}
     local cArr, cArr2, yArr, w1, w2, fmul = pf.cArr, pf.cArr2, pf.yArr, pf.w1, pf.w2, pf.fmul
     local eFl, eArc, aCost, aYd, aKind = P.eFl, P.eArc, P.aCost, P.aYd, P.aKind
@@ -1407,13 +1374,6 @@ local function chainBack(par, id)
     return out
 end
 
-local function progress(job, P, raw, pf)
-    if not job.onProgress then return end
-    local pts = smooth(P, raw, pf, job.from, nil)
-    job._progress = pts
-    if inCoroutine() then coroutine.yield() end
-end
-
 local function doFind(job)
     local P, why = ensurePack(job.map)
     if not P then return nil, why end
@@ -1424,24 +1384,25 @@ local function doFind(job)
     local pf = profileOf(P, job.opts)
     local same = s.key == g.key
     job.stats = { clusters = 0, portals = 0 }
+    local sc = scratchFor(job.lane)
+    local SA, SB, SC = sc[1], sc[2], sc[3]      -- start cluster, goal cluster, intra edge
 
     -- start cluster: from s to its portals (and to g when it is there too)
     local sPorts, gPorts = P.cports[s.key], P.cports[g.key]
     local want, cnt = {}, 0
     if sPorts then for _, p in ipairs(sPorts) do want[lidOf(P, p)] = true; cnt = cnt + 1 end end
     if same and not want[g.id] then want[g.id] = true; cnt = cnt + 1 end
-    local fd, _, fp, fv = fineSearch(P, s.cx, s.cy, { s.id }, { 0 }, { 0 }, false, nil, want, cnt, pf)
-    local best = same and fd[g.id] or nil
+    fineSearch(SA, P, s.cx, s.cy, { s.id }, { 0 }, { 0 }, false, nil, want, cnt, pf)
+    local best = same and reached(SA, g.id) or nil
 
     -- goal cluster: from its portals to g
-    local goalCost, rp, rv = {}, nil, nil
+    local goalCost = {}
     if gPorts and sPorts then
         want, cnt = {}, 0
         for _, p in ipairs(gPorts) do want[lidOf(P, p)] = true; cnt = cnt + 1 end
-        local rd
-        rd, _, rp, rv = fineSearch(P, g.cx, g.cy, { g.id }, { 0 }, { 0 }, true, nil, want, cnt, pf)
+        fineSearch(SB, P, g.cx, g.cy, { g.id }, { 0 }, { 0 }, true, nil, want, cnt, pf)
         for _, p in ipairs(gPorts) do
-            local c = rd[lidOf(P, p)]
+            local c = reached(SB, lidOf(P, p))
             if c then goalCost[p] = c end
         end
     end
@@ -1449,13 +1410,13 @@ local function doFind(job)
     -- portal graph
     local bestP, parE
     if sPorts and gPorts then
-        local seeds, sc, sy = {}, {}, {}
+        local seeds, seedC, seedY = {}, {}, {}
         for _, p in ipairs(sPorts) do
-            local c = fd[lidOf(P, p)]
-            if c then seeds[#seeds + 1] = p; sc[#seeds] = c; sy[#seeds] = 0 end
+            local c = reached(SA, lidOf(P, p))
+            if c then seeds[#seeds + 1] = p; seedC[#seeds] = c; seedY[#seeds] = 0 end
         end
         local gx, gy = P.ox + (g.cx * g.n + g.i + 0.5) * (P.size / g.n), P.oy + (g.cy * g.n + g.j + 0.5) * (P.size / g.n)
-        local _, _, pe, bp, b = coarseSearch(P, seeds, sc, sy, false, pf, goalCost, best, gx, gy)
+        local _, _, pe, bp, b = coarseSearch(P, seeds, seedC, seedY, false, pf, goalCost, best, gx, gy)
         if bp then bestP, parE, best = bp, pe, b end
     end
     if not best then return nil, "no path" end
@@ -1463,8 +1424,8 @@ local function doFind(job)
     -- refine into cells
     local raw = rawNew()
     if not bestP then
-        local chain = chainBack(fp, g.id)
-        for k = 1, #chain do rawPush(raw, s.cx, s.cy, chain[k], fv[chain[k]]) end
+        local chain = chainBack(SA.par, g.id)
+        for k = 1, #chain do rawPush(raw, s.cx, s.cy, chain[k], SA.via[chain[k]]) end
     else
         local ports = {}
         local p = bestP
@@ -1476,10 +1437,8 @@ local function doFind(job)
         local k, m = 1, #ports
         while k < m do ports[k], ports[m] = ports[m], ports[k]; k = k + 1; m = m - 1 end
         job.stats.portals = #ports
-        local chain = chainBack(fp, lidOf(P, ports[1]))
-        for q = 1, #chain do rawPush(raw, s.cx, s.cy, chain[q], fv[chain[q]]) end
-        local sinceProgress = raw.m
-        progress(job, P, raw, pf)
+        local chain = chainBack(SA.par, lidOf(P, ports[1]))
+        for q = 1, #chain do rawPush(raw, s.cx, s.cy, chain[q], SA.via[chain[q]]) end
         for q = 2, #ports do
             local a, b = ports[q - 1], ports[q]
             local e = parE[b]
@@ -1490,29 +1449,24 @@ local function doFind(job)
             else
                 if P.pKey[a] ~= P.pKey[b] then return nil, "nav pack inconsistent (intra edge across clusters)" end
                 local la, lb = lidOf(P, a), lidOf(P, b)
-                local _, _, par, sv = fineSearch(P, P.pCx[a], P.pCy[a], { la }, { 0 }, { 0 }, false, lb, nil, 0, pf)
-                if par[lb] == nil then return nil, "nav pack inconsistent (intra edge has no path)" end
-                local seg = chainBack(par, lb)
-                for t = 2, #seg do rawPush(raw, P.pCx[a], P.pCy[a], seg[t], sv[seg[t]]) end
+                fineSearch(SC, P, P.pCx[a], P.pCy[a], { la }, { 0 }, { 0 }, false, lb, nil, 0, pf)
+                if reached(SC, lb) == nil then return nil, "nav pack inconsistent (intra edge has no path)" end
+                local seg = chainBack(SC.par, lb)
+                for t = 2, #seg do rawPush(raw, P.pCx[a], P.pCy[a], seg[t], SC.via[seg[t]]) end
                 job.stats.clusters = job.stats.clusters + 1
-            end
-            if raw.m - sinceProgress >= cfg.progressCells then
-                sinceProgress = raw.m
-                progress(job, P, raw, pf)
             end
         end
         local id, arcIn = lidOf(P, ports[#ports]), nil
         while id do
             rawPush(raw, g.cx, g.cy, id, arcIn)
-            arcIn = rv[id]
-            id = rp[id]
+            arcIn = SB.via[id]
+            id = SB.par[id]
         end
     end
     job.cells = raw.m
     local pts, yards, exact = smooth(P, raw, pf, job.from, job.to)
     job.yards = yards
-    if P.schema == 2 then best = exact end
-    return pts, best
+    return pts, exact
 end
 
 -------------------------------------------------------------------------------
@@ -1528,6 +1482,8 @@ local function doFindMany(job)
     local targets = job.targets
     local costs, yards = {}, {}
     job.yards = yards
+    local sc = scratchFor(job.lane)
+    local SA, ST = sc[1], sc[3]                 -- start cluster, the target cluster being settled
 
     -- snap targets, group by cluster
     local groups, order = {}, {}
@@ -1547,11 +1503,12 @@ local function doFindMany(job)
     if sPorts then
         local want, cnt = {}, 0
         for _, p in ipairs(sPorts) do want[lidOf(P, p)] = true; cnt = cnt + 1 end
-        local fd, fy = fineSearch(P, s.cx, s.cy, { s.id }, { 0 }, { 0 }, rev, nil, want, cnt, pf)
-        local seeds, sc, sy = {}, {}, {}
+        fineSearch(SA, P, s.cx, s.cy, { s.id }, { 0 }, { 0 }, rev, nil, want, cnt, pf)
+        local seeds, seedC, seedY = {}, {}, {}
         for _, p in ipairs(sPorts) do
             local lid = lidOf(P, p)
-            if fd[lid] then seeds[#seeds + 1] = p; sc[#seeds] = fd[lid]; sy[#seeds] = fy[lid] end
+            local c = reached(SA, lid)
+            if c then seeds[#seeds + 1] = p; seedC[#seeds] = c; seedY[#seeds] = SA.yd[lid] end
         end
         -- portal graph until every portal of every target cluster is settled
         local wantP, wc = {}, 0
@@ -1560,7 +1517,7 @@ local function doFindMany(job)
             if list then for _, p in ipairs(list) do if not wantP[p] then wantP[p] = true; wc = wc + 1 end end end
         end
         if #seeds > 0 and wc > 0 then
-            cd, cy = coarseSearch(P, seeds, sc, sy, rev, pf, nil, nil, nil, nil, wantP, wc)
+            cd, cy = coarseSearch(P, seeds, seedC, seedY, rev, pf, nil, nil, nil, nil, wantP, wc)
         end
     end
 
@@ -1577,10 +1534,11 @@ local function doFindMany(job)
         if #ids > 0 then
             local want, cnt = {}, 0
             for _, id in ipairs(gr.ids) do if not want[id] then want[id] = true; cnt = cnt + 1 end end
-            local dist, yd = fineSearch(P, gr.cx, gr.cy, ids, cst, yds, rev, nil, want, cnt, pf)
+            fineSearch(ST, P, gr.cx, gr.cy, ids, cst, yds, rev, nil, want, cnt, pf)
             for q = 1, #gr.idx do
                 local k, id = gr.idx[q], gr.ids[q]
-                if dist[id] then costs[k] = dist[id]; yards[k] = yd[id] end
+                local c = reached(ST, id)
+                if c then costs[k] = c; yards[k] = ST.yd[id] end
             end
         end
     end
@@ -1621,7 +1579,6 @@ local function newJob(kind, map, callback, opts)
     serial = serial + 1
     local job = { id = serial, kind = kind, map = map, callback = callback, opts = type(opts) == "table" and opts or {},
                   status = "queued", frames = 0, ms = 0, maxSliceMs = 0 }
-    job.onProgress = type(job.opts.onProgress) == "function" and job.opts.onProgress or nil
     job.lane = laneOf(job.opts)
     return job
 end
@@ -1680,14 +1637,6 @@ function E.Step(budgetMs)
         job.ms = job.ms + spent
         if spent > job.maxSliceMs then job.maxSliceMs = spent end
         if not job.cancelled then
-            if job._progress then
-                local pts = job._progress
-                job._progress = nil
-                local okP, errP = pcall(job.onProgress, pts, job)
-                if not okP then job.callbackError = tostring(errP) end
-            end
-        end
-        if not job.cancelled then
             if not ok then
                 finish(job, nil, "error: " .. tostring(err))
             elseif coroutine.status(job.co) == "dead" then
@@ -1695,7 +1644,7 @@ function E.Step(budgetMs)
                 job._a, job._b = nil, nil
                 if a then finish(job, a, b) else finish(job, nil, b or "no path") end
             else
-                break                          -- yielded: slice spent (or progress handed out)
+                break                          -- yielded: slice spent
             end
         end
         if now() - sliceStart >= sliceBudget then break end
@@ -1732,7 +1681,6 @@ function E.Cancel(job)
     job.cancelled = true
     job.status = "cancelled"
     job.co = nil
-    job._progress = nil
     removeJob(job)
     return true
 end
@@ -1750,9 +1698,11 @@ function E.ClearCache(map)
 end
 
 -- drops least-recently-used regions until at most `keep` stay (rest-time trimming)
+-- (Trim(0) with no search queued or parked also frees the fine-search scratch tables)
 function E.Trim(keep)
     keep = keep or 0
     while cacheCount > keep and evictOne() do end
+    if keep <= 0 and #fg == 0 and #bg == 0 then scratch = {} end
 end
 
 function E.Configure(t)
@@ -1766,7 +1716,13 @@ end
 function E.Stats()
     local np = 0
     for _ in pairs(packs) do np = np + 1 end
+    local lanes, searches = 0, 0
+    for _, b in pairs(scratch) do
+        lanes = lanes + 1
+        for q = 1, #b do searches = searches + b[q].g / 2 end
+    end
     return {
+        scratchLanes = lanes, scratchSearches = searches,
         cachedRegions = cacheCount, maxCachedRegions = cfg.maxCachedRegions, peakCachedRegions = stats.peak,
         decodes = stats.decodes, evictions = stats.evictions, hits = stats.hits, misses = stats.misses,
         packs = np, packBuilds = stats.packBuilds, queued = #fg + #bg, foreground = #fg, background = #bg,
@@ -1780,6 +1736,7 @@ function E.Reset()
     E.ClearCache()
     packs = {}
     loadTried = {}
+    scratch = {}
     cacheCount = 0
     for k in pairs(stats) do stats[k] = 0 end
 end

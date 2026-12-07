@@ -126,7 +126,8 @@ local function toPoints(points)
     for i = 1, #points do
         local p = points[i]
         if type(p) == "table" and type(p.x) == "number" and type(p.y) == "number" then
-            pts[#pts + 1] = { x = p.x, y = p.y, kind = p.kind, label = p.label }
+            -- arrive marks the far end of an off-mesh hop (Spirit's lift hint skips it)
+            pts[#pts + 1] = { x = p.x, y = p.y, kind = p.kind, label = p.label, arrive = p.arrive }
         end
     end
     return pts

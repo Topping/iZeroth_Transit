@@ -24,10 +24,10 @@ SP.serial = 0                         -- goes up each time the path changes
 
 local function hyp(ax, ay, bx, by) local dx, dy = ax - bx, ay - by; return sqrt(dx * dx + dy * dy) end
 
--- projection of (a, b) on the path -> along (yards), off (yards), segment index
-local function projectOnPath(a, b)
-    local bestD, bestS, bestI = nil, 0, 1
-    for i = 1, #poly - 1 do
+-- best projection of (a, b) on segments i0..i1 -> along (yards), off (yards) or nil, segment index
+local function scan(a, b, i0, i1)
+    local bestD, bestS, bestI = nil, 0, i0
+    for i = i0, i1 do
         local p, q = poly[i], poly[i + 1]
         local dx, dy = q.x - p.x, q.y - p.y
         local len2 = dx * dx + dy * dy
@@ -39,7 +39,26 @@ local function projectOnPath(a, b)
         local d = hyp(a, b, p.x + t * dx, p.y + t * dy)
         if bestD == nil or d < bestD then bestD, bestS, bestI = d, cum[i] + t * sqrt(len2), i end
     end
-    return bestS, bestD or 0, bestI
+    return bestS, bestD, bestI
+end
+
+-- projection of (a, b) on the path -> along (yards), off (yards), segment index.
+-- The segments round SP.segment win while the player is near them, so a path that
+-- crosses itself, spirals up a ramp or stacks floors (2D-equal points of a lift)
+-- does not snap to a far stretch that merely passes close by; else the whole path.
+local NEAR_BACK, NEAR_AHEAD, NEAR_YARDS = 1, 3, 12
+local function projectOnPath(a, b)
+    local last = #poly - 1
+    local seg = SP.segment or 1
+    local i0, i1 = seg - NEAR_BACK, seg + NEAR_AHEAD
+    if i0 < 1 then i0 = 1 end
+    if i1 > last then i1 = last end
+    if i0 <= i1 then
+        local s, d, i = scan(a, b, i0, i1)
+        if d and d <= NEAR_YARDS then return s, d, i end
+    end
+    local s, d, i = scan(a, b, 1, last)
+    return s, d or 0, i
 end
 
 function SP.Start(points, map)
@@ -48,7 +67,7 @@ function SP.Start(points, map)
     for i = 2, #poly do cum[i] = cum[i - 1] + hyp(poly[i - 1].x, poly[i - 1].y, poly[i].x, poly[i].y) end
     total = cum[#poly]
     active, lastStep = true, 0
-    SP.along, SP.segment, SP.offPath, SP.remaining = 0, 1, 0, total
+    SP.along, SP.segment, SP.offPath, SP.remaining, SP.hint = 0, 1, 0, total, nil
     SP.serial = SP.serial + 1
     return true
 end
@@ -69,13 +88,14 @@ function SP.Path()
 end
 
 -- "Take <label>" while the player is within 40 yards (along the path) of an off-mesh elevator
--- waypoint, else nil. Waypoints carry kind = "elevator" and label from Core/NavEngine.lua.
+-- boarding waypoint, else nil. Waypoints carry kind = "elevator" and label from Core/NavEngine.lua;
+-- the far end of the ride also carries arrive = true and is skipped (already off the lift).
 local HINT_YARDS = 40
 function SP.Hint()
     if not active or not poly then return nil end
     for i = 1, #poly do
         local p = poly[i]
-        if p.kind == "elevator" and p.label and cum[i] >= SP.along - 5 and cum[i] - SP.along <= HINT_YARDS then
+        if p.kind == "elevator" and p.label and not p.arrive and cum[i] >= SP.along - 5 and cum[i] - SP.along <= HINT_YARDS then
             return "Take " .. p.label, i
         end
     end
