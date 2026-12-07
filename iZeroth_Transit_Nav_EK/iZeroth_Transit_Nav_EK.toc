@@ -2,6 +2,7 @@
 ## Title: iZeroth: Transit — Nav (Eastern Kingdoms)
 ## Notes: Clean-room MIT navmesh data for iZeroth: Transit
 ## Author: Topping
+## Version: @project-version@
 ## Dependencies: iZeroth_Transit
 ## LoadOnDemand: 1
 

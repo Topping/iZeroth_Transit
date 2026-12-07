@@ -391,7 +391,7 @@ local function redraw()
     st.lay.cx, st.lay.cy, st.lay.z = st.cx, st.cy, st.z
     st.dirty = false
 end
-M.Redraw = redraw
+function M.Redraw() cache = {}; redraw() end
 
 -- pan without relaying when the view only moved a little since the last layout
 local function panTo()
@@ -646,6 +646,7 @@ taxiEv:SetScript("OnEvent", function() M.ClearFlightMasters(); st.dirty = true e
 Nav.On(function(ev)
     if ev == "start" or ev == "replan" or ev == "polys" or ev == "stop" or ev == "arrived"
         or ev == "pause" or ev == "step" or ev == "refresh" then
+        cache = {}
         st.dirty = true
         if ui.page and ui.page:IsShown() and (not ui.page.IsVisible or ui.page:IsVisible() ~= false) then
             redraw()
