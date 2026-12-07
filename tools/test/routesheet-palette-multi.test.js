@@ -12,14 +12,16 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { newState, ROOT } = require('./lua-harness');
+const { newState, ROOT, readToc } = require('./lua-harness');
 
-const TOC = fs.readFileSync(path.join(ROOT, 'iZeroth_Transit.toc'), 'utf8')
-  .split(/\r?\n/)
-  .filter(l => l && !l.startsWith('#'))
-  .map(l => l.trim());
+const TOC = readToc('iZeroth_Transit.toc');
 
-const MEDIA = path.join(ROOT, '..', 'iZeroth', 'Media');
+// Optional host phone addon: IZEROTH_DIR, else the sibling checkout ../iZeroth. Floating (standalone) parts always
+// run; the hosted parts are subtests that skip with a clear message when the host addon is absent.
+const IZEROTH_DIR = path.resolve(ROOT, process.env.IZEROTH_DIR || path.join('..', 'iZeroth'));
+const IZEROTH_FILES = ['Base.lua', 'Kit.lua', 'Phone.lua', 'Apps.lua'];
+const HAVE_IZEROTH = IZEROTH_FILES.every(f => fs.existsSync(path.join(IZEROTH_DIR, f)));
+const NO_IZEROTH = HAVE_IZEROTH ? false : `iZeroth host addon not found at ${IZEROTH_DIR} (set IZEROTH_DIR or check out ../iZeroth)`;
 
 const H = {
   OG: { key: 'fp23', name: 'Orgrimmar', zone: 'Durotar', kind: 'Flight master', icon: 'feather', map: 1, x: 1677.6, y: -4315.7 },
@@ -58,7 +60,7 @@ function luaVal(v) {
 
 function createVM(opts = {}) {
   const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
+  h.file('tools/test/wow-mock.lua');
   h.exec(`
     __mock.faction = ${luaVal(opts.faction || 'Horde')}
     __mock.inst = ${opts.map !== undefined ? opts.map : 1}
@@ -101,7 +103,7 @@ function createVM(opts = {}) {
   `);
 
   if (opts.hosted) {
-    for (const f of ['Base.lua', 'Kit.lua', 'Phone.lua', 'Apps.lua']) h.file('..\\iZeroth\\' + f);
+    for (const f of IZEROTH_FILES) h.file(path.join(IZEROTH_DIR, f));
   }
   for (const f of TOC) h.file(f);
 
@@ -309,7 +311,7 @@ test('4. Mode 2 fastest auto-order, fastest->ordered preserve, PinButton, Hearth
   assertClean(h);
 });
 
-test('5. Floating (W=360) 0.85 height cap & scroll vs Hosted (W=280) ContentHeight', () => {
+test('5. Floating (W=360) 0.85 height cap & scroll vs Hosted (W=280) ContentHeight', async (t) => {
   const hFloat = createVM({ faction: 'Alliance', map: 0, x: A.SW.x, y: A.SW.y });
   hFloat.exec(`
     Transit.RouteSheet.PlanTo(${luaVal(A.IF)}); __waitSheet()
@@ -333,20 +335,22 @@ test('5. Floating (W=360) 0.85 height cap & scroll vs Hosted (W=280) ContentHeig
   assert.ok(oF.scrollAfter > 0, 'mousewheel scrolls floating sheet');
   assertClean(hFloat);
 
-  const hHost = createVM({ hosted: true });
-  hHost.exec(`
-    __script(iZeroth.AppButton("transit"), "OnClick")
-    for i = 1, 6 do __tick(0.05) end
-    Transit.RouteSheet.PlanTo(${luaVal(H.XR)}); __waitSheet()
-    Transit.RouteSheet.AddStop(${luaVal(H.GZ)}); __waitSheet()
-    Transit.RouteSheet.AddStop(${luaVal(H.BB)}); __waitSheet()
-    __out = { hosted = Transit.RouteSheet.Hosted(), ch = Transit.RouteSheet.ContentHeight(), st = Transit.RouteSheet.State() }
-  `);
-  const oH = hHost.json('__out');
-  assert.equal(oH.hosted, true);
-  assert.equal(oH.st.stopCount, 3);
-  assert.ok(oH.ch > 200);
-  assertClean(hHost);
+  await t.test('hosted (W=280) ContentHeight', { skip: NO_IZEROTH }, () => {
+    const hHost = createVM({ hosted: true });
+    hHost.exec(`
+      __script(iZeroth.AppButton("transit"), "OnClick")
+      for i = 1, 6 do __tick(0.05) end
+      Transit.RouteSheet.PlanTo(${luaVal(H.XR)}); __waitSheet()
+      Transit.RouteSheet.AddStop(${luaVal(H.GZ)}); __waitSheet()
+      Transit.RouteSheet.AddStop(${luaVal(H.BB)}); __waitSheet()
+      __out = { hosted = Transit.RouteSheet.Hosted(), ch = Transit.RouteSheet.ContentHeight(), st = Transit.RouteSheet.State() }
+    `);
+    const oH = hHost.json('__out');
+    assert.equal(oH.hosted, true);
+    assert.equal(oH.st.stopCount, 3);
+    assert.ok(oH.ch > 200);
+    assertClean(hHost);
+  });
 });
 
 test('6. Active trip Follow, ShowTrip, Nav.On sync, and live edits via UpdateMultiStops', () => {
@@ -387,7 +391,7 @@ test('6. Active trip Follow, ShowTrip, Nav.On sync, and live edits via UpdateMul
   assertClean(h);
 });
 
-test('7. Palette.OpenPick (floating + hosted) & PhoneApps CanBack/OnBack/Widget/Notify', () => {
+test('7. Palette.OpenPick (floating + hosted) & PhoneApps CanBack/OnBack/Widget/Notify', async (t) => {
   // Part A: Floating pick-stop search, Home chip, Nearby tile, Esc, combat, Open() reset
   const hF = createVM({ bindLocation: 'Undercity' });
   hF.exec(`
@@ -442,58 +446,60 @@ test('7. Palette.OpenPick (floating + hosted) & PhoneApps CanBack/OnBack/Widget/
   assert.equal(oF.afterOpen.subtitle, 'to Gadgetzan');
   assertClean(hF);
 
-  // Part B: Hosted PhoneApps CanBack/OnBack, Widget, Notify
-  const hH = createVM({ hosted: true });
-  hH.exec(`
-    __notifs = {}
-    local origN = iZeroth.Notify
-    iZeroth.Notify = function(id, title, text, glyph, payload)
-      __notifs[#__notifs + 1] = { id = id, title = title, text = text }
-      return origN(id, title, text, glyph, payload)
-    end
-    __script(iZeroth.AppButton("transit"), "OnClick")
-    for i = 1, 6 do __tick(0.05) end
-    Transit.RouteSheet.PlanTo(${luaVal(H.XR)}); __waitSheet()
-    __script(Transit.RouteSheet.AddStopButton(), "OnClick")
-    for i = 1, 4 do __tick(0.05) end
-    __pickState = { focus = Transit.Palette.State().focus, canBack = iZeroth.GetApp("transit").CanBack(), pick = Transit.Palette.IsPickMode() }
-    iZeroth.Escape()
-    for i = 1, 6 do __tick(0.05) end
-    __backRes = { app = iZeroth.App(), pal = Transit.Palette.IsShown(), sheet = Transit.RouteSheet.IsShown() }
+  await t.test('Part B: hosted PhoneApps CanBack/OnBack, Widget, Notify', { skip: NO_IZEROTH }, () => {
+    // Part B: Hosted PhoneApps CanBack/OnBack, Widget, Notify
+    const hH = createVM({ hosted: true });
+    hH.exec(`
+      __notifs = {}
+      local origN = iZeroth.Notify
+      iZeroth.Notify = function(id, title, text, glyph, payload)
+        __notifs[#__notifs + 1] = { id = id, title = title, text = text }
+        return origN(id, title, text, glyph, payload)
+      end
+      __script(iZeroth.AppButton("transit"), "OnClick")
+      for i = 1, 6 do __tick(0.05) end
+      Transit.RouteSheet.PlanTo(${luaVal(H.XR)}); __waitSheet()
+      __script(Transit.RouteSheet.AddStopButton(), "OnClick")
+      for i = 1, 4 do __tick(0.05) end
+      __pickState = { focus = Transit.Palette.State().focus, canBack = iZeroth.GetApp("transit").CanBack(), pick = Transit.Palette.IsPickMode() }
+      iZeroth.Escape()
+      for i = 1, 6 do __tick(0.05) end
+      __backRes = { app = iZeroth.App(), pal = Transit.Palette.IsShown(), sheet = Transit.RouteSheet.IsShown() }
 
-    Transit.RouteSheet.AddStop(${luaVal(H.GZ)}); __waitSheet()
-    __script(Transit.RouteSheet.FollowButton(), "OnClick"); __drain()
-    __w1 = iZeroth.GetApp("transit").Widget()
-    __mock.inst, __mock.px, __mock.py = ${H.XR.map}, ${H.XR.x}, ${H.XR.y}
-    for i = 1, 8 do __tick(0.05) end
-    __wPause = iZeroth.GetApp("transit").Widget()
-    -- Refresh event must NOT fire a notification
-    local nBefore = #__notifs
-    Transit.Nav.Trip().lastRefresh = -1e9
-    for i = 1, 8 do __tick(0.05) end
-    __drain()
-    __nAfterRefresh = #__notifs - nBefore
+      Transit.RouteSheet.AddStop(${luaVal(H.GZ)}); __waitSheet()
+      __script(Transit.RouteSheet.FollowButton(), "OnClick"); __drain()
+      __w1 = iZeroth.GetApp("transit").Widget()
+      __mock.inst, __mock.px, __mock.py = ${H.XR.map}, ${H.XR.x}, ${H.XR.y}
+      for i = 1, 8 do __tick(0.05) end
+      __wPause = iZeroth.GetApp("transit").Widget()
+      -- Refresh event must NOT fire a notification
+      local nBefore = #__notifs
+      Transit.Nav.Trip().lastRefresh = -1e9
+      for i = 1, 8 do __tick(0.05) end
+      __drain()
+      __nAfterRefresh = #__notifs - nBefore
 
-    __script(Transit.Pill.NextButton(), "OnClick", "LeftButtonUp"); __drain()
-    __w2 = iZeroth.GetApp("transit").Widget()
-    __mock.inst, __mock.px, __mock.py = ${H.GZ.map}, ${H.GZ.x}, ${H.GZ.y}
-    for i = 1, 8 do __tick(0.05) end
-    __notifsOut = __notifs
-  `);
-  const oH = hH.json('{ pickState = __pickState, backRes = __backRes, w1 = __w1, wPause = __wPause, nAfterRefresh = __nAfterRefresh, w2 = __w2, notifs = __notifsOut }');
-  assert.ok(!oH.pickState.focus);
-  assert.equal(oH.pickState.canBack, true);
-  assert.equal(oH.pickState.pick, true);
-  assert.equal(oH.backRes.app, 'transit');
-  assert.equal(oH.backRes.pal, false);
-  assert.equal(oH.backRes.sheet, true);
-  assert.match(JSON.stringify(oH.w1), /1\/2/);
-  assert.match(JSON.stringify(oH.wPause), /Next.*Gadgetzan/i);
-  assert.equal(oH.nAfterRefresh, 0);
-  assert.match(JSON.stringify(oH.w2), /2\/2/);
-  assert.ok(oH.notifs.some(n => /Arrived at Crossroads/i.test(n.title)));
-  assert.ok(oH.notifs.some(n => /You have arrived/i.test(n.title)));
-  assertClean(hH);
+      __script(Transit.Pill.NextButton(), "OnClick", "LeftButtonUp"); __drain()
+      __w2 = iZeroth.GetApp("transit").Widget()
+      __mock.inst, __mock.px, __mock.py = ${H.GZ.map}, ${H.GZ.x}, ${H.GZ.y}
+      for i = 1, 8 do __tick(0.05) end
+      __notifsOut = __notifs
+    `);
+    const oH = hH.json('{ pickState = __pickState, backRes = __backRes, w1 = __w1, wPause = __wPause, nAfterRefresh = __nAfterRefresh, w2 = __w2, notifs = __notifsOut }');
+    assert.ok(!oH.pickState.focus);
+    assert.equal(oH.pickState.canBack, true);
+    assert.equal(oH.pickState.pick, true);
+    assert.equal(oH.backRes.app, 'transit');
+    assert.equal(oH.backRes.pal, false);
+    assert.equal(oH.backRes.sheet, true);
+    assert.match(JSON.stringify(oH.w1), /1\/2/);
+    assert.match(JSON.stringify(oH.wPause), /Next.*Gadgetzan/i);
+    assert.equal(oH.nAfterRefresh, 0);
+    assert.match(JSON.stringify(oH.w2), /2\/2/);
+    assert.ok(oH.notifs.some(n => /Arrived at Crossroads/i.test(n.title)));
+    assert.ok(oH.notifs.some(n => /You have arrived/i.test(n.title)));
+    assertClean(hH);
+  });
 });
 
 test('8. Regressions: suggestLoading lock, active Suggest Revert clone, pending replan RemoveStop 2->1, and Nav.On err clear', () => {
@@ -642,7 +648,7 @@ test('8. Regressions: suggestLoading lock, active Suggest Revert clone, pending 
   assertClean(h3);
 });
 
-test('9. Regressions: RemoveStop at stopIdx==2/pausedAtStop, floating ShowTrip closes Palette, hosted SyncBack & OnHide', () => {
+test('9. Regressions: RemoveStop at stopIdx==2/pausedAtStop, floating ShowTrip closes Palette, hosted SyncBack & OnHide', async (t) => {
   // 9A: Bug #4 & Reviewer Finding 3
   const h4 = createVM();
   h4.exec(`
@@ -733,37 +739,39 @@ test('9. Regressions: RemoveStop at stopIdx==2/pausedAtStop, floating ShowTrip c
   assert.equal(o4.sheetAfter, true);
   assertClean(h4);
 
-  // 9B: Bug #7: Hosted Z.SyncBack() ordering on NearbyTile pick & ShowTrip, plus app-switch OnHide
-  const h5 = createVM({ hosted: true });
-  h5.exec(`
-    __script(iZeroth.AppButton("transit"), "OnClick")
-    for i = 1, 6 do __tick(0.05) end
-    Transit.RouteSheet.PlanTo(${luaVal(H.XR)}); __waitSheet()
-    __backOnSheet = iZeroth.State().backLabel
-    __script(Transit.RouteSheet.AddStopButton(), "OnClick")
-    for i = 1, 6 do __tick(0.05) end
-    __backOnPick = iZeroth.State().backLabel
-    __script(Transit.Palette.NearbyTile(1), "OnClick")
-    __afterNearby = __waitSheet()
-    __backAfterNearby = iZeroth.State().backLabel
+  await t.test('9B: hosted SyncBack ordering & app-switch OnHide', { skip: NO_IZEROTH }, () => {
+    // 9B: Bug #7: Hosted Z.SyncBack() ordering on NearbyTile pick & ShowTrip, plus app-switch OnHide
+    const h5 = createVM({ hosted: true });
+    h5.exec(`
+      __script(iZeroth.AppButton("transit"), "OnClick")
+      for i = 1, 6 do __tick(0.05) end
+      Transit.RouteSheet.PlanTo(${luaVal(H.XR)}); __waitSheet()
+      __backOnSheet = iZeroth.State().backLabel
+      __script(Transit.RouteSheet.AddStopButton(), "OnClick")
+      for i = 1, 6 do __tick(0.05) end
+      __backOnPick = iZeroth.State().backLabel
+      __script(Transit.Palette.NearbyTile(1), "OnClick")
+      __afterNearby = __waitSheet()
+      __backAfterNearby = iZeroth.State().backLabel
 
-    -- Switching away from transit clears pick mode without yanking back
-    __script(Transit.RouteSheet.AddStopButton(), "OnClick")
-    for i = 1, 6 do __tick(0.05) end
-    iZeroth.Home()
-    for i = 1, 10 do __tick(0.05) end
-    __appAfterHome = iZeroth.App()
-    __pickAfterHome = Transit.Palette.IsPickMode()
-  `);
-  const o5 = h5.json('{ backOnSheet = __backOnSheet, backOnPick = __backOnPick, afterNearby = __afterNearby, backAfterNearby = __backAfterNearby, appAfterHome = __appAfterHome, pickAfterHome = __pickAfterHome }');
-  assert.equal(o5.backOnSheet, 'Back');
-  assert.equal(o5.backOnPick, 'Back');
-  assert.equal(o5.afterNearby.shown, true);
-  assert.equal(o5.afterNearby.stopCount, 2);
-  assert.equal(o5.backAfterNearby, 'Back');
-  assert.equal(o5.appAfterHome, 'home');
-  assert.equal(o5.pickAfterHome, false);
-  assertClean(h5);
+      -- Switching away from transit clears pick mode without yanking back
+      __script(Transit.RouteSheet.AddStopButton(), "OnClick")
+      for i = 1, 6 do __tick(0.05) end
+      iZeroth.Home()
+      for i = 1, 10 do __tick(0.05) end
+      __appAfterHome = iZeroth.App()
+      __pickAfterHome = Transit.Palette.IsPickMode()
+    `);
+    const o5 = h5.json('{ backOnSheet = __backOnSheet, backOnPick = __backOnPick, afterNearby = __afterNearby, backAfterNearby = __backAfterNearby, appAfterHome = __appAfterHome, pickAfterHome = __pickAfterHome }');
+    assert.equal(o5.backOnSheet, 'Back');
+    assert.equal(o5.backOnPick, 'Back');
+    assert.equal(o5.afterNearby.shown, true);
+    assert.equal(o5.afterNearby.stopCount, 2);
+    assert.equal(o5.backAfterNearby, 'Back');
+    assert.equal(o5.appAfterHome, 'home');
+    assert.equal(o5.pickAfterHome, false);
+    assertClean(h5);
+  });
 });
 
 test('10. Regressions (R2-2 & R2-6): active-trip Suggest invalidation on Stop/arrived and prefixEnd advance', () => {

@@ -3,19 +3,16 @@
 //   1. every Data/SelfTest.lua case through Core/Router.lua: total within 1 s of the JS planner, same mode sequence;
 //   2. random origin/destination pairs per faction through both planners (best itinerary only);
 //   3. every addon file loaded against a mock WoW API (wow-mock.lua) and a short simulated session.
-// Run `node tools\build-data.js` first.
+// Uses tools/out/graph.json when built, else committed Data/Graph.lua (no build needed).
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('fs');
-const path = require('path');
-const { newState, PLANNER_FILES, ROOT } = require('./lua-harness');
+const { newState, PLANNER_FILES, readToc } = require('./lua-harness');
 const { plan, modeSeq } = require('../lib/router');
 
-const OUT = path.join(__dirname, '..', 'out');
-const graph = JSON.parse(fs.readFileSync(path.join(OUT, 'graph.json'), 'utf8'));
-const walknet = JSON.parse(fs.readFileSync(path.join(OUT, 'walknet.json'), 'utf8'));
-const TOC = fs.readFileSync(path.join(ROOT, 'iZeroth_Transit.toc'), 'utf8').split(/\r?\n/).filter(l => l && !l.startsWith('#')).map(l => l.trim());
+// tools/out/graph.json when built, else committed Data/Graph.lua + Data/Zones.lua (fresh checkout / CI)
+const { graph, walknet } = require('./graph-loader');
+const TOC = readToc('iZeroth_Transit.toc');
 
 let planner;
 function getPlanner() {
@@ -86,7 +83,7 @@ function toLua(v) {
 
 test('all addon files load against a mock WoW API and a simulated session runs without errors', () => {
   const h = newState();
-  h.file('tools\\test\\wow-mock.lua');
+  h.file('tools/test/wow-mock.lua');
   for (const f of TOC) h.file(f);
   h.exec(`
     __fire("ADDON_LOADED", "iZeroth_Transit")

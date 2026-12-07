@@ -1,6 +1,7 @@
 'use strict';
-// Data checks on the built graph: references, factions, direct flights, Graph.lua == graph.json.
-// Run `node tools\build-data.js` first (the tests read tools\out and Data\Graph.lua).
+// Data checks on the graph: references, factions, direct flights, Graph.lua == graph.json.
+// Uses tools/out/graph.json when built (`npm run build:data`), else committed Data/Graph.lua (fresh checkout / CI);
+// only the DB2 TaxiPath cross-check and the graph.json-vs-luasv round trip need the local build inputs.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -10,8 +11,7 @@ const { parseGraphLua } = require('./lua-subset');
 const { readTable } = require('../lib/db2');
 const { CONFIG } = require('../build-data');
 
-const OUT = path.join(__dirname, '..', 'out');
-const graph = JSON.parse(fs.readFileSync(path.join(OUT, 'graph.json'), 'utf8'));
+const { graph, graphSource, HAVE_OUT, HAVE_DB2 } = require('./graph-loader');
 const hubs = new Map(graph.hubs.map(h => [h.id, h]));
 
 test('every hub referenced by flights, transports, portals and walk exists', () => {
@@ -47,7 +47,7 @@ test('hub fields and factions are in range', () => {
   }
 });
 
-test('flights are direct hops: one TaxiPath row each, no duplicates per faction', () => {
+test('flights are direct hops: one TaxiPath row each, no duplicates per faction', { skip: HAVE_DB2 ? false : 'needs tools/data/db2/TaxiPath.csv' }, () => {
   const rows = readTable(CONFIG.db2Dir, 'TaxiPath');
   const direct = new Set(rows.map(r => 'fp' + r.FromTaxiNode + '>fp' + r.ToTaxiNode));
   const seen = new Set();
@@ -66,14 +66,14 @@ test('walk entries: yards in range, -1 only as "no way", at least one faction se
   }
 });
 
-test('Data/Graph.lua parses (strict subset parser) to exactly graph.json', () => {
+test(`Data/Graph.lua parses (strict subset parser) to exactly ${graphSource}`, () => {
   const text = fs.readFileSync(CONFIG.luaOut, 'utf8');
   const { name, value } = parseGraphLua(text);
   assert.equal(name, 'TransitGraph');
   assert.deepStrictEqual(value, graph);
 });
 
-test('Data/Graph.lua also parses with the general luasv parser to the same data', () => {
+test('Data/Graph.lua also parses with the general luasv parser to the same data as tools/out/graph.json', { skip: HAVE_OUT ? false : 'tools/out/graph.json absent (the graph itself was loaded with luasv)' }, () => {
   const luasv = require('../lib/luasv');
   const g = luasv.parseLuaChunk(fs.readFileSync(CONFIG.luaOut, 'utf8')).globals.TransitGraph;
   assert.deepStrictEqual(g, graph);

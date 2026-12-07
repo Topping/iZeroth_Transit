@@ -1,6 +1,7 @@
 'use strict';
 // transports.test.js - tools/lib/transports.js against the real DB2 CSVs (tools/data/db2, build pinned in
-// tools/data/transport-ids.json). Skips when the gitignored CSV directory is absent.
+// tools/data/transport-ids.json); those compiler tests skip when the gitignored CSV directory is absent.
+// The committed Data/Routes.lua (what Core/Clock.lua ships with) is checked structurally on every run, CI included.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -9,6 +10,7 @@ const path = require('path');
 const T = require('../lib/transports.js');
 const { readTable } = require('../lib/db2.js');
 const { newState } = require('./lua-harness.js');
+const loader = require('./graph-loader.js');
 
 const DB2 = path.join(__dirname, '..', 'data', 'db2');
 const IDS_PATH = path.join(__dirname, '..', 'data', 'transport-ids.json');
@@ -225,8 +227,9 @@ test('Graph transports and dock hubs keep the consumer contract', { skip }, () =
   }
 });
 
-test('Deeprun Tram twins: same timetable, opposite directions, ends match the AreaTrigger stations', { skip }, () => {
-  const out = compiled();
+test('Deeprun Tram twins: same timetable, opposite directions, ends match the AreaTrigger stations', () => {
+  // DB2 compile when the CSVs are present, else the committed Data/Routes.lua + Data/Graph.lua
+  const out = HAVE_DB2 ? compiled() : { routes: committedRoutes(), transports: loader.graph.transports };
   const N = out.routes.routes.TRAM_N, S = out.routes.routes.TRAM_S;
   assert.equal(N.period, 143.333);
   assert.equal(S.period, N.period);
@@ -245,6 +248,143 @@ test('Deeprun Tram twins: same timetable, opposite directions, ends match the Ar
   }
   const twins = out.transports.filter(t => t.kind === 'tram');
   assert.deepEqual(twins.map(t => [t.key, t.twin]).sort(), [['TRAM_N', 'TRAM_S'], ['TRAM_S', 'TRAM_N']]);
+});
+
+// ---- committed Data/Routes.lua: always runs (no DB2 needed) ------------------------------------------------
+// luasv maps a table keyed exactly 1..n to a JS array, so bounds = { [1] = box } comes back as [box]: re-key it.
+function committedRoutes() {
+  const R = structuredClone(loader.loadLuaGlobal('Data/Routes.lua', 'TransitRoutes'));
+  for (const r of Object.values(R.routes)) {
+    if (Array.isArray(r.bounds)) r.bounds = Object.fromEntries(r.bounds.map((b, i) => [String(i + 1), b]));
+  }
+  return R;
+}
+const TRAM_MAX_SPEED = 60; // yd/s: no TransportAnimation without DB2; the real tram tops out well below this
+
+test('committed Data/Routes.lua: schema, build, the 14 routes, and identical data in fengari', () => {
+  const R = committedRoutes();
+  assert.equal(R.schema, 2);
+  assert.equal(R.db2Build, BUILD);
+  assert.equal(IDS.db2Build, BUILD);
+  assert.deepEqual(Object.keys(R.routes).sort(), [...EXPECTED_KEYS].sort());
+  const src = fs.readFileSync(path.join(loader.ROOT, 'Data', 'Routes.lua'), 'utf8');
+  assert.ok(!/tripview|clockq|AzerothTripview/i.test(src), 'no third-party field names');
+  const L = newState();
+  L.exec(src, '@Data/Routes.lua');
+  assert.equal(L.json('TransitRoutes.schema'), 2);
+  for (const k of EXPECTED_KEYS) {
+    const r = R.routes[k];
+    assert.equal(L.json(`TransitRoutes.routes.${k}.count`), r.count, k);
+    assert.equal(L.json(`TransitRoutes.routes.${k}.period`), r.period, k);
+    assert.equal(L.json(`TransitRoutes.routes.${k}.dx`), r.dx, k);
+    assert.deepEqual(L.json(`TransitRoutes.routes.${k}.docks`), r.docks, k);
+    for (const m of Object.keys(r.bounds)) assert.deepEqual(L.json(`TransitRoutes.routes.${k}.bounds[${m}]`), r.bounds[m], k);
+  }
+});
+
+for (const key of EXPECTED_KEYS) {
+  test(`committed Data/Routes.lua ${key}: samples, docks, mapRuns, jumps, bounds, speed`, () => {
+    const r = committedRoutes().routes[key];
+    const def = IDS.routes[key];
+    const P = r.period;
+    assert.equal(r.step, 1);
+    assert.ok(Number.isFinite(P) && P > 0, 'period');
+    if (def.kind === 'tram') assert.ok(P > 100 && P < 200, `${key} period ${P}`);
+    else assert.ok(P > 150 && P < 700, `${key} period ${P}`);
+    assert.equal(r.count, Math.ceil(P / r.step));
+    assert.equal(r.dx.split(',').length, r.count);
+    assert.equal(r.dy.split(',').length, r.count);
+    const s = T.decodeRoute(r);
+    assert.equal(s.length, r.count);
+    for (const q of s) assert.ok(Number.isFinite(q.x) && Number.isFinite(q.y) && Number.isInteger(q.map), `${key} bad sample`);
+
+    // docks: aligned with transport-ids.json, phase 0 = dock 1 arrival, loop order, disjoint dwells, on the dock
+    assert.equal(r.docks.length, def.docks.length);
+    assert.equal(r.docks[0].arrive, 0);
+    let prev = -1;
+    r.docks.forEach((d, i) => {
+      assert.deepEqual(Object.keys(d).sort(), ['arrive', 'depart', 'map', 'place', 'x', 'y']);
+      assert.equal(d.place, def.docks[i].place);
+      assert.ok(d.arrive >= 0 && d.arrive < P && d.depart >= 0 && d.depart < P, `dock ${i + 1} in [0, P)`);
+      assert.ok(d.arrive > prev, 'loop order');
+      prev = d.arrive;
+      const dwell = mod(d.depart - d.arrive, P);
+      assert.ok(dwell > 0 && dwell <= 60.001, `dock ${i + 1} dwell ${dwell}`);
+      for (let k = Math.ceil(d.arrive); k < d.arrive + dwell + 1e-9; k++) {
+        const q = s[mod(k, r.count)];
+        assert.equal(q.map, d.map);
+        assert.ok(dist(q, d) < 0.25, `${key} sample ${k} at dock ${i + 1}: ${dist(q, d).toFixed(2)} yd`);
+      }
+    });
+    if (r.docks.length > 1) for (let i = 0; i < r.docks.length; i++) {
+      const a = r.docks[i], b = r.docks[(i + 1) % r.docks.length];
+      assert.ok(mod(b.arrive - a.arrive, P) >= mod(a.depart - a.arrive, P), 'dwells disjoint');
+    }
+
+    // mapRuns {firstSample0, map, ...}; jumps sorted, in range, and the only places the vessel may teleport
+    const mr = r.mapRuns;
+    assert.equal(mr.length % 2, 0);
+    assert.equal(mr[0], 0);
+    for (let i = 2; i < mr.length; i += 2) { assert.ok(mr[i] > mr[i - 2] && mr[i] < r.count); assert.notEqual(mr[i + 1], mr[i - 1]); }
+    const jumps = new Set(r.jumps || []);
+    if (r.jumps) {
+      assert.ok(r.jumps.length > 0);
+      for (const j of r.jumps) assert.ok(Number.isInteger(j) && j >= 0 && j < r.count);
+      assert.deepEqual([...r.jumps].sort((a, b) => a - b), r.jumps);
+    }
+    const vmax = def.kind === 'tram' ? TRAM_MAX_SPEED : (def.moveSpeed || T.DEFAULT_MOVE_SPEED) * SPLINE_SPEED_SLACK;
+    for (let k = 0; k < r.count; k++) {
+      const a = s[k], b = s[(k + 1) % r.count];
+      const dt = k + 1 < r.count ? r.step : P - (r.count - 1) * r.step;
+      const lim = vmax * dt + 0.3;
+      if (jumps.has(k)) assert.ok(a.map !== b.map || dist(a, b) > lim, `${key} jump ${k} is not a discontinuity`);
+      else {
+        assert.equal(a.map, b.map, `${key} map change at ${k} without a jump`);
+        assert.ok(dist(a, b) <= lim, `${key} step ${k}: ${dist(a, b).toFixed(1)} yd > ${lim.toFixed(1)}`);
+      }
+    }
+    for (let i = 2; i < mr.length; i += 2) assert.ok(jumps.has(mr[i] - 1), `mapRun at ${mr[i]} has a jump`);
+
+    // bounds: one box per map used, strictly containing every sample and dock
+    const used = [...new Set(s.map(q => q.map))].sort((a, b) => a - b);
+    assert.deepEqual(Object.keys(r.bounds).map(Number).sort((a, b) => a - b), used);
+    for (const q of s) {
+      const b = r.bounds[q.map];
+      assert.ok(b.length === 4 && b[0] < b[1] && b[2] < b[3]);
+      assert.ok(q.x > b[0] && q.x < b[1] && q.y > b[2] && q.y < b[3], `${key} sample outside bounds`);
+    }
+    for (const d of r.docks) { const b = r.bounds[d.map]; assert.ok(d.x > b[0] && d.x < b[1] && d.y > b[2] && d.y < b[3]); }
+  });
+}
+
+test('committed Data/Graph.lua transports and dock hubs agree with committed Data/Routes.lua', () => {
+  const R = committedRoutes(), graph = loader.graph;
+  const hubs = new Map(graph.hubs.map(h => [h.id, h]));
+  assert.deepEqual(graph.transports.map(t => t.key).sort(), [...EXPECTED_KEYS].sort());
+  for (const t of graph.transports) {
+    const def = IDS.routes[t.key], r = R.routes[t.key];
+    assert.equal(t.kind, { boat: 'boat', zep: 'zeppelin', tram: 'tram' }[def.kind]);
+    assert.equal(t.faction, def.faction);
+    assert.equal(t.vessel, def.vessel);
+    assert.equal(t.period, r.period);
+    assert.equal(t.twin, def.twin);
+    assert.equal(t.docks.length, r.docks.length);
+    t.docks.forEach((d, i) => {
+      assert.equal(d.hub, def.docks[i].hub);
+      assert.equal(d.arrive, r.docks[i].arrive);
+      assert.equal(d.depart, r.docks[i].depart);
+      const h = hubs.get(d.hub);
+      assert.ok(h, d.hub);
+      assert.equal(h.kind, 'dock');
+      assert.equal(h.map, r.docks[i].map);
+      assert.ok(Math.hypot(h.x - r.docks[i].x, h.y - r.docks[i].y) < 0.11, `${d.hub} at its Routes.lua dock`);
+    });
+  }
+});
+
+test('committed Data/Routes.lua is byte-identical to a fresh DB2 compile', { skip }, () => {
+  const src = fs.readFileSync(path.join(loader.ROOT, 'Data', 'Routes.lua'), 'utf8');
+  assert.equal(T.formatRoutesLua(compiled().routes), src, 'Data/Routes.lua is stale: npm run build:data');
 });
 
 test('kinematics: trapezoid / triangle / one-sided stretches', () => {

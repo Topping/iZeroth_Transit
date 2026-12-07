@@ -1,15 +1,12 @@
 'use strict';
-// Router property and scenario tests. Run `node tools\build-data.js` first.
+// Router property and scenario tests. Uses tools/out/graph.json when built, else committed Data/Graph.lua.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('fs');
-const path = require('path');
 const { plan, nextDeparture, modeSeq } = require('../lib/router');
 
-const OUT = path.join(__dirname, '..', 'out');
-const graph = JSON.parse(fs.readFileSync(path.join(OUT, 'graph.json'), 'utf8'));
-const walknet = JSON.parse(fs.readFileSync(path.join(OUT, 'walknet.json'), 'utf8'));
+// tools/out/graph.json when built, else committed Data/Graph.lua + Data/Zones.lua (fresh checkout / CI)
+const { graph, walknet } = require('./graph-loader');
 const hub = id => { const h = graph.hubs.find(x => x.id === id); assert.ok(h, 'no hub ' + id); return { name: h.name, map: h.map, x: h.x, y: h.y }; };
 const route = key => graph.transports.find(t => t.key === key);
 const MOUNT = { run: 7.0, mounted: 11.2, form: null };
