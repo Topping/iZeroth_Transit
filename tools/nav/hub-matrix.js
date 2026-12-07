@@ -341,8 +341,7 @@ function main() {
 // Re-run pairs through Core/NavEngine.lua (fengari) with profile Alliance / Horde and compare yards:
 // a Thunder Bluff <-> Mulgore pair (off-mesh lift), a Kalimdor pair with Alliance > Horde, then evenly spread others.
 function spotCheck(samples, stats, byId) {
-  const { newState } = require('../test/lua-harness');
-  const { installEncodingShim } = require('../test/encoding-shim');
+  const { newState, installEncoding } = require('../test/lua-harness');
   const nm = (s) => ((s.a.name || '') + ' | ' + (s.b.name || '')).toLowerCase();
   const chosen = [];
   const add = (s) => { if (s && !chosen.includes(s)) chosen.push(s); };
@@ -366,7 +365,7 @@ function spotCheck(samples, stats, byId) {
   const pool = samples.filter(s => Math.min(s.yA ?? 1e9, s.yH ?? 1e9) > 150 && Math.max(s.yA ?? 0, s.yH ?? 0) < 2500 && !chosen.includes(s));
   const step = Math.max(1, Math.floor(pool.length / Math.max(1, SPOT - chosen.length)));
   for (let i = 0; i < pool.length && chosen.length < Math.max(SPOT, 5); i += step) add(pool[i]);
-  const h = installEncodingShim(newState());
+  const h = installEncoding(newState());
   h.exec('Transit = {}; WS = Transit'); h.file('Core/Heap.lua'); h.file('Core/NavEngine.lua'); h.exec('TransitNavPacks = TransitNavPacks or {}');
   const loaded = new Set();
   for (const s of chosen) {

@@ -8,7 +8,7 @@
 // 3. Real mesh check (skipped when the TrinityCore mmaps are absent, e.g. CI): every off-mesh endpoint must lie
 //    within 8 yd horizontally and 4 yd vertically of a walkable ground polygon, and both ends of each lift must
 //    resolve to a ground component.
-//    Tiles: TRANSIT_MMAPS (default /home/nikolai/dev/trinity-extract-out/mmaps).
+//    Tiles: TRANSIT_MMAPS (default $TRANSIT_EXTRACT_OUT/mmaps, the tools/nav/bake.sh layout; unset = skipped).
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -19,7 +19,7 @@ const { loadMap, buildAdjacency, listTiles, forEachTri, AREA } = require('../nav
 const ROOT = path.join(__dirname, '..', '..');
 const DATA_PATH = path.join(ROOT, 'tools', 'data', 'nav-zones.json');
 const TAXI_PATH = path.join(ROOT, 'tools', 'data', 'db2', 'TaxiNodes.csv');
-const MMAPS = process.env.TRANSIT_MMAPS || '/home/nikolai/dev/trinity-extract-out/mmaps';
+const MMAPS = process.env.TRANSIT_MMAPS || (process.env.TRANSIT_EXTRACT_OUT ? path.join(process.env.TRANSIT_EXTRACT_OUT, 'mmaps') : null);
 const MAP_KEYS = ['0', '1', '2991'];
 const DB2_BUILD = '1.60.1.71309';
 const NEUTRAL_HUBS = ['Booty Bay', 'Ratchet', 'Gadgetzan', 'Everlook', "Light's Hope", 'Cenarion Hold', "Marshal's Refuge", 'Thorium Point'];
@@ -116,9 +116,9 @@ test('offmesh: record shape, slugs and unique IDs', () => {
 // ---- real mesh checks -------------------------------------------------------------------------------
 
 const HAVE_MMAPS = (() => {
-  try { return listTiles(MMAPS, 0).length > 0 && listTiles(MMAPS, 1).length > 0; } catch (e) { return false; }
+  try { return !!MMAPS && listTiles(MMAPS, 0).length > 0 && listTiles(MMAPS, 1).length > 0; } catch (e) { return false; }
 })();
-const meshTest = (name, fn) => test(name, { skip: !HAVE_MMAPS && `mmaps absent at ${MMAPS}` }, fn);
+const meshTest = (name, fn) => test(name, { skip: !HAVE_MMAPS && (MMAPS ? `mmaps absent at ${MMAPS}` : 'mmaps absent (set TRANSIT_MMAPS or TRANSIT_EXTRACT_OUT)') }, fn);
 
 // Closest point on the 2D footprint of triangle T to (x, y). Returns { hd, z } with z taken from the triangle
 // plane (inside the footprint) or linearly along the nearest edge (outside it).

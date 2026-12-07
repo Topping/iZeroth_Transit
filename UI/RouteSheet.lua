@@ -683,11 +683,13 @@ local function buildPopover()
         local key = d.key
         p.toggles[#p.toggles + 1] = K.Toggle(p, d.label,
             function() return Nav.Settings()[key] end, function(v) Nav.SetSetting(key, v) end, pw - 32)
+        p.toggles[#p.toggles].settingKey = key
     end
     p.toggles[#p.toggles + 1] = K.Toggle(p, "Phone (iZeroth)", function() return WS.Phone ~= nil and WS.Phone.ModeOn() end, function(v)
         p:Hide()
         if WS.Phone then WS.Phone.SetMode(v) end
     end, pw - 32)
+    p.toggles[#p.toggles].settingKey = "phone"
     for _, t in ipairs(p.toggles) do t:SetPoint("TOPLEFT", p, "TOPLEFT", 16, y); y = y - 32 end
     y = y - 8
     p.stop = K.Button(p, "Stop navigation", "ghost", { height = 32, onClick = function() Nav.Stop(); p:Hide() end })
@@ -703,6 +705,11 @@ function S.RefreshPopover()
     popover:SetHeight(-(popover.baseY - (active and 32 + 16 or 0)) + 8)
 end
 function S.Popover() return popover end      -- the settings popover (tests)
+-- the popover switch for a Nav.SETTINGS key (or "phone"); builds the popover if needed (tests)
+function S.SettingToggle(key)
+    if not popover then buildPopover() end
+    for _, t in ipairs(popover.toggles) do if t.settingKey == key then return t end end
+end
 function S.ToggleSettings()
     if not popover then buildPopover() end
     if popover:IsShown() then popover:Hide(); return end

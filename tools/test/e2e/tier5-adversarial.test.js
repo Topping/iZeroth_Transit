@@ -3,14 +3,15 @@
 
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
-const { createSession, FIXTURES, luaVal } = require('./e2e-harness');
+// E2E world sessions (tools/test/session.js); hosted (phone) tests skip when no iZeroth checkout is found
+const { createE2ESession: createSession, FIXTURES, luaVal, NO_E2E_IZEROTH } = require('../session');
 
 const A = FIXTURES.ALLIANCE;
 const H = FIXTURES.HORDE;
 const S = FIXTURES.SETS;
 
 describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
-  test('T5-01 (Note b): Nav.NextStop() swaps trip.polys to polysByStop[idx] synchronously on "step"', () => {
+  test('T5-01 (Note b): Nav.NextStop() swaps trip.polys to polysByStop[idx] synchronously on "step"', { skip: NO_E2E_IZEROTH }, () => {
     const s = createSession({
       mode: 'hosted',
       faction: 'Horde',
@@ -55,7 +56,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T5-02 (Note c): Paused RouteSheet clears open & in-flight Suggest on pauseRefresh / SettingsChanged', () => {
+  test('T5-02 (Note c): Paused RouteSheet clears open & in-flight Suggest on pauseRefresh / SettingsChanged', { skip: NO_E2E_IZEROTH }, () => {
     const s = createSession({
       mode: 'hosted',
       faction: 'Horde',
@@ -265,7 +266,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T5-07: UpdateMultiStops not-destSame polys swap + MapLayer/PhoneMap nil-res guard + n=0/n=1 Mode 2 fixedEnd + hosted W=280 6-stop ContentHeight', () => {
+  test('T5-07: UpdateMultiStops not-destSame polys swap + MapLayer/PhoneMap nil-res guard + n=0/n=1 Mode 2 fixedEnd + hosted W=280 6-stop ContentHeight', { skip: NO_E2E_IZEROTH }, () => {
     // 1) UpdateMultiStops not-destSame polys swap & #raw == 1 MapLayer/PhoneMap nil-res guard
     const sMap = createSession({
       mode: 'hosted',
@@ -374,7 +375,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     sMap.assertNoLuaErrors();
   });
 
-  test('T5-08: Hosted Phone Settings Use hearthstone toggle re-plans pre-Follow (single & Mode 2) and re-optimizes active en-route Mode 2 (with & without RouteSheet)', () => {
+  test('T5-08: Hosted Phone Settings Use hearthstone toggle re-plans pre-Follow (single & Mode 2) and re-optimizes active en-route Mode 2 (with & without RouteSheet)', { skip: NO_E2E_IZEROTH }, () => {
     // 1) Pre-Follow (Nav.Trip() == nil) Mode 2 "fastest" on [H.UC, H.BB, H.GZ] + single-stop pre-Follow
     const sPre = createSession({
       mode: 'hosted',
@@ -653,12 +654,9 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     `);
     s.advance(0.2);
     s.exec(`
-      for _, f in ipairs(__mock.frames) do
-        if f.__kind == "Button" and f.text and f.text:GetText() == "Use hearthstone" then
-          __script(f, "OnClick")
-          break
-        end
-      end
+      local t = Transit.RouteSheet.SettingToggle("useHearth")
+      assert(t and t.text and t.text:GetText() == "Use hearthstone", "SettingToggle(useHearth) is the Use hearthstone switch")
+      __script(t, "OnClick")
     `);
     s.advance(1.0);
     s.drainJobs();
@@ -678,7 +676,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T5-11: Non-owned RouteSheet preview survives Mode 2 SettingsChanged without Jobs.Foreground collision + RemoveStop(1) 2->1 onto unreachable clears awaitingSingleReplan', () => {
+  test('T5-11: Non-owned RouteSheet preview survives Mode 2 SettingsChanged without Jobs.Foreground collision + RemoveStop(1) 2->1 onto unreachable clears awaitingSingleReplan', { skip: NO_E2E_IZEROTH }, () => {
     // 1) Active en-route Mode 2 "fastest" trip + non-owned RouteSheet preview PlanTo(H.UC) (and non-owned multi-stop preview)
     const s = createSession({
       mode: 'hosted',
@@ -825,7 +823,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T5-12: Pin/Mode guard on unreachable views, single-stop replan_failed recovery, and arrived() preserving pending settings refresh', () => {
+  test('T5-12: Pin/Mode guard on unreachable views, single-stop replan_failed recovery, and arrived() preserving pending settings refresh', { skip: NO_E2E_IZEROTH }, () => {
     // 1) PinButton & ModeButton must not push failed/incomplete views into Nav.Trip() or wipe view.err
     const s = createSession({
       mode: 'floating',
@@ -1028,7 +1026,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T5-13: Preempted RouteSheet jobs (P1A-P1D), en-route stopIdx>=2 error removal (P2), non-owned AddStop (P4C), and UpdateMultiStops en-route n-idx guard (P4D)', () => {
+  test('T5-13: Preempted RouteSheet jobs (P1A-P1D), en-route stopIdx>=2 error removal (P2), non-owned AddStop (P4C), and UpdateMultiStops en-route n-idx guard (P4D)', { skip: NO_E2E_IZEROTH }, () => {
     // 1) P1A: Hosted active 4-stop + ShowTrip() + SettingsChanged replanMulti() mid-flight -> arriveAtStop(H.XR) -> pauseRefresh
     const s = createSession({
       mode: 'hosted',
@@ -1276,7 +1274,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T5-14: Aborted awaitingSingleReplan (P6_AWAIT_STOP), preempted Suggest on step (P6_SUG_STEP), en-route UpdateMultiStops shrink (P6_SHRINK_ENROUTE), and keepView/closed hydrate (P6_KEEPVIEW_PICK / P6_CLOSED_SHIFTMAP)', () => {
+  test('T5-14: Aborted awaitingSingleReplan (P6_AWAIT_STOP), preempted Suggest on step (P6_SUG_STEP), en-route UpdateMultiStops shrink (P6_SHRINK_ENROUTE), and keepView/closed hydrate (P6_KEEPVIEW_PICK / P6_CLOSED_SHIFTMAP)', { skip: NO_E2E_IZEROTH }, () => {
     // 1) P6_AWAIT_STOP: RemoveStop(1) 2->1 (awaitingSingleReplan=true, fgJob=nil) + Nav.Stop() recovers via S.Replan()
     const s = createSession({
       mode: 'floating',
@@ -1744,7 +1742,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T5-16: Open/hosted RouteSheet downgrade sync on AddStop & taxi selftest preemption (P8_1A-1C), Pill NextStop res==nil & replan_failed update (P8_NEXTSTOP_FAIL_UI), and paused UpdateMultiStops immediate pauseRefresh (P8_PAUSED_REPLACE)', () => {
+  test('T5-16: Open/hosted RouteSheet downgrade sync on AddStop & taxi selftest preemption (P8_1A-1C), Pill NextStop res==nil & replan_failed update (P8_NEXTSTOP_FAIL_UI), and paused UpdateMultiStops immediate pauseRefresh (P8_PAUSED_REPLACE)', { skip: NO_E2E_IZEROTH }, () => {
     // 1) P8_1A: Hosted open RouteSheet owning [H.XR, H.GZ] -> external UpdateMultiStops({H.GZ}) -> immediate AddStop(H.RA) yields [H.GZ, H.RA]
     const s = createSession({
       mode: 'hosted',
@@ -1964,7 +1962,7 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T5-17: Unpaused UpdateMultiStops #raw==1 nil-res guard (P9_SINGLE_DOWNGRADE_NIL_RES), unpaused stale multi/pauseRefresh (P9_UNPAUSED_REPLACE_STALE_AND_PAUSE_REFRESH), open single->multi upgrade (P9_OPEN_SINGLE_TO_MULTI_UPGRADE), and MapLayer/PhoneMap legIt sameDest (P9_MAP_LEGIT_SAMEDEST)', () => {
+  test('T5-17: Unpaused UpdateMultiStops #raw==1 nil-res guard (P9_SINGLE_DOWNGRADE_NIL_RES), unpaused stale multi/pauseRefresh (P9_UNPAUSED_REPLACE_STALE_AND_PAUSE_REFRESH), open single->multi upgrade (P9_OPEN_SINGLE_TO_MULTI_UPGRADE), and MapLayer/PhoneMap legIt sameDest (P9_MAP_LEGIT_SAMEDEST)', { skip: NO_E2E_IZEROTH }, () => {
     // 1) P9_SINGLE_DOWNGRADE_NIL_RES: NextStop() with empty cachedLeg + __mock.inst = nil -> restore __mock.inst = 1 -> UpdateMultiStops({H.TB})
     const s = createSession({
       mode: 'floating',

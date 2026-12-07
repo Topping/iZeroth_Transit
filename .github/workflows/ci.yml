@@ -110,7 +110,7 @@ jobs:
         with:
           node-version: 20
       - name: Install Lua 5.1
-        # nav-bake-*.test.js shells out to luac5.1 -p on the baked packs.
+        # nav-bake.test.js shells out to luac5.1 -p on the baked packs.
         run: sudo apt-get update && sudo apt-get install -y lua5.1
       - name: Install dev dependencies (root package.json)
         run: npm ci

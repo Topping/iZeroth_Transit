@@ -3,7 +3,8 @@
 
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
-const { createSession, FIXTURES, luaVal } = require('./e2e-harness');
+// E2E world sessions (tools/test/session.js); hosted (phone) tests skip when no iZeroth checkout is found
+const { createE2ESession: createSession, FIXTURES, luaVal, NO_E2E_IZEROTH } = require('../session');
 
 const A = FIXTURES.ALLIANCE;
 const H = FIXTURES.HORDE;
@@ -148,7 +149,7 @@ describe('Tier 4 — Real-World Azeroth Journeys', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T4-02: Horde Multi-Modal Expedition in iZeroth Phone (W=280, Mode 2 + fixedEnd + Missing Zeppelin)', () => {
+  test('T4-02: Horde Multi-Modal Expedition in iZeroth Phone (W=280, Mode 2 + fixedEnd + Missing Zeppelin)', { skip: NO_E2E_IZEROTH }, () => {
     const s = createSession({
       mode: 'hosted',
       faction: 'Horde',
@@ -322,12 +323,9 @@ describe('Tier 4 — Real-World Azeroth Journeys', () => {
     s.exec('__script(Transit.RouteSheet.StopButton(), "OnClick")');
     s.advance(0.2);
     s.exec(`
-      for _, f in ipairs(__mock.frames) do
-        if f.__kind == "Button" and f.text and f.text:GetText() == "Use hearthstone" then
-          __script(f, "OnClick")
-          break
-        end
-      end
+      local t = Transit.RouteSheet.SettingToggle("useHearth")
+      assert(t and t.text and t.text:GetText() == "Use hearthstone", "SettingToggle(useHearth) is the Use hearthstone switch")
+      __script(t, "OnClick")
     `);
     const stNoHearth = s.waitForSheet();
     assert.equal(s.json('Transit.Nav.Settings().useHearth'), false);
@@ -337,12 +335,9 @@ describe('Tier 4 — Real-World Azeroth Journeys', () => {
 
     // 4. Toggle Use hearthstone back ON and Start
     s.exec(`
-      for _, f in ipairs(__mock.frames) do
-        if f.__kind == "Button" and f.text and f.text:GetText() == "Use hearthstone" then
-          __script(f, "OnClick")
-          break
-        end
-      end
+      local t = Transit.RouteSheet.SettingToggle("useHearth")
+      assert(t and t.text and t.text:GetText() == "Use hearthstone", "SettingToggle(useHearth) is the Use hearthstone switch")
+      __script(t, "OnClick")
     `);
     const stBack = s.waitForSheet();
     assert.equal(s.json('Transit.Nav.Settings().useHearth'), true);
@@ -526,7 +521,7 @@ describe('Tier 4 — Real-World Azeroth Journeys', () => {
     s.assertNoLuaErrors();
   });
 
-  test('T4-05: World Map Shift+Alt+Click + Phone Map Tracking + OnBack Cancel Flow', () => {
+  test('T4-05: World Map Shift+Alt+Click + Phone Map Tracking + OnBack Cancel Flow', { skip: NO_E2E_IZEROTH }, () => {
     const s = createSession({
       mode: 'hosted',
       faction: 'Alliance',

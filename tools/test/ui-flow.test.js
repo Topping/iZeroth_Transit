@@ -8,27 +8,15 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { newState, ROOT, readToc } = require('./lua-harness');
+const { ROOT } = require('./lua-harness');
+const { createSession, NO_IZEROTH } = require('./session');
 
-const TOC = readToc('iZeroth_Transit.toc');
 // Transit's own textures (UI/Kit.lua K.MEDIA = Interface\AddOns\iZeroth_Transit\Media): no ../iZeroth needed.
 const MEDIA = path.join(ROOT, 'Media');
 
-function loadAddon(h) {
-  for (const f of TOC) h.file(f);
-}
-
 test('palette -> route sheet -> follow -> pill -> arrival, without Lua errors', () => {
-  const h = newState();
-  h.file('tools/test/wow-mock.lua');
-  h.exec('__mock.knowGadgetzan = true');
-  loadAddon(h);
+  const h = createSession({ pre: '__mock.knowGadgetzan = true', bootTicks: 80, sliceMs: 250, askedMs: false });
   h.exec(`
-    __fire("ADDON_LOADED", "iZeroth_Transit")
-    __fire("PLAYER_LOGIN")
-    __fire("PLAYER_ENTERING_WORLD")
-    for i = 1, 80 do __tick(0.05) end
-    Transit.Jobs.sliceMs = 250
     SlashCmdList.TRANSIT("")
     __out = { opened = Transit.Palette.State() }
     for i = 1, 3 do __tick(0.05) end
@@ -177,15 +165,8 @@ test('POI ACL: hides chips & degrades gracefully without provider, and respects 
   `;
 
   function runSession(faction, script) {
-    const h = newState();
-    h.file('tools/test/wow-mock.lua');
-    h.exec(`__mock.faction = "${faction}"`);
-    loadAddon(h);
+    const h = createSession({ faction, bootTicks: 0, sliceMs: 250, askedMs: false });
     h.exec(`
-      __fire("ADDON_LOADED", "iZeroth_Transit")
-      __fire("PLAYER_LOGIN")
-      __fire("PLAYER_ENTERING_WORLD")
-      Transit.Jobs.sliceMs = 250
       local function runSlash(cmd)
         SlashCmdList.TRANSIT(cmd)
         for i = 1, 2000 do
@@ -278,20 +259,10 @@ test('POI ACL: hides chips & degrades gracefully without provider, and respects 
 // ---------------------------------------------------------------------------
 //  WP-C0.3: combat focus trap & one Nav.SETTINGS list for every settings surface
 // ---------------------------------------------------------------------------
-const IZEROTH_DIR = path.resolve(ROOT, process.env.IZEROTH_DIR || path.join('..', 'iZeroth'));
-const IZEROTH_FILES = ['Base.lua', 'Kit.lua', 'Phone.lua', 'Apps.lua'];
-const NO_IZEROTH = IZEROTH_FILES.every(f => fs.existsSync(path.join(IZEROTH_DIR, f)))
-  ? false : `iZeroth host addon not found at ${IZEROTH_DIR} (set IZEROTH_DIR or check out ../iZeroth)`;
 
 test('PLAYER_REGEN_DISABLED clears focus on floating and hosted palette edit boxes (one module-level watcher)', () => {
-  const h = newState();
-  h.file('tools/test/wow-mock.lua');
-  loadAddon(h);
+  const h = createSession();
   h.exec(`
-    __fire("ADDON_LOADED", "iZeroth_Transit")
-    __fire("PLAYER_LOGIN")
-    __fire("PLAYER_ENTERING_WORLD")
-    for i = 1, 20 do __tick(0.05) end
     local P = Transit.Palette
     local out = {}
     -- floating: open, focus, enter combat -> unfocused and closed
@@ -330,14 +301,8 @@ test('PLAYER_REGEN_DISABLED clears focus on floating and hosted palette edit box
 });
 
 test('Nav.SETTINGS drives defaults and the RouteSheet popover (incl. allowFriendLoc); replan switches call SettingsChanged', () => {
-  const h = newState();
-  h.file('tools/test/wow-mock.lua');
-  loadAddon(h);
+  const h = createSession();
   h.exec(`
-    __fire("ADDON_LOADED", "iZeroth_Transit")
-    __fire("PLAYER_LOGIN")
-    __fire("PLAYER_ENTERING_WORLD")
-    for i = 1, 20 do __tick(0.05) end
     local Nav = Transit.Nav
     local out = { keys = {}, labels = {}, defaults = {}, groups = {}, replan = {} }
     for i, d in ipairs(Nav.SETTINGS) do
@@ -382,13 +347,9 @@ test('Nav.SETTINGS drives defaults and the RouteSheet popover (incl. allowFriend
 });
 
 test('Nav.SETTINGS parity: iZeroth phone Settings registers exactly the same switches', { skip: NO_IZEROTH }, () => {
-  const h = newState();
-  h.file('tools/test/wow-mock.lua');
-  for (const f of IZEROTH_FILES) h.file(path.join(IZEROTH_DIR, f));
-  loadAddon(h);
+  // the phone's files are loaded (no phone mode): only its Settings registration is compared
+  const h = createSession({ loadIZeroth: true, boot: 'login', bootTicks: 0 });
   h.exec(`
-    __fire("ADDON_LOADED", "iZeroth_Transit")
-    __fire("PLAYER_LOGIN")
     local list = iZeroth.GetApp("transit").settings
     local out = { phone = {}, nav = {} }
     for i, s in ipairs(list) do out.phone[i] = s[1] end

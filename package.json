@@ -5,7 +5,7 @@
   "description": "Dev-only tests and offline data/nav tools for the iZeroth: Transit addon. Not part of the packaged addon.",
   "scripts": {
     "test": "node --test tools/test",
-    "test:ci": "node --test tools/test/clock.test.js tools/test/lua-port.test.js tools/test/poi.test.js tools/test/nav-engine.test.js tools/test/nav-pack.test.js tools/test/nav-bake-ek.test.js tools/test/nav-bake-kal.test.js tools/test/nav-bake-zep.test.js tools/test/nav-zones.test.js tools/test/smart-nav-runtime.test.js tools/test/taxi.test.js tools/test/transports.test.js tools/test/graph.test.js tools/test/router.test.js tools/test/lua-run.test.js tools/test/multiroute.test.js tools/test/nav-pill-multi.test.js tools/test/ui-flow.test.js tools/test/friends.test.js tools/test/routesheet-palette-multi.test.js tools/test/maps-multi.test.js",
+    "test:ci": "node --test tools/test/clock.test.js tools/test/lua-port.test.js tools/test/poi.test.js tools/test/nav-engine.test.js tools/test/nav-pack.test.js tools/test/nav-bake.test.js tools/test/nav-zones.test.js tools/test/smart-nav-runtime.test.js tools/test/taxi.test.js tools/test/transports.test.js tools/test/graph.test.js tools/test/router.test.js tools/test/lua-run.test.js tools/test/multiroute.test.js tools/test/nav-pill-multi.test.js tools/test/ui-flow.test.js tools/test/friends.test.js tools/test/routesheet-palette-multi.test.js tools/test/maps-multi.test.js",
     "build:data": "node tools/build-data.js",
     "build:media": "node tools/build-media.js"
   },

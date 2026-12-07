@@ -7,7 +7,7 @@
 // 2. Real TrinityCore MMAP v16 tiles (skipped when absent), schema 2 with roads + nav-zones.json:
 //    map 0 indoor spike (Elwynn + Stormwind + Ironforge, area 12), map 1 spikes (Thunder Bluff lift,
 //    Crossroads / Gold Road), map 2991 (Zephras Isle), the refused --schema 1 format and the
-//    --addon-dir emitter. Outputs go to tools/out (gitignored); a report goes next to the tiles.
+//    --addon-dir emitter. Outputs go to a private os.tmpdir() dir (removed after the run); a report goes next to the tiles.
 //    Tiles (tools/nav/bake.sh layout under TRANSIT_EXTRACT_OUT; no default - unset = these tests skip):
 //      TRANSIT_MMAPS (default $TRANSIT_EXTRACT_OUT/mmaps), TRANSIT_MMAPS_INDOORS (default
 //      $TRANSIT_EXTRACT_OUT/spike-indoors/mmaps when present, else the full mmaps), roads: TRANSIT_ROADS (default .../roads).
@@ -19,8 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const { spawnSync } = require('child_process');
-const { newState, ROOT } = require('./lua-harness');
-const { installEncodingShim } = require('./encoding-shim');
+const { newState, ROOT, installEncoding } = require('./lua-harness');
 const { parseTile, listTiles, buildAdjacency, AREA } = require('../nav/pack/mmtile');
 const { rasterize } = require('../nav/pack/raster');
 const { packMap, emitAddon, CONTINENT_TILES } = require('../nav/pack/pack');
@@ -38,8 +37,12 @@ const MMAPS = process.env.TRANSIT_MMAPS || under('mmaps');
 const MMAPS_IN = process.env.TRANSIT_MMAPS_INDOORS || (under('spike-indoors', 'mmaps') && fs.existsSync(under('spike-indoors', 'mmaps')) ? under('spike-indoors', 'mmaps') : MMAPS);
 const ROADS = process.env.TRANSIT_ROADS || under('roads');
 const ZONES = path.join(ROOT, 'tools', 'data', 'nav-zones.json');
-const OUT = path.join(ROOT, 'tools', 'out');
-const REPORT = process.env.TRANSIT_NAV_REPORT || under('wp55-pack-v2-report.txt') || path.join(OUT, 'wp55-pack-v2-report.txt');
+// test-time outputs live in one private temp dir (created on first use, removed in test.after) - never tools/out
+let OUT_DIR = null;
+const out = (...p) => { if (!OUT_DIR) OUT_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'transit-nav-pack-')); return path.join(OUT_DIR, ...p); };
+// read-only: full-continent measurements written by tools/nav/pack/bench.js (gitignored tools/out)
+const BENCH = path.join(ROOT, 'tools', 'out');
+const REPORT = process.env.TRANSIT_NAV_REPORT || under('wp55-pack-v2-report.txt');
 const has = (dir, map) => { if (!dir) return false; try { return listTiles(dir, map).length > 0; } catch (e) { return false; } };
 const HAVE = has(MMAPS, 1) && has(MMAPS, 2991) && has(MMAPS_IN, 0) && !!ROADS && fs.existsSync(ROADS) && fs.existsSync(ZONES);
 const real = HAVE ? test : test.skip;
@@ -131,7 +134,7 @@ const WORLD_ZONES = (map) => ({
 //  fengari engine
 // ---------------------------------------------------------------------------
 function engine() {
-  const h = installEncodingShim(newState());
+  const h = installEncoding(newState());
   h.exec('Transit = {}; WS = Transit');
   h.file('Core/Heap.lua');
   h.file('Core/NavEngine.lua');
@@ -255,7 +258,7 @@ test('schema 2 raster + pack (no roads / zones): water, separate deck layer, eng
       if (t >= 0) assert.ok(Math.abs(g.zq[t] - g.zq[s]) < 8, 'no link between deck and ground');
     }
   }
-  const dir = path.join(OUT, 'synthetic-mmaps');
+  const dir = out('synthetic-mmaps');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, '0777_00_00.mmtile'), syntheticTile());
   // waterCost 4: swimming at 4 / 0.67 per yard, so the channel stays clearly dearer than water walking
@@ -295,7 +298,7 @@ let W = null;
 function world() {
   if (W) return W;
   const map = 778;
-  const dir = path.join(OUT, 'synthetic-world'), roads = path.join(dir, 'roads');
+  const dir = out('synthetic-world'), roads = path.join(dir, 'roads');
   fs.mkdirSync(roads, { recursive: true });
   fs.writeFileSync(path.join(dir, '0778_00_00.mmtile'), worldTile());
   fs.writeFileSync(path.join(roads, '0778_31_31.road'), worldRoad(map));
@@ -316,7 +319,7 @@ test('schema 2 synthetic: mixed per-cluster N, span flags (indoors / road / host
   assert.match(lua, /maxStepDown = 6, roadDiscount = 0\.9, refMountSpeed = 2,/);
   assert.match(lua, /clusterN = \{\n {4}\["0:0"\] = 16,\n {4}\["2:0"\] = 16,\n {4}\["1:1"\] = 16,\n {2}\},/);
   assert.match(lua, /offmesh = \{\n {4}\{ 1, 1, 13, 5, 0, 59, 43, 0, 0, 0, 1, 1, 0, 3, 3, 10, 42, 12, true, 1, "Test Lift" \},/);
-  const wf = path.join(OUT, 'Map778.synthetic.lua');
+  const wf = out('Map778.synthetic.lua');
   fs.writeFileSync(wf, lua);
   const lc = luacCheck(wf);
   if (!lc.skipped) assert.equal(lc.status, 0, lc.err);
@@ -345,7 +348,7 @@ test('schema 2 synthetic: mixed per-cluster N, span flags (indoors / road / host
   for (let s = 0; s < g.zq.length; s++) if (g.flags[s] & F.DROP_LAND) { landing++; assert.ok(G.spanInfo(g, s).x > 24 && g.zq[s] / 4 < 6.5, 'landings lie beside the ramp'); }
   assert.ok(landing > 0);
   // default dropDetour (12 steps): ramp-side ledges one can walk around get no link, the cliff keeps its drops
-  const d = packMap({ mmaps: path.join(OUT, 'synthetic-world'), map: 778, clusterSize: 32, cellSize: 4, originX: 0, originY: 0, minComponent: 4,
+  const d = packMap({ mmaps: out('synthetic-world'), map: 778, clusterSize: 32, cellSize: 4, originX: 0, originY: 0, minComponent: 4,
     minPortalComponent: 0, dropMinComponent: 10, adaptive: 'off', nOf: (cx, cy) => ((cx + cy) % 2 ? 8 : 16), roads: 'none', zones: 'none' });
   assert.ok(d.stats.grid.dropsWalkable > 0 && d.stats.grid.dropLinks < stats.grid.dropLinks, JSON.stringify(d.stats.grid));
   const t2 = spanNear(d.grid, 23, 12, 10), b2 = spanNear(d.grid, 25, 12, 0);
@@ -568,15 +571,14 @@ const packs = {};
 function spike(name) {
   if (packs[name]) return packs[name];
   const S = SPIKES[name];
-  fs.mkdirSync(OUT, { recursive: true });
   const t0 = Date.now();
   const r = packMap({ mmaps: S.mmaps, map: S.map, tileFilter: S.filter, roads: ROADS, zones: ZONES });
-  const file = path.join(OUT, `Map${S.map}.${name}.v2.lua`);
+  const file = out(`Map${S.map}.${name}.v2.lua`);
   fs.writeFileSync(file, r.lua);
-  fs.writeFileSync(path.join(OUT, `Map${S.map}.${name}.v2.stats.json`), JSON.stringify(r.stats, null, 2) + '\n');
+  fs.writeFileSync(out(`Map${S.map}.${name}.v2.stats.json`), JSON.stringify(r.stats, null, 2) + '\n');
   const h = engine();
   const t1 = Date.now();
-  h.file(path.relative(ROOT, file).split(path.sep).join('/'));
+  h.file(file);
   const lc = luacCheck(file);
   R.maps[name] = { title: S.title, stats: r.stats, packMs: t1 - t0, loadMs: Date.now() - t1, luac: lc.skipped ? 'skipped (' + lc.skipped + ')' : lc.status === 0 ? 'ok' : 'FAIL ' + lc.err };
   return (packs[name] = Object.assign(r, { h, file, map: S.map, luac: lc, pk: PK2(r.pack) }));
@@ -805,7 +807,7 @@ real('--schema 1 still packs the v0.4 format (2991); the schema-2-only engine re
   assert.equal(r.pack.schema, 1);
   assert.equal(r.stats.coarse.edgeVersion, 1);
   assert.equal(r.pack.clusterN, undefined);
-  const file = path.join(OUT, 'Map2991.v1.lua');
+  const file = out('Map2991.v1.lua');
   fs.writeFileSync(file, r.lua);
   const lc = luacCheck(file);
   if (!lc.skipped) assert.equal(lc.status, 0, lc.err);
@@ -819,7 +821,7 @@ real('--schema 1 still packs the v0.4 format (2991); the schema-2-only engine re
 });
 
 real('--addon-dir emits a schema 2 LoadOnDemand sub-addon (toc + Map + Regions_nn) that the engine loads and queries', () => {
-  const dir = path.join(OUT, 'test-addon-2991');
+  const dir = out('test-addon-2991');
   fs.rmSync(dir, { recursive: true, force: true });
   const r = spawnSync(process.execPath, [path.join(ROOT, 'tools', 'nav', 'pack', 'pack.js'), '--mmaps', MMAPS, '--map', '2991',
     '--addon-dir', dir, '--addon-name', 'iZeroth_Transit_Nav_Zephras', '--title', 'iZeroth: Transit Nav (Zephras)', '--chunk-kb', '64',
@@ -848,7 +850,7 @@ real('--addon-dir emits a schema 2 LoadOnDemand sub-addon (toc + Map + Regions_n
     }
   }
   const h = engine();
-  for (const f of ['Map2991.lua', ...regs]) h.file('tools/out/test-addon-2991/' + f);
+  for (const f of ['Map2991.lua', ...regs]) h.file(path.join(dir, f));
   const n = h.json('(function() local n = 0; for _ in pairs(TransitNavPacks[2991].regions) do n = n + 1 end; return { n = n, schema = TransitNavPacks[2991].schema, avail = Transit.NavEngine.Available(2991) } end)()');
   assert.equal(n.n, spike('zep').stats.clusters);
   assert.equal(n.schema, 2);
@@ -862,7 +864,7 @@ real('--addon-dir emits a schema 2 LoadOnDemand sub-addon (toc + Map + Regions_n
 // ---------------------------------------------------------------------------
 // Projection: every cluster of the three continents is classified with the same adaptive rules
 // (cheap: polygon statistics only) and priced at the measured spike bytes per cluster of its class;
-// full-continent measurements (tools/nav/pack/bench.js -> tools/out/wp55-full-<map>.json) are used
+// full-continent measurements (tools/nav/pack/bench.js -> BENCH = tools/out/wp55-full-<map>.json, read only) are used
 // instead when present.
 function projection() {
   const per = {};    // class -> [fineZ bytes per cluster]
@@ -876,7 +878,7 @@ function projection() {
   const coarseAvg = coarsePerTile.reduce((a, b) => a + b, 0) / Math.max(1, coarsePerTile.length);
   const out = {};
   for (const [name, map, mmaps] of [['EK', 0, MMAPS], ['Kalimdor', 1, MMAPS], ['Zephras', 2991, MMAPS]]) {
-    const full = path.join(OUT, `wp55-full-${map}.json`);
+    const full = path.join(BENCH, `wp55-full-${map}.json`);
     if (fs.existsSync(full)) { const j = JSON.parse(fs.readFileSync(full, 'utf8')); out[name] = Object.assign({ source: 'measured (bench.js)' }, j); continue; }
     if (map === 2991 && R.maps.zep) {
       const s = R.maps.zep.stats;
@@ -897,7 +899,10 @@ function projection() {
 }
 
 test.after(() => {
-  if (!HAVE || !Object.keys(R.maps).length) return;
+  try { writeReport(); } finally { if (OUT_DIR) fs.rmSync(OUT_DIR, { recursive: true, force: true }); }
+});
+function writeReport() {
+  if (!HAVE || !REPORT || !Object.keys(R.maps).length) return;
   const f = (v, d = 1) => (typeof v === 'number' && isFinite(v) ? v.toFixed(d) : String(v));
   const L = [];
   L.push('WP-5.5 nav packer v2 report (tools/nav/pack schema 2 -> Core/NavEngine.lua in fengari)');
@@ -939,6 +944,5 @@ test.after(() => {
     L.push(`  ${name.padEnd(9)} ${v.source}: tiles ${v.tiles}, classes ${JSON.stringify(v.counts || v.adaptive)}, fine ${f(v.fineZMB, 2)} MB deflate, coarse ${f(v.coarseB64KB, 0)} KB b64${v.clusterSize ? ', clusterSize ' + v.clusterSize : ''}, zip ~${f(zip, 2)} MB${v.peakRssMB ? `, peak RSS ${v.peakRssMB} MB, ${f(v.wallMs / 1000, 0)} s` : ''}`);
   }
   L.push(`  total zip ~${f(tot, 2)} MB${totOk ? '' : ' (incomplete)'}   [target < 20 MB, coarse < 500 KB per continent]`);
-  try { fs.writeFileSync(REPORT, L.join('\n') + '\n'); } catch (e) { /* report dir not writable: still in tools/out */ }
-  fs.writeFileSync(path.join(OUT, 'wp55-pack-v2-report.txt'), L.join('\n') + '\n');
-});
+  try { fs.writeFileSync(REPORT, L.join('\n') + '\n'); } catch (e) { /* report dir not writable */ }
+}

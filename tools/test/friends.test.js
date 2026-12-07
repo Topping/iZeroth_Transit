@@ -7,73 +7,29 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('fs');
-const path = require('path');
-const { newState, ROOT, readToc } = require('./lua-harness');
+const { createSession, luaStr, NO_IZEROTH } = require('./session');
 
-// Optional host phone addon: IZEROTH_DIR, else the sibling checkout ../iZeroth. Standalone tests never touch it;
-// the hosted-phone variant runs when it is present and skips with a clear message when it is not.
-const IZEROTH_ROOT = path.resolve(ROOT, process.env.IZEROTH_DIR || path.join('..', 'iZeroth'));
-const HAVE_IZEROTH = fs.existsSync(path.join(IZEROTH_ROOT, 'iZeroth.toc'));
-const NO_IZEROTH = HAVE_IZEROTH ? false : `iZeroth host addon not found at ${IZEROTH_ROOT} (set IZEROTH_DIR or check out ../iZeroth)`;
-const IZEROTH_TOC = HAVE_IZEROTH ? readToc(IZEROTH_ROOT, 'iZeroth.toc') : [];
-const TRANSIT_TOC = readToc('iZeroth_Transit.toc');
-
+// Standalone tests never touch the iZeroth host phone; the hosted-phone variant runs when IZEROTH_DIR (else
+// ../iZeroth) is present and skips with a clear message when it is not. Comms (C_ChatInfo whispers -> __mock.sentWhisper,
+// BNSendGameData -> __mock.sentBnet, C_BattleNet / C_FriendList from __mock.bnetFriends / wowFriends / ignored) are
+// the shared wow-mock.lua ones.
 function bootPlayer({ name, faction, map, x, y, subzone, zone, inInstance, instanceName, withPhone }) {
-  const h = newState();
-  h.file('tools/test/wow-mock.lua');
-  h.exec(`
-    __mock.faction = "${faction || 'Horde'}"
-    __mock.playerName = "${name}"
-    __mock.inst = ${map === null ? 'nil' : map}
-    __mock.px = ${x === null ? 'nil' : x}
-    __mock.py = ${y === null ? 'nil' : y}
-    __mock.sentWhisper = {}
-    __mock.sentBnet = {}
-    __mock.ignored = {}
-    __mock.bnetFriends = {}
-    __mock.wowFriends = {}
-    BNET_CLIENT_WOW = "WoW"
-    function UnitName() return __mock.playerName end
-    function GetRealZoneText() return "${zone || 'The Barrens'}" end
-    function GetSubZoneText() return "${subzone || ''}" end
-    function GetInstanceInfo() return "${instanceName || 'Deadmines'}" end
-    C_ChatInfo = C_ChatInfo or { RegisterAddonMessagePrefix = function() return true end }
-    local origSend = C_ChatInfo.SendAddonMessage
-    function C_ChatInfo.SendAddonMessage(prefix, msg, chan, target)
-      if chan == "WHISPER" then
-        __mock.sentWhisper[#__mock.sentWhisper + 1] = { prefix = prefix, msg = msg, target = target }
-        return true
-      end
-      return origSend and origSend(prefix, msg, chan, target) or true
-    end
-    function BNSendGameData(gameAccountID, prefix, msg)
-      __mock.sentBnet[#__mock.sentBnet + 1] = { id = gameAccountID, prefix = prefix, msg = msg }
-    end
-    function BNGetNumFriends() return #__mock.bnetFriends end
-    C_BattleNet = {
-      GetFriendAccountInfo = function(i) return __mock.bnetFriends[i] end,
-    }
-    C_FriendList = {
-      GetNumFriends = function() return #__mock.wowFriends end,
-      GetFriendInfoByIndex = function(i) return __mock.wowFriends[i] end,
-      IsIgnored = function(n) return __mock.ignored[n] == true end,
-    }
-    ${inInstance ? 'function UnitPosition() return nil end' : ''}
-  `);
-  if (withPhone) {
-    for (const f of IZEROTH_TOC) h.file(path.join(IZEROTH_ROOT, f));
-  }
-  for (const f of TRANSIT_TOC) h.file(f);
-  h.exec(`
-    ${withPhone ? '__fire("ADDON_LOADED", "iZeroth")' : ''}
-    __fire("ADDON_LOADED", "iZeroth_Transit")
-    __fire("PLAYER_LOGIN")
-    __fire("PLAYER_ENTERING_WORLD")
-    Transit.Jobs.sliceMs = 250
-    ${withPhone ? 'iZeroth.SetMode(true); iZeroth.EnsureApp("transit")' : ''}
-  `);
-  return h;
+  return createSession({
+    mode: withPhone ? 'phone' : 'standalone',
+    faction: faction || 'Horde',
+    pos: { map, x, y },
+    bootTicks: 0,
+    sliceMs: 250,
+    askedMs: false,
+    phoneBoot: 'iZeroth.SetMode(true); iZeroth.EnsureApp("transit")',
+    pre: `
+      __mock.playerName = ${luaStr(name)}
+      function GetRealZoneText() return ${luaStr(zone || 'The Barrens')} end
+      function GetSubZoneText() return ${luaStr(subzone || '')} end
+      function GetInstanceInfo() return ${luaStr(instanceName || 'Deadmines')} end
+      ${inInstance ? 'function UnitPosition() return nil end' : ''}
+    `,
+  });
 }
 
 function twoPlayerBnet(withPhone) {

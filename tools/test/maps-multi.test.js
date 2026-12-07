@@ -14,20 +14,14 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { newState, ROOT, readToc } = require('./lua-harness');
-
-const TOC = readToc('iZeroth_Transit.toc');
+const { ROOT } = require('./lua-harness');
+const { createSession, assertClean, luaVal, HAVE_IZEROTH, NO_IZEROTH } = require('./session');
 
 // Transit's own textures (UI/Kit.lua K.MEDIA): no ../iZeroth needed.
 const MEDIA = path.join(ROOT, 'Media');
 
-// Optional host phone addon: IZEROTH_DIR, else the sibling checkout ../iZeroth. MapLayer tests always run; the
-// PhoneMap tests open the phone's map app and skip with a clear message when the host addon is absent.
-const IZEROTH_DIR = path.resolve(ROOT, process.env.IZEROTH_DIR || path.join('..', 'iZeroth'));
-const IZEROTH_FILES = ['Base.lua', 'Kit.lua', 'Phone.lua', 'Apps.lua'];
-const HAVE_IZEROTH = IZEROTH_FILES.every(f => fs.existsSync(path.join(IZEROTH_DIR, f)));
-const NO_IZEROTH = HAVE_IZEROTH ? false : `iZeroth host addon not found at ${IZEROTH_DIR} (set IZEROTH_DIR or check out ../iZeroth)`;
-
+// Optional host phone addon (IZEROTH_DIR, else ../iZeroth): loaded when present (phone mode off); MapLayer tests
+// always run, the PhoneMap tests open the phone's map app and skip with a clear message when it is absent.
 const H = {
   OG: { key: 'fp23', name: 'Orgrimmar', zone: 'Durotar', kind: 'Flight master', icon: 'feather', map: 1, x: 1677.6, y: -4315.7 },
   XR: { key: 'fp25', name: 'Crossroads', zone: 'The Barrens', kind: 'Flight master', icon: 'feather', map: 1, x: -441.8, y: -2596.1 },
@@ -51,324 +45,27 @@ const A = {
   TH: { key: 'fp32', name: 'Theramore', zone: 'Dustwallow Marsh', kind: 'Flight master', icon: 'feather', map: 1, x: -3825.4, y: -4516.6 },
 };
 
-function luaVal(v) {
-  if (v === null || v === undefined) return 'nil';
-  if (typeof v === 'boolean') return v ? 'true' : 'false';
-  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'nil';
-  if (typeof v === 'string') return JSON.stringify(v);
-  if (Array.isArray(v)) return '{ ' + v.map(luaVal).join(', ') + ' }';
-  const parts = [];
-  for (const [k, val] of Object.entries(v)) {
-    if (val === undefined) continue;
-    const keyExpr = /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? k : '[' + JSON.stringify(k) + ']';
-    parts.push(`${keyExpr} = ${luaVal(val)}`);
-  }
-  return '{ ' + parts.join(', ') + ' }';
-}
-
+// Map-world session (session.js world 'maps': WorldMapFrame shown, uiMap rects / art / names) with every flight
+// master known, hearthstone cooldown via __mock.hearthStart, and the continent-level GetBestMapForUnit.
 function createMapVM(opts = {}) {
-  const h = newState();
-  h.file('tools/test/wow-mock.lua');
-  h.exec(`
-    __mock.faction = ${luaVal(opts.faction || 'Horde')}
-    __mock.inst = ${opts.map !== undefined ? opts.map : 1}
-    __mock.px = ${opts.x !== undefined ? opts.x : H.OG.x}
-    __mock.py = ${opts.y !== undefined ? opts.y : H.OG.y}
-    __mock.knowGadgetzan = true
-    __mock.bindLocation = ${luaVal(opts.bindLocation || 'Orgrimmar')}
-    __mock.hearthStart = ${opts.hearthReady ? 0 : 50}
-    __mock.hearthDur = ${opts.hearthReady ? 0 : 3600}
-    __mock.worldMapID = ${opts.worldMapID !== undefined ? opts.worldMapID : 1414}
-    __mock.worldMapShown = ${opts.worldMapShown === false ? 'false' : 'true'}
-    __mock.mapArtEnabled = ${opts.mapArt === false ? 'false' : 'true'}
-    __mock.alt = false
-    __mock.shift = false
-    __mock.mapCursorX = 0.5
-    __mock.mapCursorY = 0.5
-    __mock.lines = {}
-    __mock.textures = {}
-    __mock.fontStrings = {}
-    __mock.timers = {}
-
-    function GetBindLocation() return __mock.bindLocation end
-    function UnitIsGhost() return __mock.ghost or false end
-    C_Container.GetItemCooldown = function() return __mock.hearthStart, __mock.hearthDur, 1 end
-    ${opts.omitShift ? 'IsShiftKeyDown = nil' : 'function IsShiftKeyDown() return __mock.shift or false end'}
-
-    C_Timer = {
-      After = function(sec, fn)
-        __mock.timers[#__mock.timers + 1] = { at = __mock.t + (sec or 0), fn = fn }
-      end,
-    }
-    local origTick = __tick
-    function __tick(dt)
-      origTick(dt)
-      local i = 1
-      while i <= #__mock.timers do
-        local tm = __mock.timers[i]
-        if __mock.t >= tm.at then
-          table.remove(__mock.timers, i)
-          tm.fn()
-        else
-          i = i + 1
-        end
-      end
-    end
-
-    local mt = getmetatable(UIParent)
-    local origIdx = mt.__index
-    local function resolveW(self)
-      if self.__width then return self.__width end
-      if type(self.__allPoints) == "table" and self.__allPoints.GetWidth then return self.__allPoints:GetWidth() end
-      if self.__allPoints and self.__parent and self.__parent.GetWidth then return self.__parent:GetWidth() end
-      return 1024
-    end
-    local function resolveH(self)
-      if self.__height then return self.__height end
-      if type(self.__allPoints) == "table" and self.__allPoints.GetHeight then return self.__allPoints:GetHeight() end
-      if self.__allPoints and self.__parent and self.__parent.GetHeight then return self.__parent:GetHeight() end
-      return 768
-    end
-    local ext = {}
-    function ext:IsVisible()
-      local cur = self
-      for _ = 1, 32 do
-        if not cur then return true end
-        if cur.__shown == false then return false end
-        cur = cur.__parent
-      end
-      return true
-    end
-    function ext:SetSize(w, hgt) self.__width = w; self.__height = hgt end
-    function ext:SetWidth(w) self.__width = w end
-    function ext:SetHeight(hgt) self.__height = hgt end
-    function ext:GetWidth() return resolveW(self) end
-    function ext:GetHeight() return resolveH(self) end
-    function ext:SetAllPoints(target) self.__allPoints = target or self.__parent or true end
-    function ext:ClearAllPoints() self.__points = {}; self.__allPoints = nil end
-    function ext:SetPoint(point, rel, relPoint, x, y)
-      if type(rel) == "number" then x, y = rel, relPoint; rel, relPoint = self.__parent, point end
-      self.__points = self.__points or {}
-      self.__points[#self.__points + 1] = { point = point, relPoint = relPoint, x = x or 0, y = y or 0 }
-    end
-    function ext:GetLeft() return self.__left or 0 end
-    function ext:GetTop() return self.__top or resolveH(self) end
-    function ext:SetAlpha(a) self.__alpha = a end
-    function ext:GetAlpha() return self.__alpha or 1 end
-    function ext:SetColorTexture(r, g, b, a) self.__color = { r, g, b, a or 1 } end
-    function ext:SetVertexColor(r, g, b, a) self.__vertexColor = { r, g, b, a or 1 } end
-    function ext:SetTextColor(r, g, b, a) self.__textColor = { r, g, b, a or 1 } end
-    function ext:SetTexture(tex) self.__texture = tex end
-    function ext:GetTexture() return self.__texture end
-    function ext:SetStartPoint(point, rel, x, y) if type(rel) == "number" then x, y = rel, x end; self.__start = { point = point, x = x or 0, y = y or 0 } end
-    function ext:SetEndPoint(point, rel, x, y) if type(rel) == "number" then x, y = rel, x end; self.__end = { point = point, x = x or 0, y = y or 0 } end
-    function ext:SetThickness(w) self.__thickness = w end
-    function ext:SetMaxLines(n) self.__maxLines = n end
-    function ext:SetFrameLevel(l) self.__level = l end
-    function ext:GetFrameLevel() return self.__level or 1 end
-    function ext:CreateTexture(name, layer, tmpl, sub)
-      local orig = origIdx(self, "CreateTexture")
-      local t = orig(self, name, layer, tmpl, sub)
-      t.__layer = layer or "ARTWORK"
-      t.__subLevel = sub or 0
-      t.__alpha = 1
-      t.__points = {}
-      __mock.textures[#__mock.textures + 1] = t
-      return t
-    end
-    function ext:CreateFontString(name, layer, tmpl)
-      local orig = origIdx(self, "CreateFontString")
-      local fs = orig(self, name, layer, tmpl)
-      fs.__layer = layer or "OVERLAY"
-      fs.__alpha = 1
-      fs.__points = {}
-      __mock.fontStrings[#__mock.fontStrings + 1] = fs
-      return fs
-    end
-    function ext:CreateLine(name, layer, tmpl, sub)
-      local l = setmetatable({
-        __kind = "Line",
-        __parent = self,
-        __layer = layer or "OVERLAY",
-        __subLevel = sub or 0,
-        __shown = true,
-        __alpha = 1,
-        __scripts = {},
-        __events = {},
-      }, mt)
-      __mock.lines[#__mock.lines + 1] = l
-      return l
-    end
-    mt.__index = function(t, k) return ext[k] or origIdx(t, k) end
-
-    WorldMapFrame = CreateFrame("Frame", "WorldMapFrame", UIParent)
-    WorldMapFrame:SetSize(1002, 668)
-    WorldMapFrame:SetShown(__mock.worldMapShown)
-    local sc = CreateFrame("Frame", nil, WorldMapFrame)
-    sc:SetSize(1002, 668)
-    local canvas = CreateFrame("Frame", nil, sc)
-    canvas:SetSize(1002, 668)
-    sc.Child = canvas
-    sc.GetNormalizedCursorPosition = function() return __mock.mapCursorX or 0.5, __mock.mapCursorY or 0.5 end
-    WorldMapFrame.ScrollContainer = sc
-    WorldMapFrame.GetCanvas = function() return canvas end
-    WorldMapFrame.GetMapID = function() return __mock.worldMapID or 1414 end
-    WorldMapFrame.OnMapChanged = function() end
-
-    __rects = {
-      [1411] = { 1, -1716.67, 1808.33, -7250, -1962.5 },
-      [1413] = { 1, -5143.75, 1612.5, -7510.42, 2622.92 },
-      [1414] = { 1, -12000, 12000, -6000, 6000 },
-      [1415] = { 0, -16000, 4000, -7000, 5000 },
-    }
-    C_Map.GetWorldPosFromMapPos = function(id, v)
-      local r = __rects[id]
-      if not r then return nil end
-      return r[1], CreateVector2D(r[3] - v.y * (r[3] - r[2]), r[5] - v.x * (r[5] - r[4]))
-    end
-    C_Map.GetBestMapForUnit = function()
-      if __mock.inst == 0 then return 1415 end
-      return 1414
-    end
-    C_Map.GetMapInfo = function(id)
-      local r = __rects[id]
-      local cont = r and r[1]
-      local isCont = (id == 1414 or id == 1415)
-      return {
-        mapID = id,
-        name = (id == 1415 and "Eastern Kingdoms") or (id == 1414 and "Kalimdor") or ("Zone " .. tostring(id)),
-        mapType = isCont and 2 or 3,
-        parentMapID = (not isCont and cont == 1 and 1414) or (not isCont and cont == 0 and 1415) or nil,
-      }
-    end
-    C_Map.GetMapArtLayers = function(id)
-      if not __mock.mapArtEnabled then return nil end
-      if not __rects[id] then return nil end
-      return { { layerWidth = 1002, layerHeight = 668, tileWidth = 256, tileHeight = 256, minScale = 1, maxScale = 1, additionalZoomSteps = 0 } }
-    end
-    C_Map.GetMapArtLayerTextures = function(id)
-      if not __mock.mapArtEnabled then return nil end
-      if not __rects[id] then return nil end
-      local t = {}
-      for k = 1, 12 do t[k] = 100000 + k end
-      return t
-    end
-  `);
-
-  if (HAVE_IZEROTH) for (const f of IZEROTH_FILES) h.file(path.join(IZEROTH_DIR, f));
-  for (const f of TOC) h.file(f);
-
-  h.exec(`
-    if TransitZones then
-      for _, z in ipairs(TransitZones) do
-        __rects[z[1]] = { z[2], z[3], z[4], z[5], z[6] }
-      end
-    end
-    __fire("ADDON_LOADED", "iZeroth_Transit")
-    __fire("PLAYER_LOGIN")
-    __fire("PLAYER_ENTERING_WORLD")
-    for i = 1, 20 do __tick(0.05) end
-    Transit.Jobs.sliceMs = 250
-    Transit.Jobs.askedMs = 250
-
-    C_TaxiMap.GetTaxiNodesForMap = function(uiMapID)
-      local list = {}
-      local cont = (uiMapID == 1415) and 0 or 1
-      for _, hub in ipairs(TransitGraph.hubs) do
-        if hub.kind == "fp" and hub.map == cont and hub.taxiNode then
-          list[#list + 1] = { nodeID = hub.taxiNode, isUndiscovered = false }
-        end
-      end
-      return list
-    end
-    -- test seeding (RefreshTaxi is a no-op on Forever)
-for _, m in ipairs({ 1414, 1415 }) do for _, n in ipairs(C_TaxiMap.GetTaxiNodesForMap(m) or {}) do if n.isUndiscovered == false then local c = Transit.State.CharDB(); c.taxi[n.nodeID] = true; c.taxiFromMapApi = true end end end
-    Transit.State.Epochs(Transit.State.Now())
-
-    function __drain()
-      for i = 1, 2000 do
-        __tick(0.05)
-        if not Transit.Jobs.ForegroundBusy() and Transit.Jobs.BackgroundCount() == 0 then break end
-      end
-    end
-    function __arriveAt(stop)
-      __mock.inst, __mock.px, __mock.py = stop.map, stop.x, stop.y
-      for i = 1, 8 do __tick(0.05) end
-    end
-
-    local function hasAncestor(obj, target)
-      if not target then return false end
-      local cur = obj
-      for _ = 1, 32 do
-        if not cur then return false end
-        if cur == target then return true end
-        cur = cur.__parent
-      end
-      return false
-    end
-    local function isVisible(obj)
-      local cur = obj
-      for _ = 1, 32 do
-        if not cur then return true end
-        if cur.__shown == false then return false end
-        cur = cur.__parent
-      end
-      return true
-    end
-    local function effectiveAlpha(obj, leafColorAlpha)
-      local a = leafColorAlpha or 1
-      local cur = obj
-      for _ = 1, 32 do
-        if not cur then break end
-        a = a * (cur.__alpha or 1)
-        cur = cur.__parent
-      end
-      return a
-    end
-    function __inspectLines(which)
-      local root = (which == "phonemap") and Transit.PhoneMap.Clip() or WorldMapFrame
-      local out = {}
-      for _, l in ipairs(__mock.lines) do
-        if hasAncestor(l, root) and isVisible(l) then
-          local ca = (l.__color and l.__color[4] or 1) * (l.__vertexColor and l.__vertexColor[4] or 1)
-          out[#out + 1] = {
-            alpha = l.__alpha or 1,
-            effectiveAlpha = effectiveAlpha(l, ca),
-            thickness = l.__thickness,
-          }
-        end
-      end
-      return out
-    end
-    function __inspectNumericPins(which)
-      local root = (which == "phonemap") and Transit.PhoneMap.Clip() or WorldMapFrame
-      local out = {}
-      for _, fs in ipairs(__mock.fontStrings) do
-        if hasAncestor(fs, root) and isVisible(fs) then
-          local txt = tostring(fs.__text or "")
-          if string.match(txt, "^%d+$") then
-            local ta = fs.__textColor and fs.__textColor[4] or 1
-            out[#out + 1] = {
-              text = txt,
-              effectiveAlpha = effectiveAlpha(fs, ta),
-              parentAlpha = fs.__parent and fs.__parent.__alpha or 1,
-            }
-          end
-        end
-      end
-      return out
-    end
-  `);
-  return h;
-}
-
-function assertClean(h) {
-  const out = h.json('{ log = __mock.log, failures = Transit.failures }');
-  for (const line of out.log) {
-    assert.ok(!/error/i.test(String(line)), 'Unexpected Lua error: ' + line);
-  }
-  const keys = Array.isArray(out.failures) ? out.failures : Object.keys(out.failures || {});
-  assert.equal(keys.length, 0, 'Transit.failures must be empty: ' + JSON.stringify(out.failures));
+  return createSession({
+    loadIZeroth: 'ifPresent',
+    world: 'maps',
+    faction: opts.faction || 'Horde',
+    pos: { map: opts.map !== undefined ? opts.map : 1, x: opts.x !== undefined ? opts.x : H.OG.x, y: opts.y !== undefined ? opts.y : H.OG.y },
+    bindLocation: opts.bindLocation || 'Orgrimmar',
+    worldMap: { mapID: opts.worldMapID !== undefined ? opts.worldMapID : 1414, shown: opts.worldMapShown !== false },
+    mapArt: opts.mapArt !== false,
+    knownTaxi: 'graph',
+    sliceMs: 250,
+    pre: `
+      __mock.knowGadgetzan = true
+      __mock.hearthStart = ${opts.hearthReady ? 0 : 50}
+      __mock.hearthDur = ${opts.hearthReady ? 0 : 3600}
+      ${opts.omitShift ? 'IsShiftKeyDown = nil' : ''}
+      C_Map.GetBestMapForUnit = function() if __mock.inst == 0 then return 1415 end return 1414 end
+    `,
+  });
 }
 
 test('1. Single-stop backward compatibility on MapLayer and PhoneMap', { skip: NO_IZEROTH }, () => {
