@@ -25,6 +25,7 @@ local CALIBRATE_AFTER = 6    -- s airborne before the live speed is trusted
 local PENDING_TTL = 120      -- s a TakeTaxiNode capture stays valid
 local MAX_GAP = 10           -- s without a tick = frozen client / disconnect: do not learn this flight
 local MIN_LEARN, MAX_LEARN = 5, 1800
+local MAX_FLIGHT_KEYS = 1500
 local WEIGHT_CAP = 8         -- learned time = running mean over at most the last 8 flights
 
 local listeners = {}
@@ -35,12 +36,13 @@ local sawGround = false
 local hooked = {}
 local lastTick, lastBeat = nil, 0
 
-local function now() return WS.State and WS.State.Now() or (GetTime and GetTime() or 0) end
+local function now() return (WS.State and WS.State.Now()) or (GetTime and GetTime() or 0) end
+local function num(v) return WS.Num and WS.Num(v) or nil end
 
-local function db()
-    local store = WS.State and WS.State.DB() or TransitDB
+local function db(createFT)
+    local store = (WS.State and WS.State.DB()) or TransitDB
     if type(store) ~= "table" then TransitDB = {}; store = TransitDB end
-    store.flightTimes = type(store.flightTimes) == "table" and store.flightTimes or {}
+    if createFT and type(store.flightTimes) ~= "table" then store.flightTimes = {} end
     return store
 end
 
@@ -126,25 +128,131 @@ local function project(tr, x, y, from)
 end
 
 -------------------------------------------------------------------------------
---  Learned times
+--  Learned times (cached flat { [key] = sec } table, zero-alloc on BuildCtx)
 -------------------------------------------------------------------------------
-function F.LearnedTimes()
-    local out = {}
-    for k, v in pairs(db().flightTimes) do
-        if type(v) == "table" and type(v.sec) == "number" and v.sec > 0 then out[k] = v.sec end
+local learnedCache, learnedSrcDB, learnedSrcFT, learnedSchema, learnedCount = nil, nil, nil, nil, 0
+
+local function validSec(v)
+    local s = num(v)
+    if s and s >= MIN_LEARN and s <= MAX_LEARN then return s end
+    return nil
+end
+
+function F.InvalidateCache()
+    learnedCache, learnedSrcDB, learnedSrcFT, learnedSchema, learnedCount = nil, nil, nil, nil, 0
+end
+
+local function rebuildLearned(store, ft)
+    local total = 0
+    for _ in pairs(ft) do total = total + 1 end
+    if total > MAX_FLIGHT_KEYS then
+        local validList = {}
+        for k, v in pairs(ft) do
+            if type(k) == "string" and not WS.IsSecret(k) and type(v) == "table" and validSec(v.sec) then
+                validList[#validList + 1] = { key = k, at = num(v.at) or 0 }
+            else
+                ft[k] = nil
+            end
+        end
+        if #validList > MAX_FLIGHT_KEYS then
+            table.sort(validList, function(a, b)
+                if a.at ~= b.at then return a.at < b.at end
+                return a.key < b.key
+            end)
+            local dropCount = #validList - MAX_FLIGHT_KEYS
+            for i = 1, dropCount do
+                ft[validList[i].key] = nil
+            end
+        end
     end
+
+    local out = learnedCache or {}
+    for k in pairs(out) do out[k] = nil end
+    local count = 0
+    for k, v in pairs(ft) do
+        if type(k) == "string" and not WS.IsSecret(k) and type(v) == "table" then
+            local s = validSec(v.sec)
+            if s then out[k] = s; count = count + 1 end
+        end
+    end
+    learnedCache = out
+    learnedSrcDB = store
+    learnedSrcFT = ft
+    learnedSchema = store.schema
+    learnedCount = count
     return out
 end
 
+function F.LearnedTimes()
+    local store = db(false)
+    local ft = type(store.flightTimes) == "table" and store.flightTimes or nil
+    if not ft then
+        if not learnedCache then
+            learnedCache = {}
+        elseif learnedCount > 0 or next(learnedCache) ~= nil then
+            for k in pairs(learnedCache) do learnedCache[k] = nil end
+        end
+        learnedCount = 0
+        learnedSrcDB, learnedSrcFT, learnedSchema = store, nil, store.schema
+        return learnedCache
+    end
+    if learnedCache and learnedSrcDB == store and learnedSrcFT == ft and learnedSchema == store.schema then
+        local total, valid, ok = 0, 0, true
+        for k, v in pairs(ft) do
+            total = total + 1
+            if total > MAX_FLIGHT_KEYS then ok = false; break end
+            if type(k) == "string" and not WS.IsSecret(k) and type(v) == "table" then
+                local s = validSec(v.sec)
+                if s then
+                    valid = valid + 1
+                    if learnedCache[k] ~= s then ok = false; break end
+                end
+            end
+        end
+        if ok and valid == learnedCount then
+            local cCount = 0
+            for _ in pairs(learnedCache) do
+                cCount = cCount + 1
+                if cCount > valid then ok = false; break end
+            end
+            if ok and cCount == valid then return learnedCache end
+        end
+    end
+    return rebuildLearned(store, ft)
+end
+
 local function learn(key, sec)
-    local ft = db().flightTimes
+    sec = validSec(sec)
+    if not sec or type(key) ~= "string" or WS.IsSecret(key) or key == "" then return end
+    local store = db(true)
+    local lt = F.LearnedTimes()
+    local ft = store.flightTimes
+    local hadPrev = lt[key] ~= nil
     local e = ft[key]
-    if type(e) ~= "table" or type(e.sec) ~= "number" then e = { sec = sec, n = 0 }; ft[key] = e end
-    local n = (e.n or 0) + 1
+    local prevSec = type(e) == "table" and validSec(e.sec) or nil
+    local prevN = type(e) == "table" and num(e.n) or 0
+    if not prevSec or prevN < 0 then
+        e = { sec = sec, n = 0 }
+        ft[key] = e
+        prevN = 0
+    end
+    local n = floor(prevN) + 1
     e.sec = e.sec + (sec - e.sec) / min(n, WEIGHT_CAP)
     e.sec = floor(e.sec * 10 + 0.5) / 10
     e.n = n
-    e.at = WS.State and floor(WS.State.Now()) or 0
+    local tNow = (WS.State and num(WS.State.Now())) or nil
+    e.at = tNow and floor(tNow) or 0
+    local cleanSec = validSec(e.sec)
+    if cleanSec then
+        lt[key] = cleanSec
+        if not hadPrev then
+            learnedCount = learnedCount + 1
+            if learnedCount > MAX_FLIGHT_KEYS then rebuildLearned(store, ft) end
+        end
+    else
+        ft[key] = nil
+        if hadPrev then lt[key] = nil; learnedCount = learnedCount - 1 end
+    end
 end
 
 -------------------------------------------------------------------------------
@@ -177,14 +285,14 @@ function F.CaptureMap()
     local taxiMap
     if GetTaxiMapID then
         local ok, id = WS.Quiet("GetTaxiMapID", GetTaxiMapID)
-        if ok and WS.Num(id) then taxiMap = id end
+        if ok and num(id) then taxiMap = id end
     end
     if not taxiMap then return end
     local ok, nodes = WS.Quiet("C_TaxiMap.GetAllTaxiNodes", C_TaxiMap.GetAllTaxiNodes, taxiMap)
     if not (ok and type(nodes) == "table") then return end
     local curState = Enum and Enum.FlightPathState and Enum.FlightPathState.Current
     for _, n in ipairs(nodes) do
-        local id, slot = WS.Num(n.nodeID), WS.Num(n.slotIndex)
+        local id, slot = num(n.nodeID), num(n.slotIndex)
         if id then
             if slot then slotNode[slot] = id end
             if n.state ~= nil and n.state == curState then slotNode.current = id end
@@ -202,7 +310,7 @@ local function chainFor(slot)
     local chain, confirmed = {}, false
     if type(GetNumRoutes) == "function" and type(TaxiGetNodeSlot) == "function" then
         local ok, n = WS.Quiet("GetNumRoutes", GetNumRoutes, slot)
-        n = ok and WS.Num(n) or 0
+        n = ok and num(n) or 0
         for i = 1, n do
             local okS, s = WS.Quiet("TaxiGetNodeSlot", TaxiGetNodeSlot, slot, i, true)
             local okD, d = WS.Quiet("TaxiGetNodeSlot", TaxiGetNodeSlot, slot, i, false)
@@ -223,27 +331,28 @@ end
 local function plannedSeconds(chain)
     local ids = {}
     for i, n in ipairs(chain) do ids[i] = "fp" .. n end
-    local ft = db().flightTimes
+    local lt = F.LearnedTimes()
     local total, pathIds = 0, {}
     for i = 1, #ids - 1 do
         local f = flightOf(ids[i], ids[i + 1])
-        local l = ft[ids[i] .. ">" .. ids[i + 1]]
-        if type(l) == "table" and type(l.sec) == "number" then total = total + l.sec
-        elseif f and type(f.seconds) == "number" then total = total + f.seconds
+        local lSec = lt[ids[i] .. ">" .. ids[i + 1]]
+        local fSec = f and num(f.seconds) or nil
+        if lSec then total = total + lSec
+        elseif fSec and fSec > 0 then total = total + fSec
         else total = nil end
         pathIds[i] = f and f.pathId or false
         if not total then break end
     end
     if pathIds and #pathIds < #ids - 1 then pathIds = nil end
     if pathIds then for i = 1, #pathIds do if not pathIds[i] then pathIds = nil; break end end end
-    local whole = ft[table.concat(ids, ">")]
-    if type(whole) == "table" and type(whole.sec) == "number" then return whole.sec, true, pathIds end
+    local wholeSec = lt[table.concat(ids, ">")]
+    if wholeSec then return wholeSec, true, pathIds end
     if not total or total <= 0 then return nil, false, pathIds end
     return total, false, pathIds
 end
 
 function F.OnTakeTaxiNode(slot)
-    slot = WS.Num(slot)
+    slot = num(slot)
     if not slot then return end
     local chain, confirmed = chainFor(slot)
     if not chain then pending = nil; return end
@@ -297,7 +406,7 @@ end
 local function position()
     if not UnitPosition then return nil end
     local x, y = UnitPosition("player")
-    x, y = WS.Num(x), WS.Num(y)
+    x, y = num(x), num(y)
     return x, y
 end
 
@@ -337,9 +446,9 @@ local function finish(t)
     local f = active
     active = nil
     refresh(f, t)
-    local sec = t - f.startedAt
+    local sec = num(t - f.startedAt) or 0
     f.landedAt, f.duration = t, sec
-    local ok = f.tracked and f.chain and f.confirmed and not f.aborted and not f.tainted and sec >= MIN_LEARN and sec <= MAX_LEARN
+    local ok = f.tracked and f.chain and f.confirmed and not f.aborted and not f.tainted and validSec(sec) ~= nil
     if ok then
         local ids = {}
         for i, n in ipairs(f.chain) do ids[i] = "fp" .. n end

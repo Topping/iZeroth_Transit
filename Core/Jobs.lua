@@ -122,13 +122,37 @@ function J.BackgroundCount(tag)
     return n
 end
 
+local lastStepMs, lastStepFrame = 0, nil
+
+local function clock()
+    if HP and HP.Clock then return HP.Clock() end
+    if debugprofilestop then return debugprofilestop() end
+    return 0
+end
+
+-- ms spent by J.Step() on the current frame (0 once GetTime() advances to a later frame)
+function J.LastStepMs()
+    if type(GetTime) == "function" and lastStepFrame ~= GetTime() then return 0 end
+    return lastStepMs
+end
+
 -- one slice of job j -> nil while it runs on, else "done" / "error", err
-local function run(j)
+local function run(j, spentMs)
     if not j.co then j.co = coroutine.create(j.fn) end
     local co = j.co                     -- j.co may be reset while it runs (a foreground job started from inside)
-    HP.sliceMs = j.slice or J.sliceMs
+    local slice = j.slice or J.sliceMs
+    if spentMs and spentMs > 0 then
+        local minSlice = slice < 0.25 and slice or 0.25
+        slice = slice - spentMs
+        if slice < minSlice then slice = minSlice end
+    end
+    HP.sliceMs = slice
     HP.BeginSlice()
+    local t0 = clock()
     local ok, err = coroutine.resume(co)
+    local dt = clock() - t0
+    lastStepMs = dt > 0 and dt or 0
+    lastStepFrame = type(GetTime) == "function" and GetTime() or nil
     HP.sliceMs = nil
     j.frames = j.frames + 1
     if not ok then
@@ -149,11 +173,20 @@ local function flushIdle()
     end
 end
 
--- called every frame by Main
-function J.Step()
+-- called every frame by Main (optional spentMs subtracts time already used on this frame, e.g. by NavEngine.Step)
+function J.Step(spentMs)
+    lastStepMs = 0
+    lastStepFrame = type(GetTime) == "function" and GetTime() or nil
+    local spent = type(spentMs) == "number" and spentMs or nil
+    if spent == nil then
+        local ne = WS.NavEngine
+        if ne and type(ne.LastStepMs) == "function" and lastStepFrame ~= nil then
+            spent = ne.LastStepMs()
+        end
+    end
     if fg then
         local j = fg
-        local status, err = run(j)
+        local status, err = run(j, spent)
         if status then
             if fg == j then fg = nil end
             finish(j, status, err)       -- a no-op when j was replaced from inside (already "cancelled")
@@ -165,7 +198,7 @@ function J.Step()
     local b = queue[1]
     if not b then return end
     if b.status then removeQueued(b); return end
-    local status, err = run(b)
+    local status, err = run(b, spent)
     if status then
         removeQueued(b)
         finish(b, status, err)

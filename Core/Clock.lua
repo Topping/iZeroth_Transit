@@ -101,6 +101,27 @@ local function cleanPlaceName(s)
     return s
 end
 
+local function shortDockName(s)
+    local cleaned = cleanPlaceName(s)
+    local head = string.match(cleaned, "^([^,]+)")
+    if head then
+        head = string.gsub(head, "^%s*(.-)%s*$", "%1")
+        if head ~= "" then return head end
+    end
+    return cleaned
+end
+
+local function buildRouteLabel(docks, fallback)
+    if type(docks) == "table" and #docks >= 2 then
+        local parts = {}
+        for i = 1, #docks do
+            parts[i] = shortDockName(docks[i].place)
+        end
+        return table.concat(parts, " - ")
+    end
+    return tostring(fallback or "?")
+end
+
 local function normalizeSource(src)
     if src == "ride" then return "ride" end
     if src == "twin" then return "twin" end
@@ -163,6 +184,8 @@ end
 local catalog = nil
 local srcRoutesRef = nil
 local srcGraphRef = nil
+local lastDockMap, lastDockX, lastDockY, lastDockT
+local nearDockSig = ""
 
 local function decodeDeltas(str, expectedCount)
     if type(str) ~= "string" then return nil end
@@ -243,6 +266,8 @@ local function buildCatalog()
     end
     srcRoutesRef = tr
     srcGraphRef = tg
+    lastDockMap, lastDockX, lastDockY, lastDockT = nil, nil, nil, nil
+    nearDockSig = ""
 
     local byKey = {}
     local ordered = {}
@@ -308,13 +333,22 @@ local function buildCatalog()
             end
         end
 
+        local rawKind = (gTr and gTr.kind) or (rawRoute and (rawRoute.mode or rawRoute.kind)) or "boat"
+        local kind = (rawKind == "zep") and "zeppelin" or rawKind
+        local vessel = (gTr and gTr.vessel) or (rawRoute and rawRoute.vessel) or key
+        local label = (gTr and gTr.label) or (rawRoute and rawRoute.label) or buildRouteLabel(docks, vessel)
+        local scheduledEpoch = (rawRoute and num(rawRoute.epoch)) or (gTr and num(gTr.epoch)) or nil
+
         local route = {
             key = key,
-            kind = (gTr and gTr.kind) or (rawRoute and rawRoute.kind) or "boat",
+            kind = kind,
+            mode = kind,
+            label = label,
             faction = (gTr and num(gTr.faction)) or (rawRoute and num(rawRoute.faction)) or 3,
-            vessel = (gTr and gTr.vessel) or (rawRoute and rawRoute.vessel) or key,
+            vessel = vessel,
             twin = (gTr and gTr.twin) or (rawRoute and rawRoute.twin) or nil,
             twinOffset = (rawRoute and num(rawRoute.twinOffset)) or (gTr and num(gTr.twinOffset)) or 0,
+            scheduledEpoch = scheduledEpoch,
             period = period,
             docks = docks,
             bounds = bounds,
@@ -359,6 +393,12 @@ end
 local function getRoute(routeKey)
     local cat = buildCatalog()
     return cat.byKey[routeKey]
+end
+
+-- True iff routeKey is a known route in TransitRoutes / Clock's catalog
+function C.HasRoute(routeKey)
+    if type(routeKey) ~= "string" or WS.IsSecret(routeKey) or routeKey == "" then return false end
+    return getRoute(routeKey) ~= nil
 end
 
 -------------------------------------------------------------------------------
@@ -428,6 +468,213 @@ function C.PosAt(routeKey, t)
     local m, x, y, hx, hy = samplePosVel(route, t)
     if not m then return nil end
     return m, x, y, hx, hy
+end
+
+-------------------------------------------------------------------------------
+--  Map Trajectory Polylines & Live Vessels (Wave 3 MapLayer / PhoneMap APIs)
+-------------------------------------------------------------------------------
+local MAX_STEP_JUMP_SQ = 150 * 150
+local DOCK_MATCH_RADIUS_SQ = 800 * 800
+local MIN_POLY_PT_SQ = 0.25 * 0.25
+
+local function matchDockIndex(route, pos)
+    if pos == nil then return nil end
+    local docks = route.docks
+    local nDocks = #docks
+    if nDocks == 0 then return nil end
+    if type(pos) == "number" then
+        if pos >= 1 and pos <= nDocks and floor(pos) == pos then return pos end
+        return nil
+    end
+    if type(pos) == "string" then
+        if WS.IsSecret(pos) or pos == "" then return nil end
+        local low = string.lower(pos)
+        for i = 1, nDocks do
+            local d = docks[i]
+            if d.hub == pos or string.lower(d.place or "") == low or string.lower(shortDockName(d.place)) == low then
+                return i
+            end
+        end
+        return nil
+    end
+    if type(pos) ~= "table" then return nil end
+    local dIdx = num(pos.dock)
+    if dIdx and dIdx >= 1 and dIdx <= nDocks and floor(dIdx) == dIdx then return dIdx end
+    if type(pos.hub) == "string" and not WS.IsSecret(pos.hub) and pos.hub ~= "" then
+        for i = 1, nDocks do
+            if docks[i].hub == pos.hub then return i end
+        end
+    end
+    local px = num(pos.px) or num(pos.x)
+    local py = num(pos.py) or num(pos.y)
+    local pm = num(pos.map)
+    if px and py then
+        local bestIdx, bestD2 = nil, DOCK_MATCH_RADIUS_SQ
+        for i = 1, nDocks do
+            local d = docks[i]
+            if d.x and d.y and (not pm or not d.map or d.map == pm) then
+                local dx, dy = d.x - px, d.y - py
+                local d2 = dx * dx + dy * dy
+                if d2 <= bestD2 then
+                    bestIdx, bestD2 = i, d2
+                end
+            end
+        end
+        if bestIdx then return bestIdx end
+    end
+    if type(pos.name) == "string" and not WS.IsSecret(pos.name) and pos.name ~= "" then
+        local low = string.lower(shortDockName(pos.name))
+        for i = 1, nDocks do
+            if string.lower(shortDockName(docks[i].place)) == low then return i end
+        end
+    end
+    return nil
+end
+
+local function appendPolyPt(poly, x, y, forceEnd)
+    local n = #poly
+    if n == 0 then
+        poly[1] = { x = x, y = y }
+        return
+    end
+    local prev = poly[n]
+    local dx, dy = x - prev.x, y - prev.y
+    local d2 = dx * dx + dy * dy
+    if d2 >= MIN_POLY_PT_SQ then
+        poly[n + 1] = { x = x, y = y }
+    elseif forceEnd and n == 1 and d2 > 1e-6 then
+        poly[2] = { x = x, y = y }
+    elseif forceEnd and n >= 2 then
+        prev.x, prev.y = x, y
+    end
+end
+
+local function flushSubPoly(polys, curPoly)
+    if curPoly and #curPoly >= 2 then
+        polys[#polys + 1] = curPoly
+    end
+end
+
+local function isStepJump(route, i, nextI)
+    if route.jumpSet[i] or route.maps[i] ~= route.maps[nextI] then return true end
+    local dx = route.xs[nextI] - route.xs[i]
+    local dy = route.ys[nextI] - route.ys[i]
+    return (dx * dx + dy * dy) > MAX_STEP_JUMP_SQ
+end
+
+-- Sub-polylines { { { x = x1, y = y1 }, ... }, ... } on continent `cont` for `routeKey`.
+-- Splits cleanly on continent jumps, mid-route teleports, and loop boundaries; trims and
+-- orients to the active dock-to-dock voyage when `fromPos`/`toPos` identify the docks.
+function C.SegmentPolyline(routeKey, cont, fromPos, toPos)
+    if type(routeKey) ~= "string" or WS.IsSecret(routeKey) or routeKey == "" then return nil end
+    cont = num(cont)
+    if not cont then return nil end
+    local route = getRoute(routeKey)
+    if not route or not decodeRouteTrace(route) then return nil end
+    if route.bounds and not route.bounds[cont] then return {} end
+
+    local docks = route.docks
+    local fromIdx = matchDockIndex(route, fromPos)
+    local toIdx = matchDockIndex(route, toPos)
+    if #docks == 2 then
+        if fromIdx and not toIdx then toIdx = 3 - fromIdx
+        elseif toIdx and not fromIdx then fromIdx = 3 - toIdx end
+    end
+
+    local polys = {}
+    local xs, ys, maps = route.xs, route.ys, route.maps
+    local count, step, P = route.count, route.step, route.period
+
+    if fromIdx and toIdx and fromIdx ~= toIdx then
+        local tStart = wrapPhase(docks[fromIdx].depart, P)
+        local tEnd = wrapPhase(docks[toIdx].arrive, P)
+        local dur = wrapPhase(tEnd - tStart, P)
+        if dur <= 1e-6 then dur = P end
+
+        local s0 = floor(tStart / step)
+        if s0 < 0 then s0 = 0 elseif s0 >= count then s0 = count - 1 end
+        local i = s0 + 1
+        local off = tStart - s0 * step
+        if off < 0 then off = 0 end
+        local rem = dur
+
+        local m0, x0, y0 = samplePosVel(route, tStart)
+        local curPoly = (m0 == cont) and { { x = x0, y = y0 } } or nil
+
+        local guard = 0
+        while rem > 1e-6 and guard <= count + 2 do
+            guard = guard + 1
+            local dt = (i < count) and step or (P - (count - 1) * step)
+            if dt <= 1e-6 then dt = step end
+            local avail = dt - off
+            if avail < 0 then avail = 0 end
+            local nextI = (i < count) and (i + 1) or 1
+            local jumped = isStepJump(route, i, nextI)
+
+            if rem <= avail + 1e-6 then
+                if not jumped and maps[i] == cont then
+                    local mEnd, xEnd, yEnd = samplePosVel(route, tEnd)
+                    if mEnd == cont and xEnd and yEnd then
+                        if not curPoly then curPoly = { { x = xs[i], y = ys[i] } } end
+                        appendPolyPt(curPoly, xEnd, yEnd, true)
+                    end
+                elseif jumped and curPoly and maps[i] == cont then
+                    appendPolyPt(curPoly, xs[i], ys[i], true)
+                end
+                break
+            end
+
+            if jumped then
+                if curPoly and maps[i] == cont then
+                    appendPolyPt(curPoly, xs[i], ys[i], true)
+                end
+                flushSubPoly(polys, curPoly)
+                curPoly = nil
+                if maps[nextI] == cont then
+                    curPoly = { { x = xs[nextI], y = ys[nextI] } }
+                end
+            else
+                if maps[nextI] == cont then
+                    if not curPoly then curPoly = { { x = xs[i], y = ys[i] } } end
+                    appendPolyPt(curPoly, xs[nextI], ys[nextI], false)
+                else
+                    flushSubPoly(polys, curPoly)
+                    curPoly = nil
+                end
+            end
+
+            rem = rem - avail
+            i = nextI
+            off = 0
+        end
+        flushSubPoly(polys, curPoly)
+        return polys
+    end
+
+    -- Full continent trace fallback (splits at continent changes, jumps, and period P)
+    local curPoly = nil
+    for i = 1, count do
+        if maps[i] == cont then
+            if not curPoly then
+                curPoly = { { x = xs[i], y = ys[i] } }
+            else
+                local isLastOfRun = (i == count) or isStepJump(route, i, i + 1)
+                appendPolyPt(curPoly, xs[i], ys[i], isLastOfRun)
+            end
+            if i < count and isStepJump(route, i, i + 1) then
+                flushSubPoly(polys, curPoly)
+                curPoly = nil
+            end
+        elseif curPoly then
+            flushSubPoly(polys, curPoly)
+            curPoly = nil
+        end
+    end
+    if curPoly and count >= 2 and maps[count] == cont and maps[1] == cont and not isStepJump(route, count, 1) then
+        appendPolyPt(curPoly, xs[1], ys[1], true)
+    end
+    flushSubPoly(polys, curPoly)
+    return polys
 end
 
 -------------------------------------------------------------------------------
@@ -685,6 +932,81 @@ function C.Status()
     return s
 end
 
+-- Active vessels on continent `cont` at time `t` for routes with a known/scheduled epoch.
+function C.LiveVessels(t, cont)
+    local now = isFinite(t) and t or nowSec()
+    local wantCont = num(cont)
+    local out = {}
+    if not wantCont then return out end
+
+    local cat = buildCatalog()
+    local store = clockStore()
+    for i = 1, #cat.ordered do
+        local r = cat.ordered[i]
+        if not r.bounds or r.bounds[wantCont] then
+            local epoch, calibrated = nil, false
+            local entry = store[r.key]
+            if isEntryValid(entry, r, now) then
+                epoch, calibrated = entry.epoch, true
+            elseif r.twin then
+                local twinRoute = cat.byKey[r.twin]
+                local twinEntry = twinRoute and store[r.twin]
+                if twinRoute and isEntryValid(twinEntry, twinRoute, now) then
+                    local off = (twinRoute.twinOffset ~= nil and twinRoute.twinOffset ~= 0) and twinRoute.twinOffset or -(r.twinOffset or 0)
+                    epoch, calibrated = twinEntry.epoch + off, true
+                end
+            end
+            if epoch == nil and r.scheduledEpoch ~= nil then
+                epoch, calibrated = r.scheduledEpoch, false
+            end
+            if epoch ~= nil then
+                local P = r.period
+                local phase = wrapPhase(now - epoch, P)
+                local m, x, y, hx, hy = samplePosVel(r, phase)
+                if m == wantCont and x and y then
+                    local docked = false
+                    local departsIn = nil
+                    local docks = r.docks
+                    for dIdx = 1, #docks do
+                        local d = docks[dIdx]
+                        local atDock
+                        if d.depart >= d.arrive then
+                            atDock = (phase >= d.arrive and phase <= d.depart)
+                        else
+                            atDock = (phase >= d.arrive or phase <= d.depart)
+                        end
+                        local dep = wrapPhase(d.depart - phase, P)
+                        if atDock then
+                            docked = true
+                            departsIn = dep
+                            break
+                        end
+                        if not departsIn or dep < departsIn then
+                            departsIn = dep
+                        end
+                    end
+                    out[#out + 1] = {
+                        key = r.key,
+                        mode = r.mode,
+                        label = r.label,
+                        vessel = r.vessel,
+                        x = x,
+                        y = y,
+                        hx = hx,
+                        hy = hy,
+                        map = m,
+                        docked = docked,
+                        departsIn = departsIn or 0,
+                        calibrated = calibrated,
+                        faction = r.faction,
+                    }
+                end
+            end
+        end
+    end
+    return out
+end
+
 -------------------------------------------------------------------------------
 --  Layer 1: Aboard Detection & Sliding-Window Position + Velocity Fit
 -------------------------------------------------------------------------------
@@ -695,11 +1017,18 @@ local rider = {
     lastCommitEpoch = {},  -- [routeKey] = epoch
 }
 
+local function clearSamples()
+    local s = rider.samples
+    for i = #s, 1, -1 do s[i] = nil end
+end
+
 function C.ResetRider()
-    rider.samples = {}
+    clearSamples()
     rider.lastCommitAt = {}
     rider.lastCommitAcc = {}
     rider.lastCommitEpoch = {}
+    lastDockMap, lastDockX, lastDockY, lastDockT = nil, nil, nil, nil
+    nearDockSig = ""
 end
 
 local function inBox(box, x, y, pad)
@@ -708,11 +1037,12 @@ end
 
 local function candidateRoutesAt(map, x, y)
     local cat = buildCatalog()
-    local out = {}
+    local out = nil
     for i = 1, #cat.ordered do
         local r = cat.ordered[i]
         local box = r.bounds and r.bounds[map]
         if box and inBox(box, x, y, BBOX_PAD) and decodeRouteTrace(r) then
+            if not out then out = {} end
             out[#out + 1] = r
         end
     end
@@ -906,16 +1236,21 @@ end
 
 -- Dock proximity: stepping up to a dock whose routes are not calibrated asks nearby
 -- players (dock YELL scope, ClockSync's own cooldowns apply). Edge-triggered: once per arrival.
-local nearDockSig = ""
 local function playerSide()
     local R = WS.Router
     if R and type(R.SideOf) == "function" and State.Faction then return R.SideOf(State.Faction()) end
     return nil
 end
 local function dockCheck(map, x, y, t)
+    if map == lastDockMap and lastDockT and t >= lastDockT and (t - lastDockT) < 15.0 then
+        local mx, my = x - lastDockX, y - lastDockY
+        if mx * mx + my * my < 25.0 then return end
+    end
+    lastDockMap, lastDockX, lastDockY, lastDockT = map, x, y, t
+
     local cat = buildCatalog()
-    local store = clockStore()
-    local near, uncal = {}, {}
+    local store = nil
+    local near, uncal = nil, nil
     local side
     for i = 1, #cat.ordered do
         local r = cat.ordered[i]
@@ -924,9 +1259,12 @@ local function dockCheck(map, x, y, t)
             if d.map == map and d.x and d.y then
                 local dx, dy = d.x - x, d.y - y
                 if dx * dx + dy * dy <= DOCK_NEAR * DOCK_NEAR then
+                    if not near then near = {} end
                     near[#near + 1] = r.key
                     if side == nil then side = playerSide() or false end
+                    if not store then store = clockStore() end
                     if (not side or r.faction == 3 or r.faction == side) and not isEntryValid(store[r.key], r, t) then
+                        if not uncal then uncal = {} end
                         uncal[#uncal + 1] = r.key
                     end
                     break
@@ -934,31 +1272,31 @@ local function dockCheck(map, x, y, t)
             end
         end
     end
-    local sig = table.concat(near, ",")
+    local sig = near and table.concat(near, ",") or ""
     if sig == nearDockSig then return end
     nearDockSig = sig
     local CS = WS.ClockSync
-    if #uncal > 0 and CS and type(CS.Query) == "function" then CS.Query(uncal, "dock") end
+    if uncal and #uncal > 0 and CS and type(CS.Query) == "function" then CS.Query(uncal, "dock") end
 end
 
 function C.Sample(now)
     local t = isFinite(now) and now or nowSec()
     if not (State and State.PlayerPos) then return nil end
     if onTaxi() then
-        rider.samples = {}
+        clearSamples()
         return nil
     end
 
     local map, x, y = State.PlayerPos()
     if not map or not isFinite(x) or not isFinite(y) then
-        rider.samples = {}
+        clearSamples()
         return nil
     end
     dockCheck(map, x, y, t)
 
     local cands = candidateRoutesAt(map, x, y)
-    if #cands == 0 then
-        rider.samples = {}
+    if not cands then
+        clearSamples()
         return nil
     end
 
@@ -968,8 +1306,7 @@ function C.Sample(now)
         local dt = t - prev.t
         if dt < 0.4 then return nil end
         if dt > WIN_MAX_GAP then
-            samples = {}
-            rider.samples = samples
+            clearSamples()
         end
     end
 

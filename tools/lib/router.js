@@ -246,7 +246,7 @@ function search(graph, ctx, params, bans) {
   dist.set('O', now);
   heap.push(now, 'O');
 
-  const hearth = ctx.hearth && !banMode.has('hearth') && !banKey.has('hearth') ? ctx.hearth : null;
+  const hearth = ctx.hearth && !ctx.hearth.astralOnly && !(ctx.hearth.readyAt >= Infinity) && !banMode.has('hearth') && !banKey.has('hearth') ? ctx.hearth : null;
   if (hearth) pos.set('X:H', Object.assign({ name: 'Hearthstone: ' + (hearth.name || 'inn') }, hearth));
   const tps = [];
   for (const t of ctx.teleports || []) {

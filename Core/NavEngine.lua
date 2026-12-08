@@ -211,6 +211,10 @@ local DX = { [0] = 1, 1, 0, -1, -1, -1, 0, 1 }
 local DY = { [0] = 0, 1, 1, 1, 0, -1, -1, -1 }
 local DBYTE = { [0] = 4, 4, 5, 5, 6, 6, 7, 7 }
 local DODD = { [0] = false, true, false, true, false, true, false, true }
+local DX1 = { 1, 1, 0, -1, -1, -1, 0, 1 }
+local DY1 = { 0, 1, 1, 1, 0, -1, -1, -1 }
+local DBYTE1 = { 4, 4, 5, 5, 6, 6, 7, 7 }
+local DODD1 = { false, true, false, true, false, true, false, true }
 local DIR = { [0] = 5, 4, 3, 6, nil, 2, 7, 0, 1 }     -- (mx + 1) * 3 + (my + 1) -> d
 
 local function hasBit(v, b) return floor(v / b) % 2 == 1 end
@@ -261,6 +265,12 @@ end
 local function check()
     counter = counter + 1
     if counter < cfg.checkEvery then return end
+    counter = 0
+    if now() - sliceStart > sliceBudget and inCoroutine() then coroutine.yield() end
+end
+
+-- immediate budget check after expensive native calls (LoadAddOn, zlib inflate)
+local function checkNow()
     counter = 0
     if now() - sliceStart > sliceBudget and inCoroutine() then coroutine.yield() end
 end
@@ -316,12 +326,18 @@ end
 --  Packs: registry, LoadOnDemand, coarse graph
 -------------------------------------------------------------------------------
 local packs = {}          -- map -> decoded pack state
-local loadTried = {}      -- map -> true once LoadAddOn was attempted
+local loadTried = {}      -- map -> true once LoadAddOn permanently failed or registered nothing
+WS._navRetained = WS._navRetained or setmetatable({}, { __mode = "k" })
+local retained = WS._navRetained   -- raw pack -> decoded P across E.Reset() / reload after p.coarse = true
+local PERMANENT_LOAD_FAIL = {
+    MISSING = true, DISABLED = true, INCOMPATIBLE = true, CORRUPT = true,
+    BANNED = true, DEP_MISSING = true, DEP_DISABLED = true, DEP_INCOMPATIBLE = true,
+}
 
 local function registered(map)
     local t = TransitNavPacks
     local p = type(t) == "table" and t[map] or nil
-    if type(p) == "table" and p.schema == 2 and type(p.coarse) == "table" and type(p.regions) == "table" then return p end
+    if type(p) == "table" and p.schema == 2 and (p.coarse == true or type(p.coarse) == "table") and type(p.regions) == "table" then return p end
     return nil
 end
 
@@ -347,6 +363,7 @@ end
 function E.Available(map)
     local p = registered(map)
     if p then return decoderReady(p.encoding) end
+    if type(InCombatLockdown) == "function" and InCombatLockdown() then return false end
     if not decoderReady("b64zlib") then return false end
     local name = E.packAddOns[map]
     if not name or loadTried[map] then return false end
@@ -462,10 +479,13 @@ local function buildPack(map, raw)
     local size = tonumber(raw.clusterSize)
     local want = tonumber(raw.cellSize)
     if not size or size <= 0 or not want or want <= 0 then return nil, "bad pack header" end
+    if type(raw.coarse) ~= "table" then return nil, "coarse layer did not decode" end
     local n = floor(size / want + 0.5)
     if n < 1 then n = 1 end
     local ps = decode(enc, raw.coarse.portals)
+    checkNow()
     local es = decode(enc, raw.coarse.edges)
+    checkNow()
     if not ps or not es then return nil, "coarse layer did not decode" end
     local ev = byte(es, 1)
     if byte(ps, 1) ~= 1 or ev ~= 2 then return nil, "coarse layer version" end
@@ -543,29 +563,46 @@ local function buildPack(map, raw)
                     P.eInter[ne] = inter
                 end
             end
+            check()
         end
     end
     np = #P.pCx
-    for key in pairs(P.cports) do
-        local list = P.cports[key]
-        indexCluster(P, key, nGuess(P, P.pCx[list[1]], P.pCy[list[1]], key))
+    local hint = type(raw.clusterN) == "table" and raw.clusterN or nil
+    for key, list in pairs(P.cports) do
+        local cx, cy = P.pCx[list[1]], P.pCy[list[1]]
+        local cn = hint and tonumber(hint[cx .. ":" .. cy]) or nil
+        if cn and cn >= 1 then
+            cn = floor(cn)
+            P.cOk[key] = true
+        else
+            cn = P.n
+            if hint then P.cOk[key] = true end
+        end
+        indexCluster(P, key, cn)
+        check()
     end
     local outDeg, inDeg = {}, {}
     for k = 1, np + 1 do outDeg[k] = 0; inDeg[k] = 0 end
     for e = 1, ne do
         outDeg[P.eFrom[e]] = outDeg[P.eFrom[e]] + 1
         inDeg[P.eTo[e]] = inDeg[P.eTo[e]] + 1
+        check()
     end
     -- compressed sparse rows, forward (by from) and reverse (by to)
     local fs, rs = P.fStart, P.rStart
     fs[1], rs[1] = 1, 1
-    for k = 1, np do fs[k + 1] = fs[k] + outDeg[k]; rs[k + 1] = rs[k] + inDeg[k] end
+    for k = 1, np do
+        fs[k + 1] = fs[k] + outDeg[k]
+        rs[k + 1] = rs[k] + inDeg[k]
+        check()
+    end
     local fFill, rFill = {}, {}
     for k = 1, np do fFill[k] = fs[k]; rFill[k] = rs[k] end
     for e = 1, ne do
         local f, t = P.eFrom[e], P.eTo[e]
         P.fList[fFill[f]] = e; fFill[f] = fFill[f] + 1
         P.rList[rFill[t]] = e; rFill[t] = rFill[t] + 1
+        check()
     end
     P.np, P.ne = np, ne
     return P
@@ -578,21 +615,39 @@ local function ensurePack(map)
     if not p then
         local name = E.packAddOns[map]
         if name and not loadTried[map] then
-            loadTried[map] = true
+            if type(InCombatLockdown) == "function" and InCombatLockdown() then
+                return nil, "deferred during combat"
+            end
             local load = (C_AddOns and C_AddOns.LoadAddOn) or LoadAddOn
-            if load then pcall(load, name) end
-            p = registered(map)
+            if not load then
+                loadTried[map] = true
+            else
+                local ok, loaded, reason = pcall(load, name)
+                checkNow()
+                p = registered(map)
+                if not p and ((ok and loaded) or (type(reason) == "string" and PERMANENT_LOAD_FAIL[reason])) then
+                    loadTried[map] = true
+                end
+            end
         end
         if not p then return nil, "no nav pack for map " .. tostring(map) end
     end
     local P = packs[map]
     if P and P.raw == p then return P end
     if not decoderReady(p.encoding or "b64zlib") then return nil, "C_EncodingUtil unavailable" end
-    local err
-    P, err = buildPack(map, p)
-    if not P then return nil, err end
+    if p.coarse == true and retained[p] then
+        P = retained[p]
+        P.map = map
+        P.live, P.none, P.prof, P.nprof, P.lastKey, P.lastR = {}, {}, {}, 0, nil, nil
+    else
+        local err
+        P, err = buildPack(map, p)
+        if not P then return nil, err end
+    end
     if packs[map] then E.ClearCache(map) end
     packs[map] = P
+    retained[p] = P
+    p.coarse = true
     stats.packBuilds = stats.packBuilds + 1
     return P
 end
@@ -755,7 +810,7 @@ local function getRegion(P, cx, cy)
     local base = 9 + n * n * 4
     if n < 1 or #s < base - 1 + u24(s, 5) * 8 then P.none[key] = true; return nil end
     stats.decodes = stats.decodes + 1
-    if not P.cOk[key] then
+    if not P.cOk[key] or P.cN[key] ~= n then
         P.cOk[key] = true
         if P.cN[key] ~= n then indexCluster(P, key, n) end
     end
@@ -767,6 +822,7 @@ local function getRegion(P, cx, cy)
     cacheCount = cacheCount + 1
     if cacheCount > stats.peak then stats.peak = cacheCount end
     P.lastKey, P.lastR = key, r
+    checkNow()
     return r
 end
 
@@ -825,6 +881,7 @@ local function snap(P, pt)
         for di = -rad, rad do
             for dj = -rad, rad do
                 if abs(di) == rad or abs(dj) == rad then
+                    check()
                     local gi, gj = gi0 + di, gj0 + dj
                     local cx, cy = floor(gi / n), floor(gj / n)
                     local r = getRegion(P, cx, cy)
@@ -865,7 +922,9 @@ end
 --  ever runs its head job, and a parked background search keeps its bundle while
 --  a foreground search runs on the other one.
 -------------------------------------------------------------------------------
-local function newScratch() return { g = 0, st = {}, dist = {}, yd = {}, par = {}, via = {}, h = heapNew() } end
+local function newScratch()
+    return { g = 0, runs = 0, st = {}, dist = {}, yd = {}, par = {}, via = {}, cidOf = {}, ml = {}, mlKeys = {}, mlN = 0, mlTop = 0, h = heapNew() }
+end
 local scratch = {}       -- lane -> { set1, set2, set3 }
 
 local function scratchFor(lane)
@@ -874,111 +933,229 @@ local function scratchFor(lane)
     return b
 end
 
--- cost to id in the set's last search, or nil when it was not reached
-local function reached(S, id)
-    local t = S.st[id]
-    if t and t >= S.g then return S.dist[id] end
-    return nil
+-- local id (c * 16 + l) -> 1-based contiguous cell-layer index (1..n*n for l == 0, n*n+1..M for l > 0) in scratch S, or nil
+local function sidxOf(S, r, lid)
+    if not lid then return nil end
+    local l = lid % 16
+    local c = (lid - l) * 0.0625
+    local n = r.n
+    if c < 0 or c >= n * n then return nil end
+    local co = 9 + c * 4
+    local cnt = byte(r.s, co + 3)
+    if l >= cnt then return nil end
+    if l == 0 then return c + 1 end
+    local idx = S.ml[lid]
+    if not idx then
+        idx = S.mlTop + 1
+        S.mlTop = idx
+        S.ml[lid] = idx
+        local mn = S.mlN + 1
+        S.mlN = mn
+        S.mlKeys[mn] = lid
+    end
+    return idx
 end
 
--- octile distance (cells) from local id to the goal cell (gi, gj), scaled to the cheapest cost
-local function octile(id, n, gi, gj, hcs)
-    local c = floor(id / 16)
-    local di, dj = abs(c % n - gi), abs(floor(c / n) - gj)
-    if di < dj then di, dj = dj, di end
-    return (di + DIAG * dj) * hcs
+-- cost to dense cell-layer index sidx in the set's last search, or nil when it was not reached
+local function reached(S, sidx)
+    if not sidx then return nil end
+    local t = S.st[sidx]
+    if t and t >= S.g then return S.dist[sidx] end
+    return nil
 end
 
 -------------------------------------------------------------------------------
 --  Fine search inside one cluster (A* with goalId, else Dijkstra until every
 --  id in `want` is settled). reverse = follow links backwards (costs to the seeds).
---  Results stay in scratch set S: reached(S, id) -> cost; S.yd, S.par (forward:
---  previous id; reverse: next id toward the seeds; false at a seed) and S.via
---  (off-mesh arc used for that parent step, else false) for ids it reached.
+--  Scratch arrays st, dist, yd, par, via, cidOf are indexed by dense 1-based
+--  cell-layer index sidx (c + 1 for ground layer l == 0, n*n + 1..M for l > 0)
+--  so Lua 5.1 stores them in contiguous array slots while keeping deduplicated
+--  span columns distinct; cidOf[sidx] = (j * n + i) * 16 + l recovers coordinates in O(1).
 -------------------------------------------------------------------------------
 local function fineSearch(S, P, cx, cy, seedId, seedCost, seedYards, reverse, goalId, want, wantCount, pf)
-    local go = S.g + 2
+    local lbyte, lsqrt = byte, sqrt
+    local lDX, lDY, lDB, lODD = DX1, DY1, DBYTE1, DODD1
+    local lDIAG, lDROP = DIAG, DROP_MIN
+    local go
+    if S.g >= 128 then
+        S.st, S.dist, S.yd, S.par, S.via, S.cidOf, S.ml, S.mlKeys = {}, {}, {}, {}, {}, {}, {}, {}
+        S.mlN = 0
+        go = 2
+    else
+        local ml0, mlk0 = S.ml, S.mlKeys
+        for k = 1, S.mlN do ml0[mlk0[k]] = nil end
+        S.mlN = 0
+        go = S.g + 2
+    end
     S.g = go
+    S.runs = S.runs + 1
     local gc = go + 1
-    local st, dist, yd, par, via, h = S.st, S.dist, S.yd, S.par, S.via, S.h
+    local st, dist, yd, par, via, cidOf, ml, mlKeys, h = S.st, S.dist, S.yd, S.par, S.via, S.cidOf, S.ml, S.mlKeys, S.h
     h.size = 0
     local r = getRegion(P, cx, cy)
-    if not r then return S end
+    if not r then return S, nil end
     local s, n, base, cs = r.s, r.n, r.base, r.cs
+    S.mlTop = n * n
+    local nm1 = n - 1
+    local dcol = { 1, n + 1, n, n - 1, -1, -n - 1, -n, -n + 1 }
     local csD = cs * SQRT2
     local hcs = cs * pf.hmul
     local mul, cmul, ind, dl, dp = pf.mul, pf.cmul, pf.ind, pf.dl, pf.dp
     local noDrops, maxDown = pf.noDrops, -P.maxDown
+    local flatOk = not (noDrops and maxDown >= 0)
     local key = clusterKey(cx, cy)
     local omT = reverse and P.omIn[key] or P.omOut[key]
     local aOther = reverse and P.aFrom or P.aTo
     local aCost, aYd, aKind, pKey, pLid = P.aCost, P.aYd, P.aKind, P.pKey, P.pLid
     local push, pop = heapPush, heapPop
-    local gi, gj
+    local goalSidx, gi, gj
     if goalId then
-        local c = floor(goalId / 16)
-        gi = c % n; gj = floor(c / n)
+        goalSidx = sidxOf(S, r, goalId)
+        if not goalSidx then return S, r end
+        local gcCol = (goalId - goalId % 16) * 0.0625
+        gi = gcCol % n; gj = (gcCol - gi) / n
     end
-    for k = 1, #seedId do
-        local id, c = seedId[k], seedCost[k]
-        if st[id] ~= go or c < dist[id] then
-            st[id] = go; dist[id] = c; yd[id] = seedYards[k]; par[id] = false; via[id] = false
-            push(h, c + (goalId and octile(id, n, gi, gj, hcs) or 0), id)
+    local wantSidx, wCnt
+    if want and wantCount and wantCount > 0 then
+        wantSidx, wCnt = {}, 0
+        for lid in pairs(want) do
+            local ws = sidxOf(S, r, lid)
+            if ws and not wantSidx[ws] then
+                wantSidx[ws] = true
+                wCnt = wCnt + 1
+            end
         end
     end
+    for k = 1, #seedId do
+        local lid, c = seedId[k], seedCost[k]
+        local sidx = sidxOf(S, r, lid)
+        if sidx and (st[sidx] ~= go or c < dist[sidx]) then
+            st[sidx] = go; dist[sidx] = c; yd[sidx] = seedYards[k]
+            par[sidx] = false; via[sidx] = false; cidOf[sidx] = lid
+            local hval = 0
+            if goalSidx then
+                local col = (lid - lid % 16) * 0.0625
+                local si = col % n
+                local di, dj = si - gi, (col - si) / n - gj
+                if di < 0 then di = -di end
+                if dj < 0 then dj = -dj end
+                if di < dj then di, dj = dj, di end
+                hval = (di + lDIAG * dj) * hcs
+            end
+            push(h, c + hval, sidx)
+        end
+    end
+    local mlTop, mlN = S.mlTop, S.mlN
+    local nbs = { 0, 0, 0, 0, 0, 0, 0, 0 }
+    local checkStep = cfg.checkEvery
+    local rem = checkStep
     local settled = 0
     while h.size > 0 do
-        local _, id = pop(h)
-        if st[id] ~= gc then
-            st[id] = gc
-            check()
-            if id == goalId then break end
-            if want and want[id] then
-                settled = settled + 1
-                if settled >= wantCount then break end
+        local _, sidx = pop(h)
+        if st[sidx] ~= gc then
+            st[sidx] = gc
+            rem = rem - 1
+            if rem <= 0 then
+                counter = 0
+                if now() - sliceStart > sliceBudget and inCoroutine() then coroutine.yield() end
+                checkStep = cfg.checkEvery
+                rem = checkStep
             end
-            local l = id % 16
-            local c = (id - l) / 16
+            if sidx == goalSidx then break end
+            if wantSidx and wantSidx[sidx] then
+                settled = settled + 1
+                if settled >= wCnt then break end
+            end
+            local cid = cidOf[sidx]
+            local l = cid % 16
+            local c = (cid - l) * 0.0625
             local i = c % n
             local j = (c - i) / n
-            local g, y = dist[id], yd[id]
+            local interior = i > 0 and i < nm1 and j > 0 and j < nm1
+            local g, y = dist[sidx], yd[sidx]
             local co = 9 + c * 4
-            local a, b, cc = byte(s, co, co + 2)
-            local o = base + (a + b * 256 + cc * 65536 + l) * 8
-            local z = i16(s, o) / 4
-            local surfA, flA = byte(s, o + 2, o + 3)
-            if surfA > 3 then surfA = 1 end
-            local clsA = surfA * 256 + flA
+            local a0, b0, c0 = lbyte(s, co, co + 2)
+            local o = base + (a0 + b0 * 256 + c0 * 65536 + l) * 8
             if not reverse then
-                for d = 0, 7 do
-                    local nb = nibble(s, o, d)
+                local zLo, zHi, surfA, flA, b01, b23, b45, b67 = lbyte(s, o, o + 7)
+                local zq = zLo + zHi * 256
+                if zq >= 32768 then zq = zq - 65536 end
+                local checkDp = false
+                if dp > 0 then
+                    if surfA > 3 then surfA = 1 end
+                    checkDp = not ind[surfA * 256 + flA]
+                end
+                local nb0 = b01 % 16; nbs[1] = nb0; nbs[2] = (b01 - nb0) * 0.0625
+                local nb2 = b23 % 16; nbs[3] = nb2; nbs[4] = (b23 - nb2) * 0.0625
+                local nb4 = b45 % 16; nbs[5] = nb4; nbs[6] = (b45 - nb4) * 0.0625
+                local nb6 = b67 % 16; nbs[7] = nb6; nbs[8] = (b67 - nb6) * 0.0625
+                for d = 1, 8 do
+                    local nb = nbs[d]
                     if nb > 0 then
-                        local ni, nj = i + DX[d], j + DY[d]
-                        if ni >= 0 and ni < n and nj >= 0 and nj < n then
-                            local nc = nj * n + ni
+                        local nc
+                        if interior then
+                            nc = c + dcol[d]
+                        else
+                            local ni, nj = i + lDX[d], j + lDY[d]
+                            if ni >= 0 and ni < n and nj >= 0 and nj < n then nc = nj * n + ni end
+                        end
+                        if nc then
                             local co2 = 9 + nc * 4
-                            local a2, b2, c2, cnt = byte(s, co2, co2 + 3)
+                            local a2, b2, c2, cnt = lbyte(s, co2, co2 + 3)
                             local nl = nb - 1
                             if nl < cnt then
-                                local o2 = base + (a2 + b2 * 256 + c2 * 65536 + nl) * 8
-                                local surf, fl = byte(s, o2 + 2, o2 + 3)
-                                if surf ~= 0 then
-                                    if surf > 3 then surf = 1 end
-                                    local cls = surf * 256 + fl
-                                    local nid = nc * 16 + nl
-                                    local sn = st[nid]
-                                    if sn ~= gc then
-                                        local hz = DODD[d] and csD or cs
-                                        local dz = i16(s, o2) / 4 - z
-                                        if not (noDrops and (dz < maxDown or (dl[cls] and dz < -DROP_MIN))) then
-                                            local len = sqrt(hz * hz + dz * dz)
-                                            local cost = len * mul[cls]
-                                            if dz > 0 then cost = cost + dz * cmul[cls] end
-                                            if dp > 0 and ind[cls] and not ind[clsA] then cost = cost + dp end
+                                local ncid = nc * 16 + nl
+                                local nsidx
+                                if nl == 0 then
+                                    nsidx = nc + 1
+                                else
+                                    nsidx = ml[ncid]
+                                    if not nsidx then
+                                        mlTop = mlTop + 1
+                                        nsidx = mlTop
+                                        ml[ncid] = nsidx
+                                        mlN = mlN + 1
+                                        mlKeys[mlN] = ncid
+                                    end
+                                end
+                                local sn = st[nsidx]
+                                if sn ~= gc then
+                                    local o2 = base + (a2 + b2 * 256 + c2 * 65536 + nl) * 8
+                                    local z2Lo, z2Hi, surf, fl = lbyte(s, o2, o2 + 3)
+                                    if surf ~= 0 then
+                                        if surf > 3 then surf = 1 end
+                                        local cls = surf * 256 + fl
+                                        local z2q = z2Lo + z2Hi * 256
+                                        if z2q >= 32768 then z2q = z2q - 65536 end
+                                        local hz = lODD[d] and csD or cs
+                                        local len, cost
+                                        if z2q == zq and flatOk then
+                                            len = hz
+                                            cost = hz * mul[cls]
+                                            if checkDp and ind[cls] then cost = cost + dp end
+                                        else
+                                            local dz = (z2q - zq) * 0.25
+                                            if not (noDrops and (dz < maxDown or (dl[cls] and dz < -lDROP))) then
+                                                len = lsqrt(hz * hz + dz * dz)
+                                                cost = len * mul[cls]
+                                                if dz > 0 then cost = cost + dz * cmul[cls] end
+                                                if checkDp and ind[cls] then cost = cost + dp end
+                                            end
+                                        end
+                                        if cost then
                                             local ng = g + cost
-                                            if sn ~= go or ng < dist[nid] then
-                                                st[nid] = go; dist[nid] = ng; yd[nid] = y + len; par[nid] = id; via[nid] = false
-                                                push(h, ng + (goalId and octile(nid, n, gi, gj, hcs) or 0), nid)
+                                            if sn ~= go or ng < dist[nsidx] then
+                                                st[nsidx] = go; dist[nsidx] = ng; yd[nsidx] = y + len
+                                                par[nsidx] = sidx; via[nsidx] = false; cidOf[nsidx] = ncid
+                                                local hval = 0
+                                                if goalSidx then
+                                                    local di, dj = (i + lDX[d]) - gi, (j + lDY[d]) - gj
+                                                    if di < 0 then di = -di end
+                                                    if dj < 0 then dj = -dj end
+                                                    if di < dj then di, dj = dj, di end
+                                                    hval = (di + lDIAG * dj) * hcs
+                                                end
+                                                push(h, ng + hval, nsidx)
                                             end
                                         end
                                     end
@@ -988,37 +1165,93 @@ local function fineSearch(S, P, cx, cy, seedId, seedCost, seedYards, reverse, go
                     end
                 end
             else
-                local m = mul[clsA]
-                local cm = cmul[clsA]
-                local dlB, indB = dl[clsA], ind[clsA]
-                for d = 0, 7 do
-                    local ui, uj = i - DX[d], j - DY[d]
-                    if ui >= 0 and ui < n and uj >= 0 and uj < n then
-                        local uc = uj * n + ui
+                local zLo, zHi, surfA, flA = lbyte(s, o, o + 3)
+                local zq = zLo + zHi * 256
+                if zq >= 32768 then zq = zq - 65536 end
+                if surfA > 3 then surfA = 1 end
+                local clsA = surfA * 256 + flA
+                local m, cm, dlB = mul[clsA], cmul[clsA], dl[clsA]
+                local checkDp = dp > 0 and ind[clsA]
+                local lp1 = l + 1
+                for d = 1, 8 do
+                    local uc
+                    if interior then
+                        uc = c - dcol[d]
+                    else
+                        local ui, uj = i - lDX[d], j - lDY[d]
+                        if ui >= 0 and ui < n and uj >= 0 and uj < n then uc = uj * n + ui end
+                    end
+                    if uc then
                         local co2 = 9 + uc * 4
-                        local a2, b2, c2, cnt = byte(s, co2, co2 + 3)
-                        local first = a2 + b2 * 256 + c2 * 65536
-                        for k = 0, cnt - 1 do
-                            local ou = base + (first + k) * 8
-                            local su, fu = byte(s, ou + 2, ou + 3)
-                            if su ~= 0 and nibble(s, ou, d) == l + 1 then
-                                local uid = uc * 16 + k
-                                local sn = st[uid]
+                        local a2, b2, c2, cnt = lbyte(s, co2, co2 + 3)
+                        if cnt > 0 then
+                            local first = a2 + b2 * 256 + c2 * 65536
+                            local baseDb, odd = base + lDB[d], lODD[d]
+                            local hz = odd and csD or cs
+                            for k = 0, cnt - 1 do
+                                local ucid = uc * 16 + k
+                                local usidx
+                                if k == 0 then
+                                    usidx = uc + 1
+                                else
+                                    usidx = ml[ucid]
+                                    if not usidx then
+                                        mlTop = mlTop + 1
+                                        usidx = mlTop
+                                        ml[ucid] = usidx
+                                        mlN = mlN + 1
+                                        mlKeys[mlN] = ucid
+                                    end
+                                end
+                                local sn = st[usidx]
                                 if sn ~= gc then
-                                    local hz = DODD[d] and csD or cs
-                                    local dz = z - i16(s, ou) / 4
-                                    if not (noDrops and (dz < maxDown or (dlB and dz < -DROP_MIN))) then
-                                        local len = sqrt(hz * hz + dz * dz)
-                                        local cost = len * m
-                                        if dz > 0 then cost = cost + dz * cm end
-                                        if dp > 0 and indB then
-                                            if su > 3 then su = 1 end
-                                            if not ind[su * 256 + fu] then cost = cost + dp end
-                                        end
-                                        local ng = g + cost
-                                        if sn ~= go or ng < dist[uid] then
-                                            st[uid] = go; dist[uid] = ng; yd[uid] = y + len; par[uid] = id; via[uid] = false
-                                            push(h, ng + (goalId and octile(uid, n, gi, gj, hcs) or 0), uid)
+                                    local fk8 = (first + k) * 8
+                                    local lb = lbyte(s, baseDb + fk8)
+                                    if lb > 0 then
+                                        local nb = odd and (lb - lb % 16) * 0.0625 or (lb % 16)
+                                        if nb == lp1 then
+                                            local ou = base + fk8
+                                            local zuLo, zuHi, su, fu = lbyte(s, ou, ou + 3)
+                                            if su ~= 0 then
+                                                local zuq = zuLo + zuHi * 256
+                                                if zuq >= 32768 then zuq = zuq - 65536 end
+                                                local len, cost
+                                                if zuq == zq and flatOk then
+                                                    len = hz
+                                                    cost = hz * m
+                                                    if checkDp then
+                                                        if su > 3 then su = 1 end
+                                                        if not ind[su * 256 + fu] then cost = cost + dp end
+                                                    end
+                                                else
+                                                    local dz = (zq - zuq) * 0.25
+                                                    if not (noDrops and (dz < maxDown or (dlB and dz < -lDROP))) then
+                                                        len = lsqrt(hz * hz + dz * dz)
+                                                        cost = len * m
+                                                        if dz > 0 then cost = cost + dz * cm end
+                                                        if checkDp then
+                                                            if su > 3 then su = 1 end
+                                                            if not ind[su * 256 + fu] then cost = cost + dp end
+                                                        end
+                                                    end
+                                                end
+                                                if cost then
+                                                    local ng = g + cost
+                                                    if sn ~= go or ng < dist[usidx] then
+                                                        st[usidx] = go; dist[usidx] = ng; yd[usidx] = y + len
+                                                        par[usidx] = sidx; via[usidx] = false; cidOf[usidx] = ucid
+                                                        local hval = 0
+                                                        if goalSidx then
+                                                            local di, dj = (i - lDX[d]) - gi, (j - lDY[d]) - gj
+                                                            if di < 0 then di = -di end
+                                                            if dj < 0 then dj = -dj end
+                                                            if di < dj then di, dj = dj, di end
+                                                            hval = (di + lDIAG * dj) * hcs
+                                                        end
+                                                        push(h, ng + hval, usidx)
+                                                    end
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -1028,27 +1261,44 @@ local function fineSearch(S, P, cx, cy, seedId, seedCost, seedYards, reverse, go
                 end
             end
             -- off-mesh links that stay inside this cluster (cross-cluster ones are coarse edges)
-            local arcs = omT and omT[id]
+            local arcs = omT and omT[cid]
             if arcs then
+                S.mlTop, S.mlN = mlTop, mlN
                 for q = 1, #arcs do
                     local arc = arcs[q]
                     local other = aOther[arc]
                     if pKey[other] == key and not (noDrops and aKind[arc] == 2) then
-                        local nid = pLid[other]
-                        local sn = st[nid]
-                        if sn ~= gc then
-                            local ng = g + aCost[arc]
-                            if sn ~= go or ng < dist[nid] then
-                                st[nid] = go; dist[nid] = ng; yd[nid] = y + aYd[arc]; par[nid] = id; via[nid] = arc
-                                push(h, ng + (goalId and octile(nid, n, gi, gj, hcs) or 0), nid)
+                        local ncid = pLid[other]
+                        local nsidx = sidxOf(S, r, ncid)
+                        if nsidx then
+                            local sn = st[nsidx]
+                            if sn ~= gc then
+                                local ng = g + aCost[arc]
+                                if sn ~= go or ng < dist[nsidx] then
+                                    st[nsidx] = go; dist[nsidx] = ng; yd[nsidx] = y + aYd[arc]
+                                    par[nsidx] = sidx; via[nsidx] = arc; cidOf[nsidx] = ncid
+                                    local hval = 0
+                                    if goalSidx then
+                                        local col = (ncid - ncid % 16) * 0.0625
+                                        local ni = col % n
+                                        local di, dj = ni - gi, (col - ni) / n - gj
+                                        if di < 0 then di = -di end
+                                        if dj < 0 then dj = -dj end
+                                        if di < dj then di, dj = dj, di end
+                                        hval = (di + lDIAG * dj) * hcs
+                                    end
+                                    push(h, ng + hval, nsidx)
+                                end
                             end
                         end
                     end
                 end
+                mlTop, mlN = S.mlTop, S.mlN
             end
         end
     end
-    return S
+    S.mlTop, S.mlN = mlTop, mlN
+    return S, r
 end
 
 -------------------------------------------------------------------------------
@@ -1392,18 +1642,33 @@ local function doFind(job)
     local want, cnt = {}, 0
     if sPorts then for _, p in ipairs(sPorts) do want[lidOf(P, p)] = true; cnt = cnt + 1 end end
     if same and not want[g.id] then want[g.id] = true; cnt = cnt + 1 end
-    fineSearch(SA, P, s.cx, s.cy, { s.id }, { 0 }, { 0 }, false, nil, want, cnt, pf)
-    local best = same and reached(SA, g.id) or nil
+    local sPortSidx, gSidxA = {}, nil
+    local best
+    do
+        local _, rA = fineSearch(SA, P, s.cx, s.cy, { s.id }, { 0 }, { 0 }, false, nil, want, cnt, pf)
+        if rA then
+            if same then gSidxA = sidxOf(SA, rA, g.id); best = reached(SA, gSidxA) end
+            if sPorts then
+                for _, p in ipairs(sPorts) do sPortSidx[p] = sidxOf(SA, rA, lidOf(P, p)) end
+            end
+        end
+    end
 
     -- goal cluster: from its portals to g
-    local goalCost = {}
+    local goalCost, gPortSidx = {}, {}
     if gPorts and sPorts then
         want, cnt = {}, 0
         for _, p in ipairs(gPorts) do want[lidOf(P, p)] = true; cnt = cnt + 1 end
-        fineSearch(SB, P, g.cx, g.cy, { g.id }, { 0 }, { 0 }, true, nil, want, cnt, pf)
-        for _, p in ipairs(gPorts) do
-            local c = reached(SB, lidOf(P, p))
-            if c then goalCost[p] = c end
+        local _, rB = fineSearch(SB, P, g.cx, g.cy, { g.id }, { 0 }, { 0 }, true, nil, want, cnt, pf)
+        if rB then
+            for _, p in ipairs(gPorts) do
+                local sidx = sidxOf(SB, rB, lidOf(P, p))
+                if sidx then
+                    gPortSidx[p] = sidx
+                    local c = reached(SB, sidx)
+                    if c then goalCost[p] = c end
+                end
+            end
         end
     end
 
@@ -1412,7 +1677,7 @@ local function doFind(job)
     if sPorts and gPorts then
         local seeds, seedC, seedY = {}, {}, {}
         for _, p in ipairs(sPorts) do
-            local c = reached(SA, lidOf(P, p))
+            local c = reached(SA, sPortSidx[p])
             if c then seeds[#seeds + 1] = p; seedC[#seeds] = c; seedY[#seeds] = 0 end
         end
         local gx, gy = P.ox + (g.cx * g.n + g.i + 0.5) * (P.size / g.n), P.oy + (g.cy * g.n + g.j + 0.5) * (P.size / g.n)
@@ -1424,8 +1689,11 @@ local function doFind(job)
     -- refine into cells
     local raw = rawNew()
     if not bestP then
-        local chain = chainBack(SA.par, g.id)
-        for k = 1, #chain do rawPush(raw, s.cx, s.cy, chain[k], SA.via[chain[k]]) end
+        local chain = chainBack(SA.par, gSidxA)
+        for k = 1, #chain do
+            local x = chain[k]
+            rawPush(raw, s.cx, s.cy, SA.cidOf[x], SA.via[x])
+        end
     else
         local ports = {}
         local p = bestP
@@ -1437,8 +1705,11 @@ local function doFind(job)
         local k, m = 1, #ports
         while k < m do ports[k], ports[m] = ports[m], ports[k]; k = k + 1; m = m - 1 end
         job.stats.portals = #ports
-        local chain = chainBack(SA.par, lidOf(P, ports[1]))
-        for q = 1, #chain do rawPush(raw, s.cx, s.cy, chain[q], SA.via[chain[q]]) end
+        local chain = chainBack(SA.par, sPortSidx[ports[1]])
+        for q = 1, #chain do
+            local x = chain[q]
+            rawPush(raw, s.cx, s.cy, SA.cidOf[x], SA.via[x])
+        end
         for q = 2, #ports do
             local a, b = ports[q - 1], ports[q]
             local e = parE[b]
@@ -1449,18 +1720,22 @@ local function doFind(job)
             else
                 if P.pKey[a] ~= P.pKey[b] then return nil, "nav pack inconsistent (intra edge across clusters)" end
                 local la, lb = lidOf(P, a), lidOf(P, b)
-                fineSearch(SC, P, P.pCx[a], P.pCy[a], { la }, { 0 }, { 0 }, false, lb, nil, 0, pf)
-                if reached(SC, lb) == nil then return nil, "nav pack inconsistent (intra edge has no path)" end
-                local seg = chainBack(SC.par, lb)
-                for t = 2, #seg do rawPush(raw, P.pCx[a], P.pCy[a], seg[t], SC.via[seg[t]]) end
+                local _, rC = fineSearch(SC, P, P.pCx[a], P.pCy[a], { la }, { 0 }, { 0 }, false, lb, nil, 0, pf)
+                local sb = rC and sidxOf(SC, rC, lb)
+                if reached(SC, sb) == nil then return nil, "nav pack inconsistent (intra edge has no path)" end
+                local seg = chainBack(SC.par, sb)
+                for t = 2, #seg do
+                    local x = seg[t]
+                    rawPush(raw, P.pCx[a], P.pCy[a], SC.cidOf[x], SC.via[x])
+                end
                 job.stats.clusters = job.stats.clusters + 1
             end
         end
-        local id, arcIn = lidOf(P, ports[#ports]), nil
-        while id do
-            rawPush(raw, g.cx, g.cy, id, arcIn)
-            arcIn = SB.via[id]
-            id = SB.par[id]
+        local sidx, arcIn = gPortSidx[ports[#ports]], nil
+        while sidx do
+            rawPush(raw, g.cx, g.cy, SB.cidOf[sidx], arcIn)
+            arcIn = SB.via[sidx]
+            sidx = SB.par[sidx]
         end
     end
     job.cells = raw.m
@@ -1488,6 +1763,7 @@ local function doFindMany(job)
     -- snap targets, group by cluster
     local groups, order = {}, {}
     for k = 1, #targets do
+        check()
         local t = snap(P, targets[k])
         if t then
             local gr = groups[t.key]
@@ -1503,12 +1779,16 @@ local function doFindMany(job)
     if sPorts then
         local want, cnt = {}, 0
         for _, p in ipairs(sPorts) do want[lidOf(P, p)] = true; cnt = cnt + 1 end
-        fineSearch(SA, P, s.cx, s.cy, { s.id }, { 0 }, { 0 }, rev, nil, want, cnt, pf)
         local seeds, seedC, seedY = {}, {}, {}
-        for _, p in ipairs(sPorts) do
-            local lid = lidOf(P, p)
-            local c = reached(SA, lid)
-            if c then seeds[#seeds + 1] = p; seedC[#seeds] = c; seedY[#seeds] = SA.yd[lid] end
+        do
+            local _, rA = fineSearch(SA, P, s.cx, s.cy, { s.id }, { 0 }, { 0 }, rev, nil, want, cnt, pf)
+            if rA then
+                for _, p in ipairs(sPorts) do
+                    local sidx = sidxOf(SA, rA, lidOf(P, p))
+                    local c = reached(SA, sidx)
+                    if c then seeds[#seeds + 1] = p; seedC[#seeds] = c; seedY[#seeds] = SA.yd[sidx] end
+                end
+            end
         end
         -- portal graph until every portal of every target cluster is settled
         local wantP, wc = {}, 0
@@ -1521,8 +1801,16 @@ local function doFindMany(job)
         end
     end
 
+    -- settle clusters still cached in P.live first to avoid double-zlib thrashing when #order > maxCachedRegions
+    local ordered, cold = {}, {}
+    for i = 1, #order do
+        local gr = order[i]
+        if P.live[gr.key] then ordered[#ordered + 1] = gr else cold[#cold + 1] = gr end
+    end
+    for i = 1, #cold do ordered[#ordered + 1] = cold[i] end
+
     -- each target cluster: from its portals (and the point itself when it is there)
-    for _, gr in ipairs(order) do
+    for _, gr in ipairs(ordered) do
         local ids, cst, yds = {}, {}, {}
         if gr.key == s.key then ids[1] = s.id; cst[1] = 0; yds[1] = 0 end
         local list = P.cports[gr.key]
@@ -1534,11 +1822,13 @@ local function doFindMany(job)
         if #ids > 0 then
             local want, cnt = {}, 0
             for _, id in ipairs(gr.ids) do if not want[id] then want[id] = true; cnt = cnt + 1 end end
-            fineSearch(ST, P, gr.cx, gr.cy, ids, cst, yds, rev, nil, want, cnt, pf)
-            for q = 1, #gr.idx do
-                local k, id = gr.idx[q], gr.ids[q]
-                local c = reached(ST, id)
-                if c then costs[k] = c; yards[k] = ST.yd[id] end
+            local _, rT = fineSearch(ST, P, gr.cx, gr.cy, ids, cst, yds, rev, nil, want, cnt, pf)
+            if rT then
+                for q = 1, #gr.idx do
+                    local k, sidx = gr.idx[q], sidxOf(ST, rT, gr.ids[q])
+                    local c = reached(ST, sidx)
+                    if c then costs[k] = c; yards[k] = ST.yd[sidx] end
+                end
             end
         end
     end
@@ -1622,9 +1912,30 @@ local function finish(job, a, b)
     end
 end
 
+local lastStepMs, lastStepFrame = 0, nil
+
+-- ms spent by E.Step() on the current frame (0 once GetTime() advances to a later frame)
+function E.LastStepMs()
+    if type(GetTime) == "function" and lastStepFrame ~= GetTime() then return 0 end
+    return lastStepMs
+end
+
 -- Runs queued searches for at most the slice budget. -> true while work remains.
 function E.Step(budgetMs)
-    sliceBudget = budgetMs or budget()
+    local b = budgetMs
+    if not b then
+        b = budget()
+        local J = WS.Jobs
+        if J and type(J.LastStepMs) == "function" and type(GetTime) == "function" then
+            local jSpent = J.LastStepMs()
+            if jSpent > 0 then
+                local minB = b < 0.25 and b or 0.25
+                b = b - jSpent
+                if b < minB then b = minB end
+            end
+        end
+    end
+    sliceBudget = b
     sliceStart = now()
     while nextJob() do
         local job = nextJob()
@@ -1640,15 +1951,18 @@ function E.Step(budgetMs)
             if not ok then
                 finish(job, nil, "error: " .. tostring(err))
             elseif coroutine.status(job.co) == "dead" then
-                local a, b = job._a, job._b
+                local a, bOut = job._a, job._b
                 job._a, job._b = nil, nil
-                if a then finish(job, a, b) else finish(job, nil, b or "no path") end
+                if a then finish(job, a, bOut) else finish(job, nil, bOut or "no path") end
             else
                 break                          -- yielded: slice spent
             end
         end
         if now() - sliceStart >= sliceBudget then break end
     end
+    local total = now() - sliceStart
+    lastStepMs = total > 0 and total or 0
+    lastStepFrame = type(GetTime) == "function" and GetTime() or nil
     local more = nextJob() ~= nil
     if driver and not more then driver:Hide() end
     return more
@@ -1719,7 +2033,7 @@ function E.Stats()
     local lanes, searches = 0, 0
     for _, b in pairs(scratch) do
         lanes = lanes + 1
-        for q = 1, #b do searches = searches + b[q].g / 2 end
+        for q = 1, #b do searches = searches + b[q].runs end
     end
     return {
         scratchLanes = lanes, scratchSearches = searches,
@@ -1734,9 +2048,16 @@ function E.Reset()
     for i = #fg, 1, -1 do E.Cancel(fg[i]) end
     for i = #bg, 1, -1 do E.Cancel(bg[i]) end
     E.ClearCache()
+    for _, P in pairs(packs) do
+        if type(P.raw) == "table" and P.raw.coarse == true then
+            P.prof, P.nprof = {}, 0
+            retained[P.raw] = P
+        end
+    end
     packs = {}
     loadTried = {}
     scratch = {}
     cacheCount = 0
+    lastStepMs, lastStepFrame = 0, nil
     for k in pairs(stats) do stats[k] = 0 end
 end

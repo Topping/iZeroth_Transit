@@ -60,7 +60,7 @@ function K.Hex(c) return string.format("|cff%02x%02x%02x", floor(c[1] * 255 + 0.
 
 -- m:ss, h:mm:ss (no leading zero): "1:52", "10:56", "1:02:03"
 function K.Dur(s)
-    s = floor(max(0, s or 0) + 0.5)
+    s = floor(max(0, WS.Num(s) or 0) + 0.5)
     local h, m, se = floor(s / 3600), floor((s % 3600) / 60), s % 60
     if h > 0 then return string.format("%d:%02d:%02d", h, m, se) end
     return string.format("%d:%02d", m, se)
@@ -114,11 +114,14 @@ function K.Text(parent, size, color, weight, opts)
     return fs
 end
 function K.Color(fs, c, a) fs:SetTextColor(c[1], c[2], c[3], a or 1) end
--- string width with a fallback for clients/mocks that return nothing
+-- string width with a fallback for clients/mocks that return nothing or secret values
 function K.TextWidth(fs, size)
     local ok, w = pcall(fs.GetStringWidth, fs)
-    if ok and type(w) == "number" and w > 0 then return w end
-    return #(fs:GetText() or "") * (size or 12) * 0.5
+    w = ok and WS.Num(w)
+    if w and w > 0 then return w end
+    local okT, txt = pcall(fs.GetText, fs)
+    local len = (okT and type(txt) == "string" and not WS.IsSecret(txt)) and #txt or 0
+    return len * (WS.Num(size) or 12) * 0.5
 end
 
 -------------------------------------------------------------------------------
@@ -317,6 +320,7 @@ local function report(err)
     if type(h) == "function" then pcall(h, err) end
 end
 driver:SetScript("OnUpdate", function()
+    if not driver:IsShown() then return end
     local t = nowT()
     local n = 0
     walking = true
@@ -373,8 +377,12 @@ function K.Place(frame, key, default)
     local p = key and uidb().pos and uidb().pos[key]
     local a = default
     if p and WS.Num(p.x) and WS.Num(p.y) then
-        local W, H = UIParent:GetWidth() or 1024, UIParent:GetHeight() or 768
-        local w, h = frame:GetWidth() or 0, frame:GetHeight() or 0
+        local okUW, uw = pcall(UIParent.GetWidth, UIParent)
+        local okUH, uh = pcall(UIParent.GetHeight, UIParent)
+        local okFW, fw = pcall(frame.GetWidth, frame)
+        local okFH, fh = pcall(frame.GetHeight, frame)
+        local W, H = (okUW and WS.Num(uw)) or 1024, (okUH and WS.Num(uh)) or 768
+        local w, h = (okFW and WS.Num(fw)) or 0, (okFH and WS.Num(fh)) or 0
         local x = min(max(p.x, 0), max(0, W - w))
         local y = max(min(p.y, 0), -max(0, H - h))
         a = { "TOPLEFT", UIParent, "TOPLEFT", K.Snap(x), K.Snap(y) }
@@ -386,9 +394,11 @@ function K.SavePos(frame, key)
     local okL, l = pcall(frame.GetLeft, frame)
     local okT, t = pcall(frame.GetTop, frame)
     if not (okL and okT and WS.Num(l) and WS.Num(t)) then return end
+    local okUH, uh = pcall(UIParent.GetHeight, UIParent)
+    local H = (okUH and WS.Num(uh)) or 768
     local s = uidb()
     s.pos = s.pos or {}
-    s.pos[key] = { x = l, y = t - (UIParent:GetHeight() or 768) }
+    s.pos[key] = { x = l, y = t - H }
     K.Place(frame, key, frame.__anchor)
 end
 function K.Draggable(frame, key, handle)
@@ -419,7 +429,8 @@ end
 function K.FadeOut(frame, done)
     if not frame:IsShown() then if done then done() end; return end
     frame.__closing = true
-    local from = K.TweenValue(frame, "intro") or WS.Num(frame:GetAlpha()) or 1
+    local okA, curA = pcall(frame.GetAlpha, frame)
+    local from = K.TweenValue(frame, "intro") or (okA and WS.Num(curA)) or 1
     K.Tween(frame, "intro", from, 0, K.MOTION.outDur, function(v) frame:SetAlpha(v) end, function()
         if frame.__closing then frame:Hide(); frame:SetAlpha(1); frame.__closing = nil end
         if done then done() end
@@ -590,8 +601,9 @@ function K.Ring(parent, size)
     r.frac = 0
     -- remaining and total seconds; frac = remaining / total
     function r:SetCountdown(remaining, total, label)
+        total = WS.Num(total)
         total = (total and total > 0) and total or 1
-        remaining = max(0, min(remaining or 0, total))
+        remaining = max(0, min(WS.Num(remaining) or 0, total))
         self.frac = remaining / total
         self.text:SetText(label or (remaining >= 60 and K.Dur(remaining) or tostring(floor(remaining + 0.5))))
         if self.cd then
@@ -693,7 +705,7 @@ local function minimapOffset(deg)
     local shape = "ROUND"
     if type(GetMinimapShape) == "function" then
         local ok, s = pcall(GetMinimapShape)
-        if ok and type(s) == "string" and MINIMAP_SHAPES[s] then shape = s end
+        if ok and type(s) == "string" and not WS.IsSecret(s) and MINIMAP_SHAPES[s] then shape = s end
     end
     local q = 1
     if x < 0 then q = q + 1 end

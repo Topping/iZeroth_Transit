@@ -19,14 +19,16 @@ WS.Friends = F
 
 local State = WS.State
 local Quiet, Num = WS.Quiet, WS.Num
-local floor = math.floor
+local floor, ceil, abs = math.floor, math.ceil, math.abs
 
 local PREFIX = "iZTransitLoc"
 local IN_TTL = 60          -- incoming request expires after 60 s
 local OUT_TTL = 30         -- outgoing request times out after 30 s
-local RATE_LIMIT = 15      -- minimum seconds between requests from the same sender
+local RATE_LIMIT = 15      -- minimum seconds between requests per sender / target
 local MAX_ZONE = 64
 local MAX_ID = 32          -- request ids are short ("<tenths>_<seq>"); longer ones are junk
+local MAX_MAP_ID = 1000000 -- finite integer map id ceiling
+local MAX_COORD = 50000    -- finite world coordinate bound (yards)
 local MAX_INCOMING = 8     -- pending incoming requests kept at once (oldest dropped)
 local MAX_LASTFROM = 64    -- rate-limit memory; stale entries are pruned before it grows past this
 local BURST_WINDOW, BURST_MAX = 10, 6   -- at most 6 new requests surface per 10 s, whoever sends them
@@ -36,8 +38,11 @@ local incoming = {}        -- array of { id, sender, short, faction, transport, 
 local outgoing = nil       -- { id, friend, state, message, at, expiresAt, dest }
 local lastFrom = {}        -- [senderKey] = GetTime()
 local lastFromN = 0
+local lastOut = {}         -- [targetKey] = GetTime()
+local lastOutN = 0
 local burst = { at = -1e9, n = 0 }
 local subs = {}
+local frame, acc = nil, 0
 
 local function now() return GetTime and GetTime() or 0 end
 local function cleanField(s, maxLen)
@@ -127,12 +132,36 @@ local function fromPendingFriend(transport, sender, bnetId)
     end
     return transport == "whisper" and sameWhisperName(sender, f.target or f.name)
 end
-local function pruneLastFrom(t)
-    local n = 0
-    for k, at in pairs(lastFrom) do
-        if t - at >= RATE_LIMIT or t < at then lastFrom[k] = nil else n = n + 1 end
+local function targetKeyOf(friend)
+    if type(friend) ~= "table" then return nil end
+    if friend.transport == "bnet" and friend.bnetId ~= nil then
+        return "bnet:" .. tostring(friend.bnetId)
     end
-    lastFromN = n
+    local nm = shortName(friend.target or friend.name or "")
+    if nm == "" then return nil end
+    return "w:" .. string.lower(nm)
+end
+local function pruneRateMap(tbl, window, t)
+    local n = 0
+    for k, at in pairs(tbl) do
+        if t - at >= window or t < at then tbl[k] = nil else n = n + 1 end
+    end
+    return n
+end
+local function pruneLastFrom(t)
+    lastFromN = pruneRateMap(lastFrom, RATE_LIMIT, t)
+end
+local function pruneLastOut(t)
+    lastOutN = pruneRateMap(lastOut, RATE_LIMIT, t)
+end
+local function syncDriver()
+    if not frame then return end
+    if #incoming > 0 or lastFromN > 0 or lastOutN > 0 or (outgoing ~= nil and (outgoing.state == "waiting" or outgoing.state == "cooldown")) then
+        frame:Show()
+    else
+        acc = 0
+        frame:Hide()
+    end
 end
 
 -------------------------------------------------------------------------------
@@ -157,12 +186,12 @@ end
 -------------------------------------------------------------------------------
 local function sendMsg(transport, target, bnetId, msg)
     if transport == "bnet" and bnetId and type(BNSendGameData) == "function" then
-        local ok = pcall(BNSendGameData, bnetId, PREFIX, msg)
-        return ok and true or false
+        local ok, res = pcall(BNSendGameData, bnetId, PREFIX, msg)
+        return ok and (res == nil or res == true or res == 0)
     end
     if target and target ~= "" and C_ChatInfo and type(C_ChatInfo.SendAddonMessage) == "function" then
-        local ok = pcall(C_ChatInfo.SendAddonMessage, PREFIX, msg, "WHISPER", target)
-        return ok and true or false
+        local ok, res = pcall(C_ChatInfo.SendAddonMessage, PREFIX, msg, "WHISPER", target)
+        return ok and (res == nil or res == true or res == 0)
     end
     return false
 end
@@ -263,18 +292,52 @@ function F.Request(friend)
         friend = matched or { key = "whisper:" .. nm, name = shortName(nm), display = shortName(nm), transport = "whisper", target = nm }
     end
     if type(friend) ~= "table" then return false, "invalid friend" end
-    seq = seq + 1
     local t = now()
+    local tKey = targetKeyOf(friend)
+    if not tKey then return false, "invalid friend" end
+    if outgoing and outgoing.state == "waiting" and targetKeyOf(outgoing.friend) == tKey then
+        syncDriver()
+        return false, "already waiting"
+    end
+    local prevOut = lastOut[tKey]
+    if prevOut and t >= prevOut and t - prevOut < RATE_LIMIT then
+        local wait = ceil(RATE_LIMIT - (t - prevOut))
+        if not (outgoing and outgoing.state == "waiting") then
+            outgoing = {
+                id = "",
+                friend = friend,
+                state = "cooldown",
+                message = "Please wait " .. tostring(wait) .. "s before asking " .. tostring(friend.name or "friend") .. " again",
+                at = t,
+                expiresAt = prevOut + RATE_LIMIT,
+            }
+            emit("outgoing", outgoing)
+        end
+        syncDriver()
+        return false, "cooldown"
+    end
+    seq = seq + 1
     local id = string.format("%d_%d", floor(t * 10), seq)
     local me = cleanField(playerName(), 48)
     local fac = cleanField(State.Faction() or "", 16)
     local ok = sendMsg(friend.transport, friend.target, friend.bnetId, "REQ|" .. id .. "|" .. me .. "|" .. fac)
     if not ok then
         outgoing = { id = id, friend = friend, state = "error", message = "Could not send request", at = t, expiresAt = t + 10 }
+        syncDriver()
         emit("outgoing", outgoing)
         return false, "send failed"
     end
+    if not lastOut[tKey] then
+        if lastOutN >= MAX_LASTFROM then pruneLastOut(t) end
+        if lastOutN < MAX_LASTFROM then
+            lastOutN = lastOutN + 1
+            lastOut[tKey] = t
+        end
+    else
+        lastOut[tKey] = t
+    end
     outgoing = { id = id, friend = friend, state = "waiting", message = "Waiting for " .. friend.name .. "…", at = t, expiresAt = t + OUT_TTL }
+    syncDriver()
     emit("outgoing", outgoing)
     return true, id
 end
@@ -282,6 +345,7 @@ end
 function F.CancelOutgoing()
     if not outgoing then return end
     outgoing = nil
+    syncDriver()
     emit("outgoing", nil)
 end
 
@@ -298,6 +362,7 @@ function F.Accept(id)
     else
         sendMsg(req.transport, req.target, req.bnetId, "INST|" .. req.id .. "|" .. currentInstance())
     end
+    syncDriver()
     emit("handled", req, "accept")
     return true
 end
@@ -307,6 +372,7 @@ function F.Decline(id)
     if not req then return false end
     table.remove(incoming, idx)
     sendMsg(req.transport, req.target, req.bnetId, "DENY|" .. req.id)
+    syncDriver()
     emit("handled", req, "decline")
     return true
 end
@@ -378,13 +444,18 @@ function F.OnMessage(prefix, msg, transport, sender, bnetId)
             expiresAt = t + IN_TTL,
         }
         table.insert(incoming, 1, req)
+        syncDriver()
         emit("request", req)
 
     elseif kind == "LOC" then
         if not (outgoing and outgoing.id == id and outgoing.state == "waiting") then return end
         if not fromPendingFriend(transport, sender, bnetId) then return end
-        local map, x, y = tonumber(p[3]), tonumber(p[4]), tonumber(p[5])
-        if not (map and x and y) then return end
+        local map = Num(tonumber(p[3]))
+        local x = Num(tonumber(p[4]))
+        local y = Num(tonumber(p[5]))
+        if not (map and x and y and map >= 0 and map <= MAX_MAP_ID and map % 1 == 0 and abs(x) <= MAX_COORD and abs(y) <= MAX_COORD) then
+            return
+        end
         local fac, zone = cleanField(p[6], 16), cleanField(p[7], MAX_ZONE)
         local name = outgoing.friend.name
         local dest = {
@@ -403,6 +474,7 @@ function F.OnMessage(prefix, msg, transport, sender, bnetId)
         outgoing.dest = dest
         outgoing.message = "Location received"
         local done = outgoing
+        syncDriver()
         emit("located", dest, done)
 
     elseif kind == "INST" then
@@ -413,6 +485,7 @@ function F.OnMessage(prefix, msg, transport, sender, bnetId)
         outgoing.state = "instance"
         outgoing.message = outgoing.friend.name .. " is inside " .. inst
         outgoing.expiresAt = t + 15
+        syncDriver()
         emit("instance", outgoing, inst)
 
     elseif kind == "DENY" then
@@ -421,6 +494,7 @@ function F.OnMessage(prefix, msg, transport, sender, bnetId)
         outgoing.state = "denied"
         outgoing.message = outgoing.friend.name .. " declined to share location"
         outgoing.expiresAt = t + 15
+        syncDriver()
         emit("denied", outgoing)
     end
 end
@@ -439,18 +513,23 @@ function F.Tick(t)
         end
     end
     if lastFromN > 0 then pruneLastFrom(t) end
+    if lastOutN > 0 then pruneLastOut(t) end
     if outgoing and outgoing.state == "waiting" and t >= outgoing.expiresAt then
         outgoing.state = "timeout"
         outgoing.message = "No response from " .. outgoing.friend.name .. " (busy or Transit not installed)"
         emit("timeout", outgoing)
+    elseif outgoing and outgoing.state == "cooldown" and t >= outgoing.expiresAt then
+        outgoing = nil
+        emit("outgoing", nil)
     end
+    syncDriver()
     return expired
 end
 
 -------------------------------------------------------------------------------
---  Events & Driver
+--  Events & Driver (OnUpdate sleeps while idle; OnEvent still fires when hidden)
 -------------------------------------------------------------------------------
-local frame = CreateFrame("Frame")
+frame = CreateFrame("Frame")
 local function reg(e) pcall(frame.RegisterEvent, frame, e) end
 reg("PLAYER_LOGIN")
 reg("CHAT_MSG_ADDON")
@@ -473,12 +552,17 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
     end
 end)
 
-local acc = 0
-frame:SetScript("OnUpdate", function(_, dt)
+frame:SetScript("OnUpdate", function(self, dt)
+    if not self:IsShown() then return end
     acc = acc + (dt or 0)
     if acc < 1 then return end
     acc = 0
-    F.Tick(now())
+    local ok, err = pcall(F.Tick, now())
+    if not ok and WS.failures and not WS.failures["Friends.Tick"] then
+        WS.failures["Friends.Tick"] = tostring(err)
+    end
 end)
+syncDriver()
 
+F.Driver = frame
 F.PREFIX = PREFIX

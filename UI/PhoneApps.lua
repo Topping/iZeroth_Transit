@@ -17,8 +17,13 @@ local WS = Transit or {}
 Transit = WS
 WS.PhoneApps = WS.PhoneApps or {}
 local SDK_MIN = 2
-local Z = (type(iZeroth) == "table" and (tonumber(iZeroth.SDK) or 0) >= SDK_MIN
-    and type(iZeroth.RegisterApp) == "function") and iZeroth or nil
+local Z
+if type(iZeroth) == "table" then
+    local okZ, validZ = pcall(function()
+        return (tonumber(iZeroth.SDK) or 0) >= SDK_MIN and type(iZeroth.RegisterApp) == "function"
+    end)
+    if okZ and validZ then Z = iZeroth end
+end
 local Ph = {}
 WS.Phone = Ph
 local K, Nav, State, Copy = WS.Kit, WS.Nav, WS.State, WS.Copy
@@ -47,13 +52,28 @@ end
 
 -- hosted: explicit forwarders, looked up on iZeroth at call time; a call iZeroth lacks is a no-op
 for k, v in pairs(PHONE_CONST) do
-    local zv = Z[k]
-    if type(v) == "number" then Ph[k] = tonumber(zv) or v else Ph[k] = (type(zv) == type(v)) and zv or v end
+    local okC, zv = pcall(function() return Z[k] end)
+    if not okC then zv = nil end
+    if type(v) == "number" then Ph[k] = WS.Num(tonumber(zv)) or v else Ph[k] = (type(zv) == type(v)) and zv or v end
 end
+local PHONE_BOOL = { ModeOn = true, IsShown = true }
 for _, name in ipairs(PHONE_API) do
+    local label = "Phone." .. name
+    local isBool = PHONE_BOOL[name]
     Ph[name] = function(...)
-        local f = Z[name]
-        if type(f) == "function" then return f(...) end
+        local okF, f = pcall(function() return Z[name] end)
+        if okF and type(f) == "function" then
+            local ok, a, b, c, d, e = WS.Quiet(label, f, ...)
+            if not ok then
+                if isBool then return false end
+                if name == "Rgb" then return { 1, 1, 1 } end
+                return nil
+            end
+            if isBool then return not WS.IsSecret(a) and a and true or false end
+            return a, b, c, d, e
+        end
+        if isBool then return false end
+        if name == "Rgb" then return { 1, 1, 1 } end
     end
 end
 function Ph.Available() return true end
@@ -84,6 +104,7 @@ Ph.RegisterApp({
     id = "transit", name = "Transit", glyph = "route", color = C.teal, ink = C.onTeal, order = 10,
     Build = function(page, body)
         local _, content = Ph.Scroller(body, 0, 0)
+        if type(content) ~= "table" then return end
         content.measure = transitHeight
         content.SetContentHeight(Ph.SH)
         transit.content = content

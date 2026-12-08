@@ -356,7 +356,7 @@ local function detectCooldownOptions(graph, baseCtx)
     local banModes = (bans and bans.modes) or {}
     local banKeys = (bans and bans.keys) or {}
     local hObj = baseCtx and baseCtx.hearth
-    local hasHearth = (hObj ~= nil) and (not banModes.hearth) and (not banKeys.hearth)
+    local hasHearth = (hObj ~= nil) and not hObj.astralOnly and ((hObj.readyAt or 0) < huge) and (not banModes.hearth) and (not banKeys.hearth)
 
     local side = baseCtx and R.SideOf(baseCtx.faction)
     local graphHasAstral = false

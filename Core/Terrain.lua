@@ -294,11 +294,20 @@ local function batch(map, point, targets, reverse, lane)
     if not pace or pace <= 0 then pace = 1 end
     local started
     b.open = b.open + 1
-    local ok, j = pcall(engine.FindMany, map, { x = point.x, y = point.y }, list, function(costs, _, job)
+    local ok, j = pcall(engine.FindMany, map, { x = point.x, y = point.y }, list, function(costs, reason, job)
         if b.dead then return end
         b.open = b.open - 1
         for i = #b.jobs, 1, -1 do if b.jobs[i] == job or b.jobs[i] == started then table.remove(b.jobs, i) end end
-        if type(costs) ~= "table" then return end          -- the search failed: leave the pairs unknown
+        if type(costs) ~= "table" then
+            if reason == "deferred during combat" then
+                for _, t in ipairs(list) do
+                    local k = tkey(t)
+                    if b.costs[k] == nil then b.asked[k] = nil end
+                end
+                if b.open == 0 and next(b.asked) == nil then evictBatch(key) end
+            end
+            return
+        end
         local yards = type(job) == "table" and job.yards or nil
         for i, t in ipairs(list) do
             local k = tkey(t)

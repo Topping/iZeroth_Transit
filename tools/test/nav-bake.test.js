@@ -67,6 +67,7 @@ function bakedPack(key, addon, map, step) {
       const t0 = Date.now();
       for (const f of pack.tocFiles().filter(f => f.endsWith('.lua'))) h.file(path.posix.join(addon, f));
       pack.loadMs = Date.now() - t0;
+      h.exec(`__rawCoarse = TransitNavPacks[${map}] and type(TransitNavPacks[${map}].coarse) == "table" and { portals = TransitNavPacks[${map}].coarse.portals, edges = TransitNavPacks[${map}].coarse.edges } or nil`);
       return (pack.h = h);
     },
     // { pts (array | null), n, c, yards, ms }
@@ -117,10 +118,10 @@ describe('Eastern Kingdoms (map 0): iZeroth_Transit_Nav_EK', () => {
     }
     const h = P.engine();
     const s = h.json(`(function()
-      local p = TransitNavPacks[0]; local n, bytes = 0, 0
+      local p = TransitNavPacks[0]; local c = type(p.coarse) == "table" and p.coarse or __rawCoarse; local n, bytes = 0, 0
       for _, v in pairs(p.regions) do n = n + 1; bytes = bytes + #v end
       return { schema = p.schema, map = p.map, enc = p.encoding, regions = n, regionB64 = bytes,
-        portalsB64 = #p.coarse.portals, edgesB64 = #p.coarse.edges, avail = Transit.NavEngine.Available(0) } end)()`);
+        portalsB64 = #c.portals, edgesB64 = #c.edges, avail = Transit.NavEngine.Available(0) } end)()`);
     assert.equal(s.schema, 2); assert.equal(s.map, 0); assert.equal(s.enc, 'b64zlib');
     assert.equal(s.avail, true);
     const cn = h.json('(function() local t = {} for _, v in pairs(TransitNavPacks[0].clusterN) do t[#t+1] = v end return t end)()');
@@ -134,8 +135,8 @@ describe('Eastern Kingdoms (map 0): iZeroth_Transit_Nav_EK', () => {
     assert.ok(JSON.stringify(om).includes('Undercity'), 'offmesh Undercity link');
     assert.ok(s.regions >= 150, 'regions ' + s.regions);
     const coarseB64 = s.portalsB64 + s.edgesB64;
-    const coarseRaw = Buffer.from(h.json('TransitNavPacks[0].coarse.portals') + '', 'base64').length +
-      Buffer.from(h.json('TransitNavPacks[0].coarse.edges') + '', 'base64').length;
+    const coarseRaw = Buffer.from(h.json('(type(TransitNavPacks[0].coarse) == "table" and TransitNavPacks[0].coarse or __rawCoarse).portals') + '', 'base64').length +
+      Buffer.from(h.json('(type(TransitNavPacks[0].coarse) == "table" and TransitNavPacks[0].coarse or __rawCoarse).edges') + '', 'base64').length;
     const total = P.folderBytes();
     R.sizes = { regions: s.regions, coarseB64, coarseDeflated: coarseRaw, regionB64: s.regionB64, packBytes: total };
     // budget is on the deflated coarse graph (same basis as nav-pack.test.js); base64 is only sanity-bounded
@@ -266,10 +267,10 @@ describe('Kalimdor (map 1): iZeroth_Transit_Nav_Kalimdor', () => {
     const toc = fs.readFileSync(P.toc, 'utf8');
     assert.ok(/LoadOnDemand:\s*1/.test(toc) && !/GPL/i.test(toc));
     const h = P.engine();
-    const s = h.json(`(function() local p = TransitNavPacks[1]; local n = 0; for _ in pairs(p.regions) do n = n + 1 end
+    const s = h.json(`(function() local p = TransitNavPacks[1]; local c = type(p.coarse) == "table" and p.coarse or __rawCoarse; local n = 0; for _ in pairs(p.regions) do n = n + 1 end
       local cn = 0; for _ in pairs(p.clusterN or {}) do cn = cn + 1 end
       local om = {}; for _, o in ipairs(p.offmesh or {}) do om[#om + 1] = o[#o] end
-      return { clusterN = cn, offmesh = om, schema = p.schema, map = p.map, enc = p.encoding, cs = p.cellSize, n = n, coarse = #p.coarse.portals + #p.coarse.edges,
+      return { clusterN = cn, offmesh = om, schema = p.schema, map = p.map, enc = p.encoding, cs = p.cellSize, n = n, coarse = #c.portals + #c.edges,
                avail = Transit.NavEngine.Available(1) } end)()`);
     assert.equal(s.schema, 2); assert.equal(s.map, 1); assert.equal(s.enc, 'b64zlib');
     assert.ok(s.n > 100, 'regions ' + s.n);
@@ -404,7 +405,7 @@ describe('Zephras Isle (map 2991): iZeroth_Transit_Nav_Zephras', () => {
       local n, fine = 0, 0
       for _, v in pairs(p.regions) do n = n + 1; fine = fine + #v end
       local coarse = 0
-      for _, v in pairs(p.coarse) do if type(v) == 'string' then coarse = coarse + #v end end
+      for _, v in pairs(type(p.coarse) == 'table' and p.coarse or __rawCoarse) do if type(v) == 'string' then coarse = coarse + #v end end
       local cn = 0; if type(p.clusterN) == 'table' then for _ in pairs(p.clusterN) do cn = cn + 1 end end
       return { clusterN = cn, schema = p.schema, map = p.map, enc = p.encoding, cs = p.cellSize, build = p.build, regions = n, fine = fine,
         coarse = coarse, avail = Transit.NavEngine.Available(${MAP}), none = Transit.NavEngine.Available(0) }

@@ -33,7 +33,7 @@ local num = WS.Num                 -- finite plain numbers only (Core/State.lua)
 local quiet = WS.Quiet
 
 -- Lazily resolve QuestieLoader._modules strictly read-only via rawget (zero writes).
-local function getModules()
+local function getModulesImpl()
     local L = rawget(_G, "QuestieLoader")
     if type(L) ~= "table" then return nil end
     local mods = rawget(L, "_modules")
@@ -46,13 +46,19 @@ local function getModules()
     return T, DB, Z
 end
 
+local function getModules()
+    local ok, T, DB, Z = pcall(getModulesImpl)
+    if not ok or not T then return nil end
+    return T, DB, Z
+end
+
 local function hasIds(t)
     if type(t) ~= "table" then return false end
     return next(t) ~= nil
 end
 
-local function idsForSpec(T, DB, spec, cls)
-    if not (T and spec) then return nil end
+local function idsForSpecImpl(T, DB, spec, cls)
+    if not (T and DB and spec) then return nil end
     if spec.kind == "object" and type(DB.QueryObjectSingle) ~= "function" then return nil end
     local ids
     if spec.class then
@@ -68,7 +74,14 @@ local function idsForSpec(T, DB, spec, cls)
     return nil
 end
 
-local function collectIdList(ids)
+local function idsForSpec(T, DB, spec, cls)
+    local ok, ids = pcall(idsForSpecImpl, T, DB, spec, cls)
+    if not ok then return nil end
+    return ids
+end
+
+local function collectIdListImpl(ids)
+    if type(ids) ~= "table" then return {} end
     local out = {}
     if #ids > 0 then
         for i = 1, #ids do
@@ -82,6 +95,12 @@ local function collectIdList(ids)
         table.sort(out)
     end
     return out
+end
+
+local function collectIdList(ids)
+    local ok, out = pcall(collectIdListImpl, ids)
+    if ok and type(out) == "table" then return out end
+    return {}
 end
 
 -- Cached C_Map.GetWorldPosFromMapPos corners per UiMapID.
@@ -124,7 +143,7 @@ local function inferHubFaction(map, x, y)
     if type(hubs) ~= "table" then return 3 end
     local hasA, hasH = false, false
     for _, h in ipairs(hubs) do
-        if h.map == map and hyp(x, y, h.x, h.y) <= HUB_FACTION_RADIUS then
+        if type(h) == "table" and h.map == map and num(h.x) and num(h.y) and hyp(x, y, h.x, h.y) <= HUB_FACTION_RADIUS then
             if h.faction == 1 or h.faction == 3 then hasA = true end
             if h.faction == 2 or h.faction == 3 then hasH = true end
             if hasA and hasH then return 3 end
@@ -156,54 +175,60 @@ end
 -- Questie scan runs once per session per key, names stay lazy (limit winners only).
 local spawnCache = setmetatable({}, { __mode = "k" })
 
+local function projectOneId(id, isObj, queryFn, Z, map, uiOf, list)
+    local fac, needInfer = 3, false
+    local okF, fr = pcall(queryFn, id, "friendlyToFaction")
+    if isObj then
+        if okF and type(fr) == "string" then
+            fac = parseFriendly(fr)
+        else
+            needInfer = true
+        end
+    else
+        fac = okF and parseFriendly(fr) or 0
+    end
+
+    if not (needInfer or fac ~= 0) then return end
+    local okS, spawns = pcall(queryFn, id, "spawns")
+    if not (okS and type(spawns) == "table") then return end
+
+    for area, pts in pairs(spawns) do
+        local ui = uiOf[area]
+        if ui == nil then
+            local okU, u = pcall(Z.GetUiMapIdByAreaId, Z, area)
+            ui = (okU and num(u)) or false
+            uiOf[area] = ui
+        end
+        local c = ui and mapCorners(ui)
+        if c and c.cont == map and type(pts) == "table" then
+            for _, p in ipairs(pts) do
+                if type(p) == "table" and num(p[1]) and num(p[2]) then
+                    local wx = num(c.x0 + p[2] / 100 * (c.x1 - c.x0))
+                    local wy = num(c.y0 + p[1] / 100 * (c.y1 - c.y0))
+                    if wx and wy then
+                        local sf = needInfer and inferHubFaction(map, wx, wy) or fac
+                        if sf ~= 0 then
+                            list[#list + 1] = { id = id, x = wx, y = wy, faction = sf }
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
 local function projectSpawns(spec, DB, Z, map, rawIds)
     local isObj = spec.kind == "object"
-    local queryFn = isObj and DB.QueryObjectSingle or DB.QueryNPCSingle
+    local okQ, queryFn = pcall(function() return isObj and DB.QueryObjectSingle or DB.QueryNPCSingle end)
+    if not okQ or type(queryFn) ~= "function" then return {} end
     local ids = collectIdList(rawIds)
     local HP = WS.Heap
     local t0 = (HP and type(HP.Clock) == "function") and HP.Clock() or 0
     local list, uiOf = {}, {}
 
     for i = 1, #ids do
-        local id = ids[i]
-        local fac, needInfer = 3, false
-        local okF, fr = pcall(queryFn, id, "friendlyToFaction")
-        if isObj then
-            if okF and type(fr) == "string" then
-                fac = parseFriendly(fr)
-            else
-                needInfer = true
-            end
-        else
-            fac = okF and parseFriendly(fr) or 0
-        end
-
-        if needInfer or fac ~= 0 then
-            local okS, spawns = pcall(queryFn, id, "spawns")
-            if okS and type(spawns) == "table" then
-                for area, pts in pairs(spawns) do
-                    local ui = uiOf[area]
-                    if ui == nil then
-                        local okU, u = pcall(Z.GetUiMapIdByAreaId, Z, area)
-                        ui = (okU and num(u)) or false
-                        uiOf[area] = ui
-                    end
-                    local c = ui and mapCorners(ui)
-                    if c and c.cont == map and type(pts) == "table" then
-                        for _, p in ipairs(pts) do
-                            if type(p) == "table" and num(p[1]) and num(p[2]) then
-                                local wx = c.x0 + p[2] / 100 * (c.x1 - c.x0)
-                                local wy = c.y0 + p[1] / 100 * (c.y1 - c.y0)
-                                local sf = needInfer and inferHubFaction(map, wx, wy) or fac
-                                if sf ~= 0 then
-                                    list[#list + 1] = { id = id, x = wx, y = wy, faction = sf }
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+        -- Per-ID projection runs under pcall BEFORE yielding (Lua 5.1 forbids yielding across pcall).
+        pcall(projectOneId, ids[i], isObj, queryFn, Z, map, uiOf, list)
 
         if i % YIELD_EVERY == 0 and HP and type(HP.CanYield) == "function" and HP.CanYield() then
             HP.Slice(t0)
@@ -226,21 +251,18 @@ local function cachedSpawns(spec, catKey, T, DB, Z, map, cls)
     return list
 end
 
-local function findNearest(catKey, map, px, py, side, cls, limit)
-    local spec = SPEC_BY_KEY[catKey]
-    if not spec then return {} end
-    local T, DB, Z = getModules()
-    if not T then return {} end
-    local spawns = cachedSpawns(spec, catKey, T, DB, Z, map, cls)
-    if not spawns then return {} end
-
+local function selectNearest(spec, DB, spawns, map, px, py, side, limit, catKey)
     local isObj = spec.kind == "object"
     local queryFn = isObj and DB.QueryObjectSingle or DB.QueryNPCSingle
+    if type(queryFn) ~= "function" then return {} end
     local list = {}
     for i = 1, #spawns do
         local sp = spawns[i]
-        if factionMatches(sp.faction, side) then
-            list[#list + 1] = { id = sp.id, x = sp.x, y = sp.y, faction = sp.faction, d = hyp(px, py, sp.x, sp.y) }
+        if factionMatches(sp.faction, side) and num(sp.x) and num(sp.y) then
+            local d = num(hyp(px, py, sp.x, sp.y))
+            if d then
+                list[#list + 1] = { id = sp.id, x = sp.x, y = sp.y, faction = sp.faction, d = d }
+            end
         end
     end
 
@@ -269,7 +291,7 @@ local function findNearest(catKey, map, px, py, side, cls, limit)
             local nm = nameCache[c.id]
             if nm == nil then
                 local okN, raw = pcall(queryFn, c.id, "name")
-                nm = (okN and type(raw) == "string" and raw ~= "") and raw or spec.fallback
+                nm = (okN and type(raw) == "string" and not WS.IsSecret(raw) and raw ~= "") and raw or spec.fallback
                 nameCache[c.id] = nm
             end
             local key = isObj
@@ -288,6 +310,19 @@ local function findNearest(catKey, map, px, py, side, cls, limit)
         end
     end
     return out
+end
+
+local function findNearest(catKey, map, px, py, side, cls, limit)
+    local spec = SPEC_BY_KEY[catKey]
+    if not spec or not (num(map) and num(px) and num(py)) then return {} end
+    local T, DB, Z = getModules()
+    if not T then return {} end
+    local spawns = cachedSpawns(spec, catKey, T, DB, Z, map, cls)
+    if not spawns then return {} end
+
+    local ok, out = pcall(selectNearest, spec, DB, spawns, map, px, py, side, limit, catKey)
+    if ok and type(out) == "table" then return out end
+    return {}
 end
 
 local provider = {

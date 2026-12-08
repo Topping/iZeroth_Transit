@@ -22,21 +22,24 @@ local CS = {}
 WS.ClockSync = CS
 
 local State = WS.State
-local floor, huge = math.floor, math.huge
+local floor, max, huge = math.floor, math.max, math.huge
 
 -------------------------------------------------------------------------------
 --  Constants
 -------------------------------------------------------------------------------
 local PREFIX = "iZTransit"
 local MAX_MSG_LEN = 250
+local MAX_ROUTE_KEY = 16           -- maximum valid routeKey byte length
 local COOLDOWN_GROUP = 60          -- seconds per route for PARTY/RAID/INSTANCE_CHAT
 local COOLDOWN_GUILD = 60          -- seconds per route for GUILD
 local COOLDOWN_DOCK = 300          -- seconds per route for dock YELL
 local QUERY_COOLDOWN = 60          -- seconds per scope for outbound Q1 queries
 local JITTER_MIN = 1.0             -- seconds minimum query reply jitter
 local JITTER_MAX = 5.0             -- seconds maximum query reply jitter
-local MAX_DEFERRED = 32            -- bounded combat-deferral queue size
+local MAX_DEFERRED = 32            -- bounded combat-deferral / pacing queue size
 local TICK_INTERVAL = 0.25         -- seconds between OnUpdate flushes
+local OUT_BURST = 6                -- immediate outbound token-bucket burst allowance
+local OUT_RATE = 4.0               -- outbound token refill rate (messages / second)
 
 local INBOUND_GAP = 30             -- seconds between accepted readings per sender and route
 local INBOUND_KEEP = 256           -- throttle entries kept before old ones are pruned
@@ -56,6 +59,8 @@ local deferred = {}                -- ordered queue of deferred sends while in c
 local deferredKeys = {}            -- [dedupeKey] = index/entry
 local lastInbound = {}             -- [sender .. ":" .. routeKey] = monoTime of the last accepted reading
 local inboundCount = 0
+local outTokens = OUT_BURST
+local outLastAt = nil
 local ticker                       -- WS.Every handle (asleep while nothing is queued)
 
 -------------------------------------------------------------------------------
@@ -74,6 +79,28 @@ end
 
 local function shareEnabled()
     return State.DB().clockShare ~= false
+end
+
+local function validRouteKey(routeKey)
+    if type(routeKey) ~= "string" or routeKey == "" or #routeKey > MAX_ROUTE_KEY then return false end
+    local Clk = WS.Clock
+    if Clk and type(Clk.HasRoute) == "function" and not Clk.HasRoute(routeKey) then return false end
+    return true
+end
+
+local function refillTokens(t)
+    if outLastAt == nil then
+        outTokens = OUT_BURST
+        outLastAt = t
+        return
+    end
+    if t > outLastAt then
+        outTokens = outTokens + (t - outLastAt) * OUT_RATE
+        if outTokens > OUT_BURST then outTokens = OUT_BURST end
+        outLastAt = t
+    elseif t < outLastAt then
+        outLastAt = t
+    end
 end
 
 -- the tick runs only while a reply or a combat-deferred send waits
@@ -237,7 +264,7 @@ end
 -- onReading(routeKey, epoch, acc, observedAt, src, sender, srcChar) for every adapter:
 -- srcChar is the sender's own source (wire char, see Clock.MinAcc) and sets the accuracy floor
 local function handleInboundReading(routeKey, epoch, acc, observedAt, src, sender, srcChar)
-    if type(routeKey) ~= "string" or routeKey == "" then return end
+    if not validRouteKey(routeKey) then return end
     local ep = num(epoch)
     local a = num(acc)
     local at = num(observedAt)
@@ -282,15 +309,17 @@ local function handleInboundQuery(routeKeys, channelOrScope, _sender)
 
     local t = monoNow()
     local cd = cooldownForScope(scope)
+    local seen = {}
 
     for i = 1, #routeKeys do
         local key = routeKeys[i]
-        local reading = getLocalReading(key)
-        if reading then
+        if validRouteKey(key) and not seen[key] then
+            seen[key] = true
             local cKey = scope .. ":" .. key
             local prev = lastSent[cKey]
-            if not prev or (t - prev) >= cd then
-                if not pendingReplies[cKey] then
+            if (not prev or (t - prev) >= cd) and not pendingReplies[cKey] then
+                local reading = getLocalReading(key)
+                if reading then
                     local jitter = JITTER_MIN + math.random() * (JITTER_MAX - JITTER_MIN)
                     pendingReplies[cKey] = {
                         routeKey = key,
@@ -308,6 +337,8 @@ end
 -------------------------------------------------------------------------------
 --  Outbound dispatch (strict mode == "rw" enforcement + combat deferral)
 -------------------------------------------------------------------------------
+local sendAttempted = false
+
 local function dispatchBroadcastNow(routeKey, reading, scope, t)
     local cKey = scope .. ":" .. routeKey
     local cd = cooldownForScope(scope)
@@ -315,6 +346,7 @@ local function dispatchBroadcastNow(routeKey, reading, scope, t)
     if prev and (t - prev) < cd then return false end
 
     local sent = false
+    sendAttempted = false
     for i = 1, #adapters do
         local a = adapters[i]
         -- STRICT Contract 2C enforcement: mode == "ro" NEVER receives Broadcast calls
@@ -324,7 +356,10 @@ local function dispatchBroadcastNow(routeKey, reading, scope, t)
         end
     end
     if sent then
+        outTokens = max(0, outTokens - 1)
         lastSent[cKey] = t
+    elseif sendAttempted then
+        outTokens = max(0, outTokens - 1)
     end
     return sent
 end
@@ -334,6 +369,7 @@ local function dispatchQueryNow(routeKeys, scope, t)
     if prev and (t - prev) < QUERY_COOLDOWN then return false end
 
     local sent = false
+    sendAttempted = false
     for i = 1, #adapters do
         local a = adapters[i]
         -- STRICT Contract 2C enforcement: mode == "ro" NEVER receives Query calls
@@ -343,7 +379,10 @@ local function dispatchQueryNow(routeKeys, scope, t)
         end
     end
     if sent then
+        outTokens = max(0, outTokens - 1)
         lastQuery[scope] = t
+    elseif sendAttempted then
+        outTokens = max(0, outTokens - 1)
     end
     return sent
 end
@@ -374,7 +413,8 @@ function CS.Broadcast(routeKey, reading, scope)
     local prev = lastSent[cKey]
     if prev and (t - prev) < cooldownForScope(s) then return false end
 
-    if inCombat() then
+    refillTokens(t)
+    if inCombat() or outTokens < 1 then
         enqueueDeferred({
             kind = "broadcast",
             dedupe = "B:" .. cKey,
@@ -397,7 +437,8 @@ function CS.Query(routeKeys, scope)
     local prev = lastQuery[s]
     if prev and (t - prev) < QUERY_COOLDOWN then return false end
 
-    if inCombat() then
+    refillTokens(t)
+    if inCombat() or outTokens < 1 then
         enqueueDeferred({
             kind = "query",
             dedupe = "Q:" .. s,
@@ -441,23 +482,37 @@ function CS.Tick(now)
     if inCombat() then return end
 
     local t = num(now) or monoNow()
+    refillTokens(t)
 
-    -- Flush combat-deferred sends
-    if #deferred > 0 then
-        local queue = deferred
-        deferred = {}
-        deferredKeys = {}
-        for i = 1, #queue do
-            local item = queue[i]
-            if item.kind == "broadcast" then
+    -- Flush combat-deferred / burst-paced sends up to available token budget
+    while #deferred > 0 do
+        local item = deferred[1]
+        if item.kind == "broadcast" then
+            local cKey = item.scope .. ":" .. item.routeKey
+            local prev = lastSent[cKey]
+            local suppressed = prev and (t - prev) < cooldownForScope(item.scope)
+            if not suppressed and outTokens < 1 then break end
+            table.remove(deferred, 1)
+            deferredKeys[item.dedupe] = nil
+            if not suppressed then
                 dispatchBroadcastNow(item.routeKey, item.reading, item.scope, t)
-            elseif item.kind == "query" then
+            end
+        elseif item.kind == "query" then
+            local prev = lastQuery[item.scope]
+            local suppressed = prev and (t - prev) < QUERY_COOLDOWN
+            if not suppressed and outTokens < 1 then break end
+            table.remove(deferred, 1)
+            deferredKeys[item.dedupe] = nil
+            if not suppressed then
                 dispatchQueryNow(item.routeKeys, item.scope, t)
             end
+        else
+            table.remove(deferred, 1)
+            if item.dedupe then deferredKeys[item.dedupe] = nil end
         end
     end
 
-    -- Flush due jittered query replies
+    -- Flush due jittered query replies up to available token budget
     local dueKeys = {}
     for pKey, p in pairs(pendingReplies) do
         if t >= p.dueAt then
@@ -469,10 +524,17 @@ function CS.Tick(now)
         local pKey = dueKeys[i]
         local p = pendingReplies[pKey]
         if p then
-            pendingReplies[pKey] = nil
-            local fresh = getLocalReading(p.routeKey) or p.reading
-            if fresh then
-                dispatchBroadcastNow(p.routeKey, fresh, p.scope, t)
+            local cKey = p.scope .. ":" .. p.routeKey
+            local prev = lastSent[cKey]
+            if prev and (t - prev) < cooldownForScope(p.scope) then
+                pendingReplies[pKey] = nil
+            else
+                if outTokens < 1 then break end
+                pendingReplies[pKey] = nil
+                local fresh = getLocalReading(p.routeKey) or p.reading
+                if fresh then
+                    dispatchBroadcastNow(p.routeKey, fresh, p.scope, t)
+                end
             end
         end
     end
@@ -555,6 +617,8 @@ function CS.ResetState()
     deferredKeys = {}
     lastInbound = {}
     inboundCount = 0
+    outTokens = OUT_BURST
+    outLastAt = nil
     syncTicker()
 end
 
@@ -582,6 +646,20 @@ local function registerIzPrefix()
         if ok then izRegistered = true end
     end
     return izRegistered
+end
+
+-- Treat nil / true / 0 (Enum.SendAddonMessageResult.Success) as sent; false or non-zero
+-- error codes (e.g. 3 = AddonMessageThrottle, 8 = ChannelThrottle) return false so lastSent is not stamped.
+local function sendAddonOk(msg, channel)
+    sendAttempted = true
+    local ok, res = pcall(C_ChatInfo.SendAddonMessage, PREFIX, msg, channel)
+    if ok and (res == nil or res == true or res == 0) then
+        return true
+    end
+    if ok and (res == 3 or res == 8) then
+        outTokens = 0
+    end
+    return false
 end
 
 local izAdapter = {
@@ -613,8 +691,7 @@ local izAdapter = {
         local msg = encodeReading(routeKey, reading)
         if not msg then return false end
         registerIzPrefix()
-        local ok = pcall(C_ChatInfo.SendAddonMessage, PREFIX, msg, channel)
-        return ok and true or false
+        return sendAddonOk(msg, channel)
     end,
     Query = function(routeKeys, scope)
         if not (C_ChatInfo and type(C_ChatInfo.SendAddonMessage) == "function") then return false end
@@ -623,8 +700,7 @@ local izAdapter = {
         local msg = encodeQuery(routeKeys)
         if not msg then return false end
         registerIzPrefix()
-        local ok = pcall(C_ChatInfo.SendAddonMessage, PREFIX, msg, channel)
-        return ok and true or false
+        return sendAddonOk(msg, channel)
     end,
 }
 

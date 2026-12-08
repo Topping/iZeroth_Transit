@@ -356,7 +356,7 @@ local function search(graph, ctx, params, bans)
     HP.Push(heap, now, "O")
 
     local hearth = nil
-    if ctx.hearth and not banMode.hearth and not banKey.hearth then hearth = ctx.hearth end
+    if ctx.hearth and not ctx.hearth.astralOnly and (ctx.hearth.readyAt or 0) < math.huge and not banMode.hearth and not banKey.hearth then hearth = ctx.hearth end
     if hearth then pos["X:H"] = copy({ name = "Hearthstone: " .. (hearth.name or "inn") }, hearth) end
     local tps = {}
     for _, t in ipairs(ctx.teleports or {}) do

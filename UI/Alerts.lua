@@ -39,6 +39,17 @@ end
 local toasts = {}            -- the alerts on screen, top first: { key, title, text, glyph, ask, onClick, onAccept, onDecline, untilT, frame }
 local pool = {}              -- toast frames not in use
 local pillWas                -- was the pill up at the last layout
+local driver = CreateFrame("Frame")
+local acc = 0
+
+local function syncDriver()
+    if #toasts > 0 or (Nav and Nav.Trip and Nav.Trip() ~= nil) then
+        driver:Show()
+    else
+        acc = 0
+        driver:Hide()
+    end
+end
 
 local function dismissAt(i)
     local a = table.remove(toasts, i)
@@ -55,12 +66,13 @@ local function toastClick(self)
     local i = indexOf(a.key)
     if i then dismissAt(i) end
     AL.Layout()
+    syncDriver()
     if a.onClick then a.onClick() end
 end
 local function closeClick(self)
     local a = self.toast.alert
     local i = a and indexOf(a.key)
-    if i then dismissAt(i); AL.Layout() end
+    if i then dismissAt(i); AL.Layout(); syncDriver() end
 end
 local function acceptClick(self) local a = self.toast.alert; if a and a.onAccept then a.onAccept() end end
 local function declineClick(self) local a = self.toast.alert; if a and a.onDecline then a.onDecline() end end
@@ -139,12 +151,13 @@ function AL.Toast(a)
     paint(a.frame, a)
     AL.Layout()
     if not a.frame:IsShown() or a.frame.__closing then K.FadeIn(a.frame) end
+    syncDriver()
     return a
 end
 
 function AL.Dismiss(key)
     local i = indexOf(key)
-    if i then dismissAt(i); AL.Layout() end
+    if i then dismissAt(i); AL.Layout(); syncDriver() end
 end
 -- drop every toast whose key starts with prefix (all with nil)
 function AL.Clear(prefix)
@@ -152,6 +165,7 @@ function AL.Clear(prefix)
         if not prefix or string.sub(toasts[i].key, 1, #prefix) == prefix then dismissAt(i) end
     end
     AL.Layout()
+    syncDriver()
 end
 
 -------------------------------------------------------------------------------
@@ -212,6 +226,7 @@ Nav.On(function(ev, trip)
     elseif ev == "stop" then
         AL.Clear("trip:")
     end
+    syncDriver()
 end)
 
 -- transport legs about to leave and tight catches (looked at once a second)
@@ -316,9 +331,7 @@ function AL.Sync()
     syncBadge()
 end
 
-local driver = CreateFrame("Frame")
-local acc = 0
-driver:SetScript("OnUpdate", function(_, dt)
+local function onUpdate(dt)
     acc = acc + (dt or 0)
     if acc < 0.25 then return end
     local full = acc >= 1
@@ -335,13 +348,27 @@ driver:SetScript("OnUpdate", function(_, dt)
     end
     if gone then AL.Layout() end
     watchLegs()
-end)
+    syncDriver()
+end
+
+local function safeUpdate(_, dt)
+    if not driver:IsShown() then return end
+    local ok, err = pcall(onUpdate, dt)
+    if not ok and WS.failures and not WS.failures["alerts"] then
+        WS.failures["alerts"] = tostring(err)
+        if WS.Print then WS.Print("|cffff6060error|r in alerts: " .. tostring(err)) end
+    end
+end
+
+driver:SetScript("OnUpdate", safeUpdate)
 driver:RegisterEvent("PLAYER_LOGIN")
 driver:SetScript("OnEvent", function()
     local Ph = WS.Phone
     if Ph and Ph.OnModeChange then Ph.OnModeChange(AL.Sync) end
     syncBadge()
 end)
+syncDriver()
+AL.Driver = driver
 
 -- for tests
 function AL.State()

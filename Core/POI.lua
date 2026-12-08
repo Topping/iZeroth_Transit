@@ -41,14 +41,17 @@ end
 local function defaultClass(cls)
     if cls ~= nil then return cls end
     local st = WS.State
-    if st and type(st.Class) == "function" then return st.Class() end
+    if st and type(st.Class) == "function" then
+        local ok, c = pcall(st.Class)
+        if ok and type(c) == "string" and not WS.IsSecret(c) then return c end
+    end
     return nil
 end
 
 local function resolveZone(map, x, y)
     if zoneResolver then
         local ok, name = pcall(zoneResolver, map, x, y)
-        if ok and type(name) == "string" and name ~= "" then return name end
+        if ok and type(name) == "string" and not WS.IsSecret(name) and name ~= "" then return name end
     end
     return CONTINENT[map] or "Unknown"
 end
@@ -69,9 +72,15 @@ end
 
 local function providerCategories(p, cls)
     if type(p.Categories) ~= "function" then return nil end
-    local ok, cats = pcall(p.Categories, cls)
-    if not (ok and type(cats) == "table") then return nil end
-    return cats
+    local ok, copy = pcall(function()
+        local cats = p.Categories(cls)
+        if type(cats) ~= "table" then return nil end
+        local out = {}
+        for i = 1, #cats do out[i] = cats[i] end
+        return out
+    end)
+    if not ok then return nil end
+    return copy
 end
 
 local function providerSupports(p, catKey, cls)
@@ -174,6 +183,56 @@ local function factionAllowed(fac, side)
     return false
 end
 
+local function plainStr(s)
+    return type(s) == "string" and not WS.IsSecret(s) and s ~= ""
+end
+
+local function ingestItems(p, cat, catKey, map, x, y, side, items, kept)
+    if type(items) ~= "table" then return end
+    -- Sort this provider's hits by distance so closer spawns win within the same priority tier
+    local batch = {}
+    for idx, e in ipairs(items) do
+        if type(e) == "table" and num(e.map) == map and num(e.x) and num(e.y) and factionAllowed(e.faction, side) then
+            local d = num(e.dist) or num(hyp(x, y, e.x, e.y))
+            if d and d >= 0 then
+                batch[#batch + 1] = { e = e, d = d, idx = idx }
+            end
+        end
+    end
+    table.sort(batch, function(a, b)
+        if a.d ~= b.d then return a.d < b.d end
+        return a.idx < b.idx
+    end)
+    for _, item in ipairs(batch) do
+        local e = item.e
+        local dup = false
+        for _, k in ipairs(kept) do
+            if k.map == e.map and hyp(k.x, k.y, e.x, e.y) <= DEDUP_YARDS then
+                dup = true
+                break
+            end
+        end
+        if not dup then
+            local z = plainStr(e.zone) and e.zone or resolveZone(e.map, e.x, e.y)
+            kept[#kept + 1] = {
+                key = plainStr(e.key) and e.key or (catKey .. ":" .. p.id .. ":" .. (#kept + 1)),
+                name = plainStr(e.name) and e.name or cat.label,
+                zone = z,
+                kind = plainStr(e.kind) and e.kind or cat.label,
+                icon = plainStr(e.icon) and e.icon or cat.icon,
+                map = e.map,
+                x = e.x,
+                y = e.y,
+                category = catKey,
+                dist = item.d,
+                faction = e.faction,
+                transient = true,
+                _prio = p.priority,
+            }
+        end
+    end
+end
+
 -- Query active providers, merge & dedupe within 10 yd (higher provider priority wins),
 -- sort by distance, and return up to `limit` normalized entries.
 -- Coroutine-yield safe: does not wrap provider.FindNearest in pcall while yielding is active
@@ -202,48 +261,7 @@ function POI.FindNearest(catKey, map, x, y, side, cls, limit)
                 local ok, res = pcall(p.FindNearest, catKey, map, x, y, side, cls, limit)
                 if ok then items = res end
             end
-            if type(items) == "table" then
-                -- Sort this provider's hits by distance so closer spawns win within the same priority tier
-                local batch = {}
-                for idx, e in ipairs(items) do
-                    if type(e) == "table" and num(e.map) == map and num(e.x) and num(e.y) and factionAllowed(e.faction, side) then
-                        local d = num(e.dist) or hyp(x, y, e.x, e.y)
-                        batch[#batch + 1] = { e = e, d = d, idx = idx }
-                    end
-                end
-                table.sort(batch, function(a, b)
-                    if a.d ~= b.d then return a.d < b.d end
-                    return a.idx < b.idx
-                end)
-                for _, item in ipairs(batch) do
-                    local e = item.e
-                    local dup = false
-                    for _, k in ipairs(kept) do
-                        if k.map == e.map and hyp(k.x, k.y, e.x, e.y) <= DEDUP_YARDS then
-                            dup = true
-                            break
-                        end
-                    end
-                    if not dup then
-                        local z = (type(e.zone) == "string" and e.zone ~= "") and e.zone or resolveZone(e.map, e.x, e.y)
-                        kept[#kept + 1] = {
-                            key = (type(e.key) == "string" and e.key ~= "") and e.key or (catKey .. ":" .. p.id .. ":" .. (#kept + 1)),
-                            name = (type(e.name) == "string" and e.name ~= "") and e.name or cat.label,
-                            zone = z,
-                            kind = (type(e.kind) == "string" and e.kind ~= "") and e.kind or cat.label,
-                            icon = (type(e.icon) == "string" and e.icon ~= "") and e.icon or cat.icon,
-                            map = e.map,
-                            x = e.x,
-                            y = e.y,
-                            category = catKey,
-                            dist = item.d,
-                            faction = e.faction,
-                            transient = true,
-                            _prio = p.priority,
-                        }
-                    end
-                end
-            end
+            pcall(ingestItems, p, cat, catKey, map, x, y, side, items, kept)
         end
     end
 
