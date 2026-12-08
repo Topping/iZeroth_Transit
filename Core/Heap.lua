@@ -9,7 +9,6 @@ Transit = WS
 local H = {}
 WS.Heap = H
 
-local floor = math.floor
 H.sliceMs = nil                                   -- set by Main while a plan runs in a coroutine
 
 local function clock()
@@ -32,8 +31,10 @@ end
 H.CanYield = canYield
 -- Yields when the slice is used up; returns the ms spent before the yield (0 if none).
 local function slice(segStart)
+    local ms = H.sliceMs
+    if ms == nil then return 0, false end
     local now = clock()
-    if now - sliceStart > H.sliceMs then
+    if now - sliceStart > ms then
         coroutine.yield()
         return now - segStart, true
     end
@@ -44,12 +45,11 @@ H.Slice = slice
 -- (plain calls, tests, the self-test outside Jobs). Returns true when it yielded.
 -- Never call it under pcall/xpcall: Lua 5.1 cannot yield across a C call.
 function H.MaybeYield()
-    if H.sliceMs == nil or not canYield() then return false end
-    if clock() - sliceStart > H.sliceMs then
-        coroutine.yield()
-        return true
-    end
-    return false
+    -- the cheap clock test first: coroutine.running() only when the slice is really used up
+    if H.sliceMs == nil or clock() - sliceStart <= H.sliceMs then return false end
+    if not canYield() then return false end
+    coroutine.yield()
+    return true
 end
 
 -------------------------------------------------------------------------------
@@ -61,7 +61,7 @@ local function heapPush(h, cost, node)
     local i = h.size + 1
     h.size = i
     while i > 1 do
-        local p = floor(i / 2)
+        local p = (i - i % 2) * 0.5               -- floor(i / 2) without a call
         if c[p] <= cost then break end
         c[i] = c[p]; n[i] = n[p]; i = p
     end

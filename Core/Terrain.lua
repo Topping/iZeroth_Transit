@@ -263,7 +263,8 @@ local function touch(key)
     batchOrder[#batchOrder + 1] = key
 end
 
-local function batch(map, point, targets, reverse, lane)
+-- secondary: a batch beside the origin's (hearth / teleport landings): it never drops the origin's open searches
+local function batch(map, point, targets, reverse, lane, secondary)
     local o = navOpts()
     local key = profileKey(o) .. "|" .. map .. "|" .. r15(point.x) .. "|" .. r15(point.y) .. (reverse and "|to" or "|from")
     local b = batches[key]
@@ -278,7 +279,7 @@ local function batch(map, point, targets, reverse, lane)
         targets = missing
     else
         b = { yards = {}, costs = {}, asked = {}, open = 0, jobs = {} }
-        if not reverse then T.DropSearches(key) end
+        if not reverse and not secondary then T.DropSearches(key) end
         batches[key] = b
         if not reverse then openFrom[key] = true end
         touch(key)
@@ -336,12 +337,40 @@ local function hubsNear(graph, p)
     return out
 end
 
+-- Where the trip can land by magic on the origin's or the destination's map (those packs are the ones
+-- already in use; a landing elsewhere keeps the straight-line estimate): the hearthstone's bind point and the
+-- known teleports' destinations. -> { {map, x, y}, ... } (one per place)
+local function landings(graph, ctx, o, d)
+    local out, seen = {}, {}
+    local function add(p)
+        if type(p) ~= "table" or type(p.x) ~= "number" or type(p.y) ~= "number" or p.map == nil then return end
+        if p.map ~= d.map and p.map ~= o.map then return end
+        local k = p.map .. ":" .. r4(p.x) .. ":" .. r4(p.y)
+        if seen[k] or not T.Available(p.map) then return end
+        seen[k] = true
+        out[#out + 1] = { map = p.map, x = p.x, y = p.y }
+    end
+    local hearth = ctx.hearth
+    if type(hearth) == "table" and not hearth.astralOnly and (hearth.readyAt or 0) < math.huge then add(hearth) end
+    if type(ctx.teleports) == "table" and #ctx.teleports > 0 then
+        local bySpell = {}
+        for _, tp in ipairs(graph.teleports or {}) do bySpell[tp.spell] = tp end
+        for _, t in ipairs(ctx.teleports) do
+            local tp = bySpell[tonumber(t.spell)]
+            if tp then add(tp.hearth and hearth or tp.to) end
+        end
+    end
+    return out
+end
+
 -- Starts (or finds) the batches for this trip. -> lookup(a, b), pending(which).
 -- lookup(a, b) -> cost, yards:
 --   number, number  time-equivalent yards (weight), physical yards (display)
 --   false           UNREACHABLE: the walking search settled without reaching b
 --   nil             not searched / not settled: the caller keeps its own estimate
 -- pending(which) -> true while a batch is still searching.
+-- Pairs covered: origin -> hubs (and the destination), hubs -> destination, and from every hearth / teleport
+-- landing on the origin's or the destination's map -> the hubs round it (and the destination).
 -- ctx.lane = "background" puts the batches on the engine's background lane.
 function T.Costs(graph, ctx)
     local o, d = ctx.origin, ctx.dest
@@ -356,6 +385,13 @@ function T.Costs(graph, ctx)
         dbt = batch(d.map, d, hubsNear(graph, d), true, ctx.lane)
     end
     if not ob and not dbt then return nil end
+    local srcs
+    for _, L in ipairs(landings(graph, ctx, o, d)) do
+        local targets = hubsNear(graph, L)
+        if d.map == L.map then targets[#targets + 1] = d end
+        srcs = srcs or {}
+        srcs[#srcs + 1] = { pt = L, b = batch(L.map, L, targets, false, ctx.lane, true) }
+    end
     local function at(p, q) return p.map == q.map and math.abs(p.x - q.x) < 0.01 and math.abs(p.y - q.y) < 0.01 end
     local function lookup(a, b)
         if a.map ~= b.map then return nil end
@@ -372,12 +408,27 @@ function T.Costs(graph, ctx)
             if c then return c, dbt.yards[k] end
             if c == false then unreachable = true end
         end
+        if srcs then
+            for i = 1, #srcs do
+                local src = srcs[i]
+                if at(a, src.pt) then
+                    local k = tkey(b)
+                    local c = src.b.costs[k]
+                    if c then return c, src.b.yards[k] end
+                    if c == false then unreachable = true end
+                end
+            end
+        end
         if unreachable then return false end
         return nil
     end
     local function pending(which)
         if which == "origin" then return ob ~= nil and ob.open > 0 end
-        return (ob ~= nil and ob.open > 0) or (dbt ~= nil and dbt.open > 0)
+        if (ob ~= nil and ob.open > 0) or (dbt ~= nil and dbt.open > 0) then return true end
+        if srcs then
+            for i = 1, #srcs do if srcs[i].b.open > 0 then return true end end
+        end
+        return false
     end
     return lookup, pending
 end

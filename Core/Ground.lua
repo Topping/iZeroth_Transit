@@ -62,7 +62,8 @@ local function makeGround(graph, params)
         return nil
     end
     G.regionOf = regionOf
-    function G.region(side, p) local r = regionOf(side, p); if r then return "r" .. r.id end; return "m" .. p.map end
+    -- region id as a number (no string per call): a baked region's id, else -1 - map for "the rest of the map"
+    function G.region(side, p) local r = regionOf(side, p); return r and r.id or (-1 - p.map) end
     function G.yards(side, a, b)
         if a.map ~= b.map then return nil end
         local ra, rb = regionOf(side, a), regionOf(side, b)
@@ -80,6 +81,20 @@ local function makeGround(graph, params)
             end
         end
         return { yards = straight * detour, how = "nonet", straight = straight }
+    end
+    -- Allocation-free yards: -> yards, physical (two numbers), or nil when there is no ground way.
+    -- Same rules as G.yards (the router's hot loops use this; G.yards keeps the table for other callers).
+    function G.yardsFast(side, a, b)
+        if a.map ~= b.map then return nil end
+        local ra, rb = regionOf(side, a), regionOf(side, b)
+        if (ra and ra.id) ~= (rb and rb.id) then return nil end
+        if params.terrain then
+            local ty, phys = params.terrain(a, b)
+            if ty == false then return nil end
+            if type(ty) == "number" then return ty, type(phys) == "number" and phys or ty end
+        end
+        local y = hyp(a.x, a.y, b.x, b.y) * detour
+        return y, y
     end
     return G
 end
