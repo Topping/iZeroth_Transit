@@ -75,13 +75,13 @@ local function catalogPlaces(text)
     local onlyInn = false
     local im = string.match(q, "^inn:%s*(.*)$")
     if im then q, onlyInn = im, true end
-    if q == "" then return {} end
-    local Cat = WS.Catalog
+    if q == "" or not (WS.UI and type(WS.UI.SearchPlaces) == "function") then return {} end
     local hits = {}
-    for _, e in ipairs(Cat.Search(q, onlyInn and 32 or 8)) do
+    for _, e in ipairs(WS.UI.SearchPlaces(q, onlyInn and 32 or 8)) do
         if not onlyInn or e.kind == "Inn" then
             local lname = e.lname or string.lower(e.name)
-            local score = (lname == q or string.lower(Cat.Town and Cat.Town(e.name) or e.name) == q) and 0
+            local town = (WS.UI and type(WS.UI.TownOf) == "function") and WS.UI.TownOf(e.name) or e.name
+            local score = (lname == q or string.lower(town) == q) and 0
                 or (string.sub(lname, 1, #q) == q and 1) or 2
             hits[#hits + 1] = { name = e.name, key = e.key, map = e.map, x = e.x, y = e.y, score = score, rank = e.rank or 0, lname = lname }
             if #hits >= 8 then break end
@@ -110,7 +110,7 @@ local function legNotes(l)
     if l.wait and l.wait > 0.05 then x[#x + 1] = "wait " .. MMSS(l.wait) end
     if l.docked then x[#x + 1] = "docked now" end
     if l.estimatedWait then x[#x + 1] = "|cffffd000estimated wait|r (no timing: half a loop assumed)" end
-    if l.tight then x[#x + 1] = string.format("|cffff8040tight|r: the one before leaves %.0f s after you arrive, inside its uncertainty", l.margin or 0) end
+    if l.tight then x[#x + 1] = string.format("|cffff8040tight|r: leaves %.0f s after you arrive, little to spare", l.margin or 0) end
     if l.estimatedTime then x[#x + 1] = "flight time estimated" end
     return #x > 0 and ("  [" .. table.concat(x, "; ") .. "]") or ""
 end
@@ -262,8 +262,8 @@ local function command(msg)
         else Print("the map is not available here") end
     elseif cmd == "home" or cmd == "hearth" then
         local h, why
-        if WS.Catalog and WS.Catalog.Home then h = WS.Catalog.Home()
-        else
+        if WS.UI and type(WS.UI.HomePlace) == "function" then h = WS.UI.HomePlace() end
+        if not h then
             local bind, note = State.Hearth(State.Now())
             h, why = bind, note
         end
@@ -277,7 +277,7 @@ local function command(msg)
         go({ name = c.name, map = c.map, x = c.x, y = c.y })
     else
         local hits, tied
-        if WS.Catalog and WS.Catalog.Search then
+        if WS.UI and type(WS.UI.SearchPlaces) == "function" then
             hits = catalogPlaces(msg)
             tied = ambiguous(hits)
         end

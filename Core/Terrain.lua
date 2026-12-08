@@ -279,9 +279,11 @@ local function batch(map, point, targets, reverse, lane, secondary)
         targets = missing
     else
         b = { yards = {}, costs = {}, asked = {}, open = 0, jobs = {} }
-        if not reverse and not secondary then T.DropSearches(key) end
+        if not reverse and not secondary then
+            T.DropSearches(key)
+            openFrom[key] = true
+        end
         batches[key] = b
-        if not reverse then openFrom[key] = true end
         touch(key)
         while #batchOrder > BATCH_MAX do evictBatch(batchOrder[1]) end
     end
@@ -350,14 +352,21 @@ local function landings(graph, ctx, o, d)
         seen[k] = true
         out[#out + 1] = { map = p.map, x = p.x, y = p.y }
     end
+    local bm = ctx.bans and ctx.bans.modes
+    local bk = ctx.bans and ctx.bans.keys
     local hearth = ctx.hearth
-    if type(hearth) == "table" and not hearth.astralOnly and (hearth.readyAt or 0) < math.huge then add(hearth) end
-    if type(ctx.teleports) == "table" and #ctx.teleports > 0 then
+    if not (bm and bm.hearth) and not (bk and bk.hearth) and type(hearth) == "table" and not hearth.astralOnly and (hearth.readyAt or 0) < math.huge then
+        add(hearth)
+    end
+    if not (bm and bm.teleport) and type(ctx.teleports) == "table" and #ctx.teleports > 0 then
         local bySpell = {}
         for _, tp in ipairs(graph.teleports or {}) do bySpell[tp.spell] = tp end
         for _, t in ipairs(ctx.teleports) do
-            local tp = bySpell[tonumber(t.spell)]
-            if tp then add(tp.hearth and hearth or tp.to) end
+            local spell = tonumber(t.spell)
+            local tp = spell and bySpell[spell]
+            if tp and not (bk and bk["teleport@" .. spell]) and (t.readyAt or 0) < math.huge then
+                add(tp.hearth and hearth or tp.to)
+            end
         end
     end
     return out

@@ -314,3 +314,8 @@ function Cat.PlanFastest(cands, cb)
         cb(res, ctx, info, best)
     end)
 end
+
+WS.UI = WS.UI or {}
+WS.UI.SearchPlaces = Cat.Search
+WS.UI.TownOf = Cat.Town
+WS.UI.HomePlace = Cat.Home

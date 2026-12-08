@@ -408,11 +408,29 @@ test('Smart Nav e2e: an unreachable target settles to the Terrain `false` sentin
   assert.equal(o.settled, false, 'settled: unreachable is the false sentinel, not nil / a number');
   assert.equal(o.settledType, 'boolean');
   assert.equal(o.stillPending, false);
-  s.exec(`__planReal(${luaVal(DOCK_DA)})`);
+  // Pure ground unreachability on map 2991: disable Hearthstone so off-island EK airship routing is excluded
+  s.exec(`Transit.State.UI().useHearth = false; __planReal(${luaVal(DOCK_DA)})`);
   const plan = s.json('{ reason = __plan.reason, has = __plan.res ~= nil }');
   const d = straight(TAXI, DOCK_DA);
   assert.equal(plan.has, false, `no ground link over unreachable terrain (a straight x 1.3 walk of ${Math.round(d * 1.3)} yd would be the S4-G regression)`);
   assert.equal(plan.reason, 'no way found');
+  // Re-enabling Hearthstone finds the multi-modal Hearth -> EK -> Dalaran pier -> ZI_DA airship route (0 walk across map 2991)
+  s.exec(`Transit.State.UI().useHearth = true; __planReal(${luaVal(DOCK_DA)})`);
+  const viaHearth = s.json(`(function()
+    local b = __plan.res and __plan.res.best
+    if not b then return { has = false, reason = __plan.reason } end
+    local modes, hasAirship, zepWalk = {}, false, false
+    for _, l in ipairs(b.legs) do
+      modes[#modes + 1] = l.mode
+      if l.route == "ZI_DA" then hasAirship = true end
+      if (l.mode == "walk" or l.mode == "ride") and (l.from.map == ${ZEP} or l.to.map == ${ZEP}) then zepWalk = true end
+    end
+    return { has = true, modes = modes, hasAirship = hasAirship, zepWalk = zepWalk }
+  end)()`);
+  assert.equal(viaHearth.has, true, 'Hearthstone + walkable dk:ZI_DA:1 pier reaches DOCK_DA via Eastern Kingdoms');
+  assert.equal(viaHearth.modes[0], 'hearth');
+  assert.equal(viaHearth.hasAirship, true, 'boards ZI_DA airship from Dalaran to DOCK_DA');
+  assert.equal(viaHearth.zepWalk, false, 'never walks across the unreachable TAXI -> DOCK_DA Zephras terrain');
   // ... while the reachable dock pair still plans over the same session's pack
   s.setPos(ZEP, DOCK_DA.x, DOCK_DA.y);
   s.exec(`__planReal(${luaVal(DOCK_MU)})`);

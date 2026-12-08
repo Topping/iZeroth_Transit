@@ -85,7 +85,7 @@ function describe(it, now, title) {
     if (l.wait !== undefined && l.wait > 0.05) extra.push('wait ' + mmss(l.wait));
     if (l.docked) extra.push('docked now');
     if (l.estimatedWait) extra.push('NO EPOCH: wait assumed period/2');
-    if (l.tight) extra.push(`TIGHT: previous departure missed by margin ${l.margin.toFixed(1)} s < acc`);
+    if (l.tight) extra.push(`TIGHT: leaves ${(l.margin || 0).toFixed(1)} s after arrival`);
     if (l.estimatedTime) extra.push('flight time estimated');
     if (extra.length) s += '  [' + extra.join('; ') + ']';
     lines.push(s);

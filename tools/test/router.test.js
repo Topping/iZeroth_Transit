@@ -430,6 +430,17 @@ test('Terrain.Costs: hearth and teleport landings on the destination map get the
     n = #__jobs
     T.Costs(graph, { origin = { map = 0, x = 900, y = 900 }, dest = D, hearth = { map = 1, x = 1, y = 1, readyAt = 0, astralOnly = true } })
     out.astral = #__jobs - n
+    -- banned hearth/teleport modes spawn nothing; unsettled landing batches survive the player walking 200 yd
+    n = #__jobs
+    T.Costs(graph, { origin = { map = 0, x = 900, y = 900 }, dest = D, hearth = { map = 1, x = 1500, y = 1000, readyAt = 0 },
+      teleports = { { spell = 3567, readyAt = 0 } }, bans = { modes = { hearth = true, teleport = true }, keys = {} } })
+    out.banned = #__jobs - n
+    local freshHearth = { map = 1, x = 1600, y = 1000, readyAt = 0 }
+    T.Costs(graph, { origin = { map = 0, x = 1100, y = 900 }, dest = D, hearth = freshHearth })
+    local movOriginJob, fixedLandingJob = __jobs[#__jobs - 1], __jobs[#__jobs]
+    T.Costs(graph, { origin = { map = 0, x = 1300, y = 900 }, dest = D, hearth = freshHearth })
+    out.movedOrigin = movOriginJob.status
+    out.fixedLanding = fixedLandingJob.status
     return out
   end)()`);
   assert.equal(r.originOpen, 'queued', 'a landing batch never drops the origin batch');
@@ -441,4 +452,7 @@ test('Terrain.Costs: hearth and teleport landings on the destination map get the
   assert.equal(r.elsewhere.length, 0);
   assert.equal(r.farLanding, 1, 'only the new origin spot (the destination batch is reused), no batch for a third map');
   assert.equal(r.astral, 0, 'a new origin batch is not asked twice; an astral-only hearth adds none');
+  assert.equal(r.banned, 0, 'banned hearth/teleport modes start no landing batches');
+  assert.equal(r.movedOrigin, 'cancelled', 'stale origin search is cancelled when the player walks on');
+  assert.equal(r.fixedLanding, 'queued', 'unsettled fixed hearth landing search survives player movement');
 });

@@ -2332,4 +2332,64 @@ describe('Tier 5 — Wave 2C: boarding detection, voyage survival, slash command
     assert.match(s.json('Transit.Nav.Trip() and Transit.Nav.Trip().dest.key') || '', /^inn:/, 'inn:<name> still picks an inn');
     s.assertNoLuaErrors();
   });
+
+  test('T5-2C-05: an uncalibrated zeppelin departing early survives mid-ride Clock.Sample calibration + continent change and unlatches at the arrival dock', () => {
+    const s = hordeOG();
+    s.exec('if TransitDB then TransitDB.clocks = {} end');
+    s.setPos(1, 1318.1, -4658);
+    s.exec(`Transit.Nav.Plan(${luaVal(H.UC)}, function(res, ctx) Transit.Nav.Follow(${luaVal(H.UC)}, res, 1, ctx) end)`);
+    s.drainJobs();
+    s.exec('Transit.Spirit.Stop()');
+    assert.equal(s.json(`(function() ${zepLeg}; return zl and zl.estimatedWait == true end)()`), true);
+    // Real zeppelin departs 5 s from now (~174 s before estimated legDep): Clock.Sample calibrates mid-air without replacing the voyage
+    s.exec(`for sec = 1, 130 do
+      local m, x, y = Transit.Clock.PosAt("OG_UC", 55 + sec)
+      local prev = __mock.inst
+      __mock.inst, __mock.px, __mock.py = m, x, y
+      if m ~= prev then __fire("PLAYER_ENTERING_WORLD") end
+      __tick(1)
+      for _ = 1, 40 do __tick(0.05); if not Transit.Jobs.ForegroundName() then break end end
+    end`);
+    assert.equal(s.json('(select(2, Transit.Clock.Epochs())) >= 1'), true, 'Clock.Sample calibrated OG_UC during the ride');
+    assert.equal(s.json('(function() local l = Transit.Nav.Trip().res.best.legs; return #l == 1 and (l[1].mode == "walk" or l[1].mode == "ride") end)()'), true,
+      'landing at Undercity unlatches at once and re-plans to the final walk leg without waiting out phantom P/2 wait');
+    s.assertNoLuaErrors();
+  });
+
+  test('T5-2C-06: a late walker 47 yd from the tower never false-latches aboard; Deeprun Tram (map 369) latches TRAM_N cleanly', () => {
+    const s = hordeOG();
+    const t0 = s.now();
+    s.setEpochs({ OG_UC: { e: t0 - 45, acc: 0.3 } });   // departs in 15 s
+    s.setPos(1, 1365, -4658);                           // 46.9 yd from tower (inside NEAR_DOCK)
+    s.exec(`__w2replans = 0; Transit.Nav.On(function(ev) if ev == "replan" then __w2replans = __w2replans + 1 end end)
+      Transit.Nav.Plan(${luaVal(H.UC)}, function(res, ctx) Transit.Nav.Follow(${luaVal(H.UC)}, res, 1, ctx) end)`);
+    s.drainJobs();
+    s.exec('Transit.Spirit.Stop(); __w2replans = 0; Transit.Nav.Trip().lastPlan = __mock.t + 20');
+    s.advance(33);
+    s.drainJobs();
+    assert.equal(s.json('Transit.Nav.Trip().aboardRoute'), null, 'stationary walker 47 yd from tower never false-latched');
+    assert.match(String(s.json('Transit.Nav.Trip().missedReplanFor')), /^OG_UC@/, 'missedVessel triggers cleanly');
+    assert.ok(s.json('__w2replans') >= 1);
+    s.assertNoLuaErrors();
+
+    // Deeprun Tram (Map 369) portal entry + TRAM_N ride
+    const a = createSession({ faction: 'Alliance', pos: { map: 0, x: -8346.5, y: 514 }, knownTaxi: [], epochs: 'clear' });
+    const ta = a.now();
+    a.setEpochs({ TRAM_N: { e: ta - 69.7, acc: 0.3 } });
+    a.exec(`Transit.Nav.Plan(${luaVal(A.IF)}, function(res, ctx) Transit.Nav.Follow(${luaVal(A.IF)}, res, 1, ctx) end)`);
+    a.drainJobs();
+    a.exec('__mock.inst, __mock.px, __mock.py = 369, 80.2, 2490.9; __fire("PLAYER_ENTERING_WORLD")');
+    a.advance(3);
+    a.drainJobs();
+    a.exec('Transit.Spirit.Stop(); __trReplans = 0; Transit.Nav.On(function(ev) if ev == "replan" then __trReplans = __trReplans + 1 end end)');
+    a.exec(`for _ = 1, 65 do
+      for _, v in ipairs(Transit.Clock.LiveVessels(Transit.State.Now(), 369)) do
+        if v.key == "TRAM_N" then __mock.px, __mock.py = v.x, v.y end
+      end
+      __tick(1)
+    end`);
+    assert.equal(a.json('Transit.Nav.Trip().aboardRoute'), 'TRAM_N');
+    assert.equal(a.json('__trReplans'), 0, 'no mid-tram replans on Map 369');
+    a.assertNoLuaErrors();
+  });
 });

@@ -144,8 +144,8 @@ end
 --  dock) and a missed vessel is told apart from a ride that has only just left the dock.
 -------------------------------------------------------------------------------
 local TRANSPORT = { boat = true, zeppelin = true, tram = true }
-local NEAR_DOCK, OFF_DOCK, LIVE_NEAR, LIVE_FAR, PATH_NEAR = 55, 40, 65, 150, 70
-local ARRIVAL_DOCK, VOYAGE_TAIL, DEVIATION = 80, 45, 120
+local NEAR_DOCK, OFF_DOCK, LIVE_NEAR, LIVE_FAR, PATH_NEAR = 50, 75, 65, 150, 70
+local VOYAGE_TAIL, DEVIATION = 45, 120
 local function legDep(l) return l.depart + (l.wait or 0) end
 local function legPoint(p) return p.px or p.x, p.py or p.y end
 
@@ -202,43 +202,56 @@ end
 
 -- Nav.IsAboardVessel(leg, pos, t): true while the player rides the vessel of transport `leg`.
 --   pos  { map, x, y } (default: the player now);  t  State.Now() base (default: now)
--- Sticky once decided by strong evidence: the player was at the dock and has moved off it (or
--- is on the vessel's voyage path, or is mid-voyage on the arrival map). Standing next to a
--- docked vessel counts only while the calibrated live vessel is within reach.
+-- Sticky once decided by strong evidence: the player was at the dock and has moved off it along
+-- the voyage path (or with the calibrated live vessel, or is mid-voyage on the arrival map).
+-- Standing next to a docked vessel counts only while the calibrated live vessel is within reach.
 function Nav.IsAboardVessel(leg, pos, t)
     if not (leg and TRANSPORT[leg.mode] and leg.from and leg.to and leg.depart and leg.arrive) then return false end
     t = t or State.Now()
     if t > leg.arrive + VOYAGE_TAIL then return false end
     local dep = legDep(leg)
     local b = boardingOf(leg, dep)
-    if b.aboard then return true end
     local map, x, y
     if pos then map, x, y = pos.map, pos.x, pos.y else map, x, y = State.PlayerPos() end
-    if not (map and x and y) or t < dep - 60 then return false end
-
     local fx, fy = legPoint(leg.from)
-    local dFrom = (map == leg.from.map) and hyp(x, y, fx, fy) or nil
-    if dFrom and dFrom <= NEAR_DOCK and t <= dep + 15 then b.near = true end
-    if t < dep - 2 then return false end
+    local tx, ty = legPoint(leg.to)
+    local dFrom = (map and x and y and map == leg.from.map) and hyp(x, y, fx, fy) or nil
+    local dTo = (map and x and y and map == leg.to.map) and hyp(x, y, tx, ty) or nil
+    -- an uncalibrated voyage carries P/2 of phantom wait in leg.arrive; landing at leg.to ends it at once
+    if leg.estimatedWait and b.aboard and dTo and dTo <= 25 and (not dFrom or dFrom > OFF_DOCK) then
+        return false
+    end
+    if b.aboard then return true end
+    local approach = math.min(leg.depart, dep) - 60
+    if not (map and x and y) or t < approach then return false end
+
+    local nearEnd = leg.estimatedWait and leg.arrive or (dep + 15)
+    if dFrom and dFrom <= NEAR_DOCK and t <= nearEnd then b.near = true end
 
     local function latch() b.aboard = true; if cur then cur.aboardRoute = leg.route end; return true end
     local lx, ly = liveVesselPos(leg, map, t)
     local dLive = lx and hyp(x, y, lx, ly) or nil
     local crossMap = leg.from.map ~= leg.to.map
+    local crossStart = leg.estimatedWait and (leg.depart - 15) or (dep - 15)
     -- mid-voyage on the arrival continent (the world changes 40-80 s before the dock)
-    if crossMap and map == leg.to.map and t >= dep - 15 then
-        local tx, ty = legPoint(leg.to)
-        if hyp(x, y, tx, ty) > ARRIVAL_DOCK then return latch() end
+    if crossMap and map == leg.to.map and t >= crossStart then
+        if dTo and dTo > ARRIVE_YARDS then return latch() end
     end
-    -- was at the dock, now away from it with the vessel (or with no vessel position to say otherwise)
-    if b.near and dFrom and dFrom > OFF_DOCK and not (dLive and dLive > LIVE_FAR) then return latch() end
-    -- on the vessel's own path away from the dock
-    if (not dFrom or dFrom > 60) then
-        local dPath = voyageDist(b, leg, map, x, y)
-        if dPath and dPath <= PATH_NEAR then return latch() end
+    local earliest = leg.estimatedWait and (leg.depart - 15) or (dep - 2)
+    if t < earliest then return false end
+    -- calibrated live vessel on this map: far away means we are not on it; moving off the dock with us latches
+    if dLive then
+        if dLive > LIVE_FAR then return false end
+        if dLive <= LIVE_NEAR then
+            if map ~= leg.from.map or hyp(lx, ly, fx, fy) > 120 then return latch() end
+            return true
+        end
+        return false
     end
-    -- standing at the vessel (not sticky: the dock is within reach of a docked vessel too)
-    if dLive and dLive <= LIVE_NEAR then return true end
+    -- uncalibrated (no live vessel position on this map): require moving off the dock along the voyage path
+    local dPath = (not dFrom or dFrom > OFF_DOCK) and voyageDist(b, leg, map, x, y) or nil
+    if b.near and dFrom and dFrom > OFF_DOCK and (dPath == nil or dPath <= PATH_NEAR) then return latch() end
+    if leg.mode == "boat" and (not dFrom or dFrom > OFF_DOCK) and dPath and dPath <= PATH_NEAR then return latch() end
     return false
 end
 
@@ -714,7 +727,8 @@ function Nav.NextStop()
     clearPause(trip)
     trip.dest = trip.stops[idx]
     trip.lastPlan = now()
-    trip.riding = nil
+    trip.riding, trip.boarding, trip.aboardRoute, trip.missedReplanFor = nil, nil, nil, nil
+    trip.devLeg, trip.bestDistToLegEnd = nil, nil
     trip.bans = Nav.SettingBans(trip.dest)
     local cachedLeg = trip.multi and trip.multi.legs and trip.multi.legs[idx]
     local cres = cachedLeg and sameDest(cachedLeg.dest, trip.dest) and MR.LegRes(cachedLeg)
@@ -901,6 +915,8 @@ function Nav.UpdateMultiStops(stops, mode, fixedEnd, multiPlan)
     local activeLeg = trip.multi and trip.multi.legs and trip.multi.legs[idx]
     local activeMatches = activeLeg and routed(activeLeg) and sameDest(activeLeg.dest, trip.dest)
     if not destSame then
+        trip.boarding, trip.aboardRoute, trip.missedReplanFor = nil, nil, nil
+        trip.devLeg, trip.bestDistToLegEnd = nil, nil
         trip.bans = Nav.SettingBans(trip.dest)
         trip.polys = (multiPlan and trip.polysByStop and trip.polysByStop[idx]) or nil
         if not (multiPlan and activeMatches) then
