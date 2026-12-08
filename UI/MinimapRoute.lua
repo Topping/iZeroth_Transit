@@ -66,7 +66,7 @@ end
 local last = {}                -- what the drawing on screen was made from
 local function hideAll()
     if not overlay then return end
-    last.poly = nil
+    last.poly, last.rimX, last.rimY = nil, nil, nil
     hideFrom(1)
     endDot:Hide()
     rimDot:Hide()
@@ -144,6 +144,39 @@ local function asleep(trip)
     return leg ~= nil and (leg.mode == "fly" or leg.mode == "boat" or leg.mode == "zeppelin")
 end
 
+local function minimapHalf()
+    local ok, w = pcall(Minimap.GetWidth, Minimap)
+    w = ok and (WS.Num and WS.Num(w) or (type(w) == "number" and not IsSecret(w) and w)) or nil
+    if not w or w <= 0 then return nil end
+    return w / 2
+end
+
+local function refreshSettings()
+    local tick = GetTime and GetTime() or 0
+    if not last.at or tick - last.at >= 1 then          -- settings that rarely change: once a second
+        last.at = tick
+        local sq = false
+        if type(GetMinimapShape) == "function" then
+            local okS, s = pcall(GetMinimapShape)
+            sq = okS and type(s) == "string" and not IsSecret(s) and s ~= "ROUND"
+        end
+        local rot = false
+        if type(GetCVar) == "function" then
+            local okC, cv = pcall(GetCVar, "rotateMinimap")
+            rot = okC and not IsSecret(cv) and cv == "1"
+        end
+        last.square, last.rotate = sq, rot
+    end
+    return last.square, last.rotate
+end
+
+local function playerFacing()
+    if type(GetPlayerFacing) ~= "function" then return nil end
+    local ok, f = pcall(GetPlayerFacing)
+    if ok and type(f) == "number" and not IsSecret(f) then return f end
+    return nil
+end
+
 local function update()
     if not overlay then build() end
     if not overlay then return end
@@ -161,13 +194,15 @@ local function update()
         if not (map and view and map == leg.to.map and type(ta) == "number" and type(tb) == "number") then hideAll(); return end
         local dn, dw = ta - pa, tb - pb
         if dn * dn + dw * dw <= RIM_MIN * RIM_MIN then hideAll(); return end
-        local half = Minimap:GetWidth() / 2
+        local half = minimapHalf()
+        if not half then hideAll(); return end
+        local _, wantRot = refreshSettings()
         scale = half / view
         rotate = false
         cf, sf = 1, 0
-        if GetCVar and GetCVar("rotateMinimap") == "1" then
-            local f = GetPlayerFacing and GetPlayerFacing()
-            if type(f) == "number" and not IsSecret(f) then rotate = true; cf, sf = cos(f), sin(f) end
+        if wantRot then
+            local f = playerFacing()
+            if f then rotate = true; cf, sf = cos(f), sin(f) end
         end
         local x, y = px(ta, tb)
         local len = sqrt(x * x + y * y)
@@ -177,31 +212,29 @@ local function update()
         hideFrom(1)
         endDot:Hide()
         last.poly = nil
+        if last.rimX and (x - last.rimX) ^ 2 + (y - last.rimY) ^ 2 < 0.04 and rimDot:IsShown() then return end
+        last.rimX, last.rimY = x, y
         rimDot:ClearAllPoints(); rimDot:SetPoint("CENTER", overlay, "CENTER", x, y); rimDot:Show()
         return
     end
     rimDot:Hide()
+    last.rimX, last.rimY = nil, nil
     local map
     map, pa, pb = State.PlayerPos()
     local view = viewRadius()
     if not map or map ~= polyMap or not view then hideAll(); return end
 
-    local half = Minimap:GetWidth() / 2
+    local half = minimapHalf()
+    if not half then hideAll(); return end
     scale = half / view                          -- pixels per yard
-    local tick = GetTime and GetTime() or 0
-    if not last.at or tick - last.at >= 1 then          -- settings that rarely change: once a second
-        last.at = tick
-        last.square = type(GetMinimapShape) == "function" and GetMinimapShape() ~= "ROUND"
-        last.rotate = GetCVar and GetCVar("rotateMinimap") == "1"
-    end
-    local square = last.square
-    rotate = last.rotate
+    local square, wantRot = refreshSettings()
+    rotate = wantRot
     local rim = half - 2
     local facing = 0
     cf, sf = 1, 0
     if rotate then
-        local f = GetPlayerFacing and GetPlayerFacing()
-        if type(f) == "number" and not IsSecret(f) then facing = f; cf, sf = cos(f), sin(f) end
+        local f = playerFacing()
+        if f then facing = f; cf, sf = cos(f), sin(f) end
     end
     -- nothing moved since the last drawing: keep it
     local dpa, dpb = pa - (last.pa or 1e9), pb - (last.pb or 1e9)
@@ -247,16 +280,16 @@ local function update()
     endDot:SetShown(ended)
 end
 
+-- the per-frame driver only runs while a trip is on (zero idle cost)
+local driver = CreateFrame("Frame")
 local function safeUpdate()
+    if not driver:IsShown() then return end
     local ok, err = pcall(update)
     if not ok and WS.failures and not WS.failures["minimap route"] then
         WS.failures["minimap route"] = tostring(err)
         if WS.Print then WS.Print("|cffff6060error|r in the minimap route: " .. tostring(err)) end
     end
 end
-
--- the per-frame driver only runs while a trip is on (zero idle cost)
-local driver = CreateFrame("Frame")
 driver:SetScript("OnUpdate", safeUpdate)
 driver:Hide()
 MR.Driver = driver
@@ -269,15 +302,18 @@ local function gate()
     else
         driver:Hide()
         pcall(hideAll)
-        -- a sleeping trip re-checks every 10 s in case no wake event comes (a landing, a docking)
+        -- a sleeping trip re-checks every 2 s in case no wake event comes (a landing, a docking)
         if trip and C_Timer and C_Timer.After and not sleepCheck then
             sleepCheck = true
-            C_Timer.After(10, function() sleepCheck = nil; pcall(gate) end)
+            C_Timer.After(2, function() sleepCheck = nil; pcall(gate) end)
         end
     end
 end
 MR.Gate = gate
 if WS.Nav and WS.Nav.On then WS.Nav.On(function() gate() end) end
+if type(hooksecurefunc) == "function" and Path and type(Path.Start) == "function" then
+    hooksecurefunc(Path, "Start", function() gate() end)
+end
 local wake = CreateFrame("Frame")
 wake:RegisterEvent("PLAYER_CONTROL_GAINED")
 wake:RegisterEvent("PLAYER_ENTERING_WORLD")

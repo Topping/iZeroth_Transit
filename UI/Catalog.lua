@@ -74,7 +74,7 @@ local TOWN_ALIAS = {
     xr = { "crossroads" }, ss = { "southshore" }, tm = { "tarren mill" }, gg = { "grom'gol" }, bb = { "booty bay" },
     mh = { "menethil harbor" }, gadz = { "gadgetzan" }, gad = { "gadgetzan" }, rat = { "ratchet" }, aub = { "auberdine" },
     ther = { "theramore" }, lhc = { "light's hope chapel" }, tp = { "thorium point" }, karg = { "kargath" },
-    ch = { "cenarion hold" }, mr = { "moonglade", "nighthaven" }, moon = { "moonglade", "nighthaven" },
+    ch = { "cenarion hold" }, mr = { "marshal's refuge", "moonglade", "nighthaven" }, moon = { "moonglade", "nighthaven" },
     ever = { "everlook" }, ston = { "stonard" }, neth = { "nethergarde keep" },
 }
 local DUNGEON_ALIAS = {
@@ -462,7 +462,7 @@ function Cat.IsUndiscovered(e)
     if type(e) ~= "table" or e.kind ~= "Flight master" then return false end
     local h = hubIndex()[e.key]
     if not (h and h.kind == "fp" and h.taxiNode) then return false end
-    local ok, known, n = pcall(State.KnownTaxi, false)
+    local ok, known, n = pcall(State.KnownTaxi, true)
     if not ok or type(known) ~= "table" or not Num(n) or n <= 0 then return false end
     return not known[h.taxiNode]
 end

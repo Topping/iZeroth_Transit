@@ -66,6 +66,10 @@ function Surface.SetScale(s)
     local ui = uiTable()
     if ui then ui.scale = s end
     for _, surf in ipairs(all) do applyScale(surf, s) end
+    local K = WS.Kit
+    if K and K.ScaledFrames then
+        for f in pairs(K.ScaledFrames) do K.Scale(f, s) end
+    end
     return s
 end
 

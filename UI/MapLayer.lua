@@ -91,6 +91,11 @@ function M.NewVesselPool(parent)
         items[i] = b
         return b
     end
+    local function hideMarker(b)
+        if not b then return end
+        if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(b) and GameTooltip.Hide then GameTooltip:Hide() end
+        b:Hide()
+    end
     function pool:Update(list, project, s)
         local n = 0
         s = s or 1
@@ -115,11 +120,11 @@ function M.NewVesselPool(parent)
                 if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(b) then showVesselTip(b) end
             end
         end
-        for i = n + 1, shown do if items[i] then items[i]:Hide() end end
+        for i = n + 1, shown do hideMarker(items[i]) end
         shown = n
         return n
     end
-    function pool:Hide() for i = 1, shown do if items[i] then items[i]:Hide() end end; shown = 0 end
+    function pool:Hide() for i = 1, shown do hideMarker(items[i]) end; shown = 0 end
     function pool:Count() return shown end
     function pool:Item(i) return items[i] end
     return pool
@@ -258,6 +263,14 @@ local function isDirty()
     return false
 end
 
+local function overlayScale()
+    local okO, es = Quiet("overlay GetEffectiveScale", overlay.GetEffectiveScale, overlay)
+    local okU, us = Quiet("UIParent GetEffectiveScale", UIParent.GetEffectiveScale, UIParent)
+    us = (okU and Num(us) and us > 0) and us or 1
+    local s = (okO and Num(es) or 1) / us
+    return s > 0 and s or 1
+end
+
 function M.Redraw()
     if not overlay then return end
     M.stats.lines, M.stats.dots, M.stats.pins = 0, 0, 0
@@ -269,9 +282,7 @@ function M.Redraw()
     local W, H = Num(overlay:GetWidth()) or 0, Num(overlay:GetHeight()) or 0
     if not (c and W > 0 and H > 0) then settle(0, 0, 0); isDirty(); return end
     M.stats.map = id
-    local okS, es = Quiet("overlay GetEffectiveScale", overlay.GetEffectiveScale, overlay)
-    local s = (okS and Num(es) or 1) / (UIParent:GetEffectiveScale() or 1)
-    if s <= 0 then s = 1 end
+    local s = overlayScale()
     R.s, R.thick, R.dashLen, R.gapLen, R.nl, R.nd, R.W, R.H = s, 3 / s, 9 / s, 6 / s, 0, 0, W, H
     local thick = R.thick
     local strokes = RG.Strokes(trip, c, { maxLines = MAX_LINES, reserve = ACTIVE_RESERVE, sx = W, sy = H, minStepSq = (1.5 / s) ^ 2 })
@@ -329,6 +340,12 @@ function M.Redraw()
 end
 
 -- the live boats and zeppelins of the shown continent (5 Hz while the map is up)
+local vc, vW, vH
+local function projectVessel(x, y)
+    local u, v = RG.WorldToMap(vc, x, y)
+    if not u or u < -0.02 or u > 1.02 or v < -0.02 or v > 1.02 then return nil end
+    return u * vW, v * vH
+end
 local function updateVessels()
     if not vesselPool then return end
     local f = wm()
@@ -338,14 +355,8 @@ local function updateVessels()
     if not (c and W > 0 and H > 0) then vesselPool:Hide(); return end
     local list = M.LiveVessels(c.cont)
     if not list then vesselPool:Hide(); return end
-    local okS, es = pcall(overlay.GetEffectiveScale, overlay)
-    local s = (okS and Num(es) or 1) / (UIParent:GetEffectiveScale() or 1)
-    if s <= 0 then s = 1 end
-    vesselPool:Update(list, function(x, y)
-        local u, v = RG.WorldToMap(c, x, y)
-        if not u or u < -0.02 or u > 1.02 or v < -0.02 or v > 1.02 then return nil end
-        return u * W, v * H
-    end, s)
+    vc, vW, vH = c, W, H
+    vesselPool:Update(list, projectVessel, overlayScale())
 end
 M.UpdateVessels = updateVessels
 function M.VesselCount() return vesselPool and vesselPool:Count() or 0 end
@@ -398,7 +409,7 @@ local function hasPin()
 end
 -- the "Route to Pin" pill shows while a user waypoint exists
 function M.UpdatePinButton()
-    if pinButton then pinButton:SetShown(hasPin()) end
+    if pinButton then Quiet("pinButton SetShown", pinButton.SetShown, pinButton, hasPin()) end
 end
 function M.PinButton() return pinButton end
 
@@ -452,12 +463,20 @@ function M.Hook()
         overlay:EnableMouse(false)
         vesselPool = M.NewVesselPool(overlay)
         local acc = 0
+        local function tickOverlay()
+            local wf = wm()
+            if not (wf and wf:IsShown()) and not dirty.shown and not dirty.force then return end
+            if isDirty() then M.Redraw() end
+            updateVessels()
+        end
         overlay:SetScript("OnUpdate", function(_, dt)
             acc = acc + (dt or 0)
             if acc < 0.2 then return end
             acc = 0
-            if isDirty() then M.Redraw() end
-            updateVessels()
+            local ok, err = pcall(tickOverlay)
+            if not ok and WS.failures and not WS.failures["MapLayer OnUpdate"] then
+                WS.failures["MapLayer OnUpdate"] = tostring(err)
+            end
         end)
     end
     if type(hooksecurefunc) == "function" and type(f.OnMapChanged) == "function" then
@@ -481,7 +500,7 @@ function M.State()
 end
 
 Nav.On(function(ev)
-    if ev == "start" then preview = nil end      -- Follow begins: the itinerary is the trip now
+    if ev == "start" or ev == "stop" or ev == "arrived" then preview = nil end      -- Follow begins or ends: clear preview
     if ev == "start" or ev == "replan" or ev == "polys" or ev == "stop" or ev == "arrived"
         or ev == "pause" or ev == "step" or ev == "refresh" then
         dirty.force = true; M.Redraw()

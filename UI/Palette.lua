@@ -59,6 +59,7 @@ local function focusEdit(v)
 end
 
 local function modKey(fn) return type(fn) == "function" and fn() and true or false end
+local function clickMode() return modKey(IsControlKeyDown) and "go" or modKey(IsShiftKeyDown) and "stop" or nil end
 
 local function setPlaceholder(text)
     local ph = surf:View().placeholder
@@ -206,21 +207,24 @@ end
 -- "Ctrl+Enter": once the plan is ready, start following it (the route sheet's Start button, pressed for the user)
 local goWatch = CreateFrame("Frame")
 goWatch:Hide()
+local function disarmGo()
+    st.go = nil
+    goWatch:Hide()
+end
 local function armGo()
-    st.go = { t0 = now(), at = now() }
+    st.go = { t0 = now(), at = 0 }
     goWatch:Show()
 end
 goWatch:SetScript("OnUpdate", function()
     local g = st.go
     if not g then goWatch:Hide(); return end
-    if now() - g.at < 0.1 then return end
+    if g.at > 0 and now() - g.at < 0.05 then return end
     g.at = now()
     local RS = WS.RouteSheet
     local sheet = RS and RS.State and RS.State()
-    if not sheet or sheet.err or now() - g.t0 > 30 then st.go = nil; goWatch:Hide(); return end
-    if sheet.shown and not sheet.loading then
-        st.go = nil
-        goWatch:Hide()
+    if not sheet or not sheet.shown or sheet.err or now() - g.t0 > 30 then disarmGo(); return end
+    if not sheet.loading then
+        disarmGo()
         RS.Follow()
     end
 end)
@@ -239,6 +243,11 @@ local function chooseAction(q, mode)
             Cat.PlanFastest(q.fastest, function(_, _, _, entry)
                 if entry then pick.onPick(entry, at)
                 elseif pick.onCancel then pick.onCancel() end
+            end)
+        elseif mode == "stop" and WS.RouteSheet and WS.RouteSheet.AddStop then
+            Cat.PlanFastest(q.fastest, function(res, why, _, entry)
+                if res and entry then WS.RouteSheet.AddStop(entry, at)
+                elseif WS.Print then WS.Print("cannot add stop: " .. tostring(why or "nothing found nearby")) end
             end)
         else
             WS.RouteSheet.PlanFastest(q.full or q.label, q.fastest, at)
@@ -290,7 +299,7 @@ local function makeTile(parent, tw)
     b.text:SetPoint("TOP", b.box, "BOTTOM", 0, -4)
     b:SetScript("OnEnter", tileEnter)
     b:SetScript("OnLeave", tileLeave)
-    b:SetScript("OnClick", function(self) chooseAction(self.action) end)
+    b:SetScript("OnClick", function(self) chooseAction(self.action, clickMode()) end)
     return b
 end
 
@@ -320,6 +329,7 @@ local function toggleFavorite(r)
 end
 
 local function starEnter(self)
+    if self.row and self.row.onHover then self.row.onHover(self.row) end
     if GameTooltip and GameTooltip.SetOwner then
         GameTooltip:SetOwner(self, "ANCHOR_TOP")
         GameTooltip:AddLine(Cat.IsFavorite(self.row.entry and self.row.entry.key) and "Remove from favorites" or "Add to favorites")
@@ -338,8 +348,7 @@ local function newRow(self, idx)
         r:SetScript("OnClick", function(_, btn)
             if btn == "RightButton" then toggleFavorite(r); return end
             selectRow(idx, false)
-            local mode = modKey(IsControlKeyDown) and "go" or modKey(IsShiftKeyDown) and "stop" or nil
-            activate(st.items[idx], mode)
+            activate(st.items[idx], clickMode())
         end)
         r.name:ClearAllPoints()
         r.name:SetPoint("TOPLEFT", r.tile, "TOPRIGHT", 10, 1)
@@ -350,6 +359,7 @@ local function newRow(self, idx)
         local star = CreateFrame("Button", nil, r)
         star:SetSize(24, 24)
         star:SetPoint("RIGHT", r, "RIGHT", -86, 0)
+        star:RegisterForClicks("LeftButtonUp", "RightButtonUp")
         star.icon = K.Icon(star, "star", 14, C.text2, 0.55)
         star.icon:SetPoint("CENTER", star, "CENTER")
         star.row = r
@@ -384,7 +394,7 @@ function View:placeRows(list, timeFn, y, base)
     return y
 end
 
-local function quickClick(self) chooseAction(self.quick) end
+local function quickClick(self) chooseAction(self.quick, clickMode()) end
 
 -- the shortcut chips (home, map pin), wrapping -> the y below them
 function View:placeShortcuts(y)
@@ -671,7 +681,9 @@ function View:buildKeys()
         if user and st.altEat == now() then                                        -- Alt+<digit> picked a row: not text
             st.altEat = nil
             local keep = st.sel
-            eb:SetText(st.lastText or "")
+            local prev = st.lastText or ""
+            eb:SetText(prev)
+            WS.Quiet("SetCursorPosition", eb.SetCursorPosition, eb, #prev)
             P.Select(keep, false)
             return
         end
@@ -688,7 +700,7 @@ function View:buildKeys()
     edit:SetScript("OnEnterPressed", function()
         local e = st.items[st.sel]
         if not e then return end
-        activate(e, modKey(IsControlKeyDown) and "go" or modKey(IsShiftKeyDown) and "stop" or nil)
+        activate(e, clickMode())
     end)
     local lastKeyAt, lastKey
     local function arrow(key)
@@ -701,17 +713,20 @@ function View:buildKeys()
     edit:SetScript("OnKeyDown", function(_, key)
         if key == "UP" or key == "DOWN" then arrow(key)
         elseif type(key) == "string" and string.match(key, "^[1-9]$") and modKey(IsAltKeyDown) then
+            st.altEat = now()
             local n = tonumber(key)
-            if n <= #st.items then st.altEat = now(); selectRow(n, true) end
+            if n <= #st.items then selectRow(n, true) end
         end
     end)
     edit:SetScript("OnTabPressed", function() arrow(modKey(IsShiftKeyDown) and "UP" or "TAB") end)
 end
 
 function View:buildScripts()
-    self.frame:SetScript("OnHide", function()
+    self.frame:HookScript("OnHide", function()
         self.edit:ClearFocus()
+        st.estimateAt = nil
         Jobs.CancelBackground("estimate")
+        if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
         st.demo = false
         if not st.pick then return end
         local h = self.host
@@ -723,6 +738,7 @@ function View:buildScripts()
         cancelPick()
     end)
     self.frame:SetScript("OnUpdate", function()
+        if not self.frame:IsShown() or self.frame.__closing then return end
         if st.guard > 0 then st.guard = st.guard - 1 end
         if st.estimateAt and now() >= st.estimateAt then queueEstimates() end
     end)
@@ -781,6 +797,7 @@ function P.Open(text, opts)
         text = opts.text
     end
     local v = build()
+    disarmGo()
     st.pick = (opts and (opts.onPick or opts.onCancel or opts.placeholder)) and opts or nil
     v.placeholder:SetText((st.pick and st.pick.placeholder) or "Search places")
     if WS.RouteSheet and WS.RouteSheet.IsShown() then WS.RouteSheet.Close() end
@@ -820,6 +837,7 @@ function P.Close(silent)
         return
     end
     v.edit:ClearFocus()
+    st.estimateAt = nil
     Jobs.CancelBackground("estimate")
     if silent then
         st.pick = nil

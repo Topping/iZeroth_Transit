@@ -287,6 +287,29 @@ function RG.PinStyle(state) return PIN_STYLE[state] or PIN_STYLE.next end
 -- 100 yd, else "<zone> (52.4, 28.1)"; every name keeps the "Map point" lead the planner and
 -- the pill show, and a click with no zone metadata is plain "Map point".
 local HUB_NEAR, DUNGEON_NEAR = 85, 100
+local zoneRectById
+local function zoneCoords(zoneId, cont, wx, wy)
+    if not zoneId then return nil end
+    local Cat = WS.Catalog
+    local zc = Cat and Cat.MapCorners and Cat.MapCorners(zoneId)
+    if zc and zc.cont == cont then
+        local zu, zv = RG.WorldToMap(zc, wx, wy)
+        if zu and zv and zu >= 0 and zu <= 1 and zv >= 0 and zv <= 1 then return zu, zv end
+    end
+    if not zoneRectById and type(TransitZones) == "table" then
+        zoneRectById = {}
+        for i = 1, #TransitZones do
+            local z = TransitZones[i]
+            if z and z[1] then zoneRectById[z[1]] = z end
+        end
+    end
+    local r = zoneRectById and zoneRectById[zoneId]
+    if r and r[2] == cont and r[4] > r[3] and r[6] > r[5] then
+        return (r[6] - wy) / (r[6] - r[5]), (r[4] - wx) / (r[4] - r[3])
+    end
+    return nil
+end
+
 function RG.PointEntry(cont, wx, wy, u, v)
     local Cat = WS.Catalog
     local name = "Map point"
@@ -302,7 +325,10 @@ function RG.PointEntry(cont, wx, wy, u, v)
             for _, e in ipairs(list) do
                 if e.map == cont and type(e.x) == "number" and type(e.y) == "number" then
                     local d = (e.x - wx) ^ 2 + (e.y - wy) ^ 2
-                    if d <= bestD then bestD, bestName = d, e.name end
+                    if d <= bestD then
+                        bestD = d
+                        bestName = (e.kind == "Flight master" or e.kind == "Inn" or e.dungeon or not Cat.Town) and e.name or Cat.Town(e.name)
+                    end
                 end
             end
         end
@@ -316,10 +342,15 @@ function RG.PointEntry(cont, wx, wy, u, v)
             end
         end
     end
+    local zoneId = WS.Ground and WS.Ground.ZoneAt and WS.Ground.ZoneAt(cont, wx, wy)
     if bestName and bestName ~= "" then
         name = "Map point near " .. bestName
-    elseif zone and zone ~= "" and zone ~= "Unknown" and u and v and WS.Ground and WS.Ground.ZoneAt and WS.Ground.ZoneAt(cont, wx, wy) then
-        name = string.format("Map point \194\183 %s (%.1f, %.1f)", zone, u * 100, v * 100)
+    elseif zone and zone ~= "" and zone ~= "Unknown" and zoneId then
+        local zu, zv = zoneCoords(zoneId, cont, wx, wy)
+        zu, zv = zu or u, zv or v
+        if zu and zv then
+            name = string.format("Map point \194\183 %s (%.1f, %.1f)", zone, zu * 100, zv * 100)
+        end
     end
     return { key = string.format("pt:%d:%d:%d", cont, floor(wx), floor(wy)), name = name, zone = zone,
         kind = "Map point", icon = "pin", map = cont, x = wx, y = wy, transient = true }
@@ -345,6 +376,7 @@ function RG.RouteTo(entry, shift, ctrl)
     if shift and RS and type(RS.AddStop) == "function" then
         RS.AddStop(entry, nil)
     elseif ctrl and not shift and Nav and type(Nav.Plan) == "function" and type(Nav.Follow) == "function" then
+        if RS and RS.IsShown and RS.IsShown() and RS.Close then RS.Close() end
         Nav.Plan(entry, function(res, ctx, why)
             if not res then
                 if WS.Print then WS.Print("no route there: " .. tostring(ctx or why or "no way found")) end
@@ -368,14 +400,18 @@ function RG.PreviewTrip(p)
     elseif type(res) == "table" then
         if type(which) == "number" and which > 1 and res.alternatives and res.alternatives[which - 1] then it = res.alternatives[which - 1]
         else it = res.best end
+    elseif type(p.multi) == "table" and type(p.multi.legs) == "table" then
+        local l1 = p.multi.legs[1]
+        it = l1 and (l1.it or (l1.res and l1.res.best)) or nil
     end
     if not (it and it.legs) then p._trip = nil; return nil end
     local t = p._trip
-    if t and t._it == it and t._polys == p.polys and t._dest == p.dest and t._stops == p.stops and t._multi == p.multi then return t end
-    t = { res = { best = it, alternatives = {} }, dest = p.dest, polys = p.polys, preview = true, _rev = 1, stopIdx = 1,
-        _it = it, _polys = p.polys, _dest = p.dest, _stops = p.stops, _multi = p.multi }
+    if t and t._it == it and t._polys == p.polys and t._dest == p.dest and t._stops == p.stops and t._multi == p.multi and t._pbs == p.polysByStop then return t end
+    t = { res = { best = it, alternatives = {} }, dest = p.dest or (type(p.stops) == "table" and p.stops[1]) or nil, polys = p.polys,
+        preview = true, _rev = 1, stopIdx = 1,
+        _it = it, _polys = p.polys, _dest = p.dest, _stops = p.stops, _multi = p.multi, _pbs = p.polysByStop }
     if type(p.stops) == "table" and #p.stops >= 2 and type(p.multi) == "table" and p.multi.legs then
-        t.stops, t.multi, t.polysByStop = p.stops, p.multi, {}
+        t.stops, t.multi, t.polysByStop = p.stops, p.multi, p.polysByStop or {}
     end
     p._trip = t
     return t

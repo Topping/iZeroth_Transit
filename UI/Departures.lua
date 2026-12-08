@@ -224,11 +224,11 @@ function View:row(i)
     r.icon:SetPoint("CENTER", r.tile, "CENTER")
     r.title = K.Text(r, SIZE.body, C.text, "medium")
     r.title:SetPoint("TOPLEFT", r, "TOPLEFT", 52, -12)
-    r.titleW = w - 52 - 76
+    r.titleW = w - 52 - 96
     r.title:SetWidth(r.titleW)
     r.sub = K.Text(r, SIZE.label, C.text2, "regular")
     r.sub:SetPoint("TOPLEFT", r, "TOPLEFT", 52, -31)
-    r.sub:SetWidth(w - 52 - 80)
+    r.sub:SetWidth(w - 52 - 100)
     r.time = K.Text(r, 15, C.teal, "medium", { justify = "RIGHT" })
     r.time:SetPoint("TOPRIGHT", r, "TOPRIGHT", -10, -11)
     r.tagFrame = CreateFrame("Frame", nil, r)
@@ -288,6 +288,7 @@ end
 
 function View:render()
     if not self.content then return end
+    if self.host and KIND_FILTER[st.filter] then st.filter = "nearby" end
     local list = D.Rows(st.filter)
     self.shown = list
     for _, r in ipairs(self.rows) do r:Hide() end
@@ -393,7 +394,8 @@ function View:buildFrame()
         frame:EnableMouse(true)
         frame:Hide()
         K.Panel(frame)
-        if type(UISpecialFrames) == "table" then table.insert(UISpecialFrames, "TransitDeparturesFrame") end
+        K.SpecialFrame("TransitDeparturesFrame")
+        K.Scale(frame)
         K.Place(frame, "departures", FLOAT_POS)
         K.Draggable(frame, "departures")
         local title = K.Text(frame, SIZE.headline, C.text, "medium")
@@ -406,6 +408,7 @@ function View:buildFrame()
         local _, content = floatingScroller(frame, W, y - 34, 10)
         self.content = content
         frame:SetScript("OnUpdate", function(_, dt)
+            if not (frame:IsShown() and self == surf.cur) then return end
             local ok, err = pcall(self.tick, self, dt)
             if not ok then   -- one-shot: record it and stop ticking rather than erroring every frame
                 WS.failures["Departures OnUpdate"] = tostring(err)
@@ -483,6 +486,7 @@ function D.Open()
     local f = v.frame
     if v.host then f:Show(); onShow(v); return end
     if not f:IsShown() or f.__closing then
+        K.Scale(f)
         K.Place(f, "departures", FLOAT_POS)
         K.FadeIn(f)
     end

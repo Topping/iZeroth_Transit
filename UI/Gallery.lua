@@ -46,13 +46,13 @@ local function build()
     local function lab(s, y) local l = K.Text(frame, SIZE.label, C.text2, "medium"); l:SetPoint("TOPLEFT", 20, y); l:SetText(s) end
     lab("Icons", -56)
     for i, name in ipairs(K.ICONS) do
-        local col, row = (i - 1) % 9, math.floor((i - 1) / 9)
+        local col, row = (i - 1) % 10, math.floor((i - 1) / 10)
         local ic = K.Icon(frame, name, 20, i % 3 == 0 and C.teal or C.text)
-        ic:SetPoint("TOPLEFT", 20 + col * 54, -76 - row * 44)
-        local n = K.Text(frame, 9, C.text2, "regular", { width = 52 }); n:SetPoint("TOP", ic, "BOTTOM", 0, -3); n:SetText(name)
+        ic:SetPoint("TOPLEFT", 20 + col * 48, -76 - row * 35)
+        local n = K.Text(frame, 9, C.text2, "regular", { width = 46 }); n:SetPoint("TOP", ic, "BOTTOM", 0, -2); n:SetText(name)
     end
-    lab("Type", -214)
-    local y = -232
+    lab("Type", -220)
+    local y = -236
     for _, s in ipairs({ { SIZE.headline, "10:56 headline", "medium" }, { SIZE.input, "Search input 15", "regular" }, { SIZE.body, "Body 13 primary", "medium" },
         { SIZE.small, "Secondary 12", "regular" }, { SIZE.label, "Section label 11", "medium" } }) do
         local f = K.Text(frame, s[1], s[1] == SIZE.small and C.text2 or C.text, s[3]); f:SetPoint("TOPLEFT", 20, y); f:SetText(s[2]); y = y - s[1] - 8

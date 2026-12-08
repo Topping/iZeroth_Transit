@@ -96,7 +96,7 @@ local function continentOf(id)
     for _ = 1, 8 do
         local info = cur and mapInfo(cur)
         if not info then break end
-        if info.mapType == 2 then return cur end
+        if info.mapType == 2 or cur == 2521 then return cur end
         local p = Num(info.parentMapID)
         if not p or p == 0 or p == cur then break end
         cur = p
@@ -437,6 +437,15 @@ local function drawPlayer()
 end
 
 -- the live boats and zeppelins of the shown continent
+local vc, vW, vH, vox, voy
+local function projectVessel(wx, wy)
+    local u, v = RG.WorldToMap(vc, wx, wy)
+    if not u then return nil end
+    local x, y = proj(u, v)
+    x, y = x - vox, y - voy
+    if x < -12 or y < -12 or x > vW + 12 or y > vH + 12 then return nil end
+    return x, y
+end
 local function drawVessels()
     local pool = ui.vessels
     if not pool then return end
@@ -444,16 +453,10 @@ local function drawVessels()
     local ML = WS.MapLayer
     local list = c and ML and ML.LiveVessels and ML.LiveVessels(c.cont)
     if not list then pool:Hide(); return end
-    local w, h = viewSize()
-    local ox, oy = st.ox or 0, st.oy or 0
-    pool:Update(list, function(wx, wy)
-        local u, v = RG.WorldToMap(c, wx, wy)
-        if not u then return nil end
-        local x, y = proj(u, v)
-        x, y = x - ox, y - oy
-        if x < -12 or y < -12 or x > w + 12 or y > h + 12 then return nil end
-        return x, y
-    end, 1)
+    vc = c
+    vW, vH = viewSize()
+    vox, voy = st.ox or 0, st.oy or 0
+    pool:Update(list, projectVessel, 1)
 end
 
 -- slide the laid-out canvas and marks by (ox, oy) px (a drag between relayouts)
@@ -632,10 +635,15 @@ function M.SetPreview(p)
     redrawShown()
 end
 function M.GetPreview() return preview end
--- Preview(dest, res, which, polys): itinerary `which` (1 = best, 2.. = alternatives) of plan `res`
--- to dest, on this map and on the world map; Preview() clears
+-- Preview(dest, res, which, polys) or Preview(previewTable): itinerary `which` (1 = best, 2.. = alternatives)
+-- of plan `res` to dest, on this map and on the world map; Preview() clears
 function M.Preview(dest, res, which, polys)
-    local p = (dest or res) and { dest = dest, res = res, which = which, polys = polys } or nil
+    local p
+    if type(dest) == "table" and res == nil and which == nil and polys == nil and (dest.res or dest.which or dest.multi or dest.stops) then
+        p = dest
+    elseif dest or res then
+        p = { dest = dest, res = res, which = which, polys = polys }
+    end
     M.SetPreview(p)
     if WS.MapLayer and WS.MapLayer.SetPreview then WS.MapLayer.SetPreview(p) end
 end
@@ -715,8 +723,16 @@ local function installInput(c, clip, shownFrame)
         local x, y = cursor()
         zoomBy((delta or 0) > 0 and 1.25 or 1 / 1.25, x, y)
     end)
+    clip:HookScript("OnHide", function()
+        drag = nil
+        use(c)
+        if (st.ox and st.ox ~= 0) or (st.oy and st.oy ~= 0) then
+            setOffset(0, 0)
+            st.dirty = true
+        end
+    end)
     local acc, vacc = 0, 0
-    clip:SetScript("OnUpdate", function(_, dt)
+    local function step(dt)
         use(c)
         if drag and st.art then
             local x, y = cursor()
@@ -742,6 +758,12 @@ local function installInput(c, clip, shownFrame)
         elseif st.art then
             drawPlayer()
             if vacc >= 0.25 then vacc = 0; drawVessels() end      -- the vessels glide at 4 Hz
+        end
+    end
+    clip:SetScript("OnUpdate", function(_, dt)
+        local ok, err = pcall(step, dt)
+        if not ok and WS.failures and not WS.failures["PhoneMap OnUpdate"] then
+            WS.failures["PhoneMap OnUpdate"] = tostring(err)
         end
     end)
 end
@@ -834,15 +856,12 @@ local function buildWindow()
     use(FLOAT)
     local frame = CreateFrame("Frame", "TransitMapFrame", UIParent)
     frame:SetSize(WIN_W, WIN_H)
-    frame:SetFrameStrata("DIALOG")
+    frame:SetFrameStrata("HIGH")
     frame:EnableMouse(true)
     frame:Hide()
     K.Panel(frame)
-    if type(UISpecialFrames) == "table" then
-        local have = false
-        for _, n in ipairs(UISpecialFrames) do if n == "TransitMapFrame" then have = true; break end end
-        if not have then table.insert(UISpecialFrames, "TransitMapFrame") end
-    end
+    K.SpecialFrame("TransitMapFrame")
+    K.Scale(frame)
     K.Place(frame, "map", FLOAT_POS)
     ui.frame, ui.page = frame, frame
     -- header: the drag handle, the title, the continent chips, then the buttons from the right
@@ -928,12 +947,16 @@ end
 -- focus = { map, x, y } (centre there), preview = (see SetPreview)
 function M.Open(opts)
     opts = opts or {}
-    if opts.preview then M.SetPreview(opts.preview) end
+    if opts.preview then
+        M.SetPreview(opts.preview)
+        if WS.MapLayer and WS.MapLayer.SetPreview then WS.MapLayer.SetPreview(opts.preview) end
+    end
     if phoneOn() and not opts.floating then
         WS.Phone.Open("map")
         return
     end
     local frame = buildWindow()
+    K.Scale(frame)
     if not frame:IsShown() or frame.__closing then
         K.Place(frame, "map", FLOAT_POS)
         K.FadeIn(frame)
@@ -980,7 +1003,7 @@ taxiEv:RegisterEvent("TAXIMAP_CLOSED")
 taxiEv:SetScript("OnEvent", function() M.ClearFlightMasters(); HOST.st.dirty = true; FLOAT.st.dirty = true end)
 
 Nav.On(function(ev)
-    if ev == "start" then preview = nil end      -- Follow begins: the itinerary is the trip now
+    if ev == "start" or ev == "stop" or ev == "arrived" then preview = nil end      -- Follow begins or ends: clear preview
     if ev == "start" or ev == "replan" or ev == "polys" or ev == "stop" or ev == "arrived"
         or ev == "pause" or ev == "step" or ev == "refresh" then
         redrawShown()

@@ -9,11 +9,20 @@
 		if Transit and Transit.UI and Transit.UI.ToggleDepartures then Transit.UI.ToggleDepartures() end
 	</Binding>
 	<Binding name="TRANSIT_SHEET">
-		if Transit and Transit.RouteSheet and Transit.RouteSheet.ToggleCurrent then Transit.RouteSheet.ToggleCurrent()
-		elseif Transit and Transit.RouteSheet and Transit.Nav and Transit.Nav.Trip and Transit.Nav.Trip() then
-			if Transit.RouteSheet.IsShown and Transit.RouteSheet.IsShown() then Transit.RouteSheet.Close()
-			elseif Transit.RouteSheet.OpenTrip then Transit.RouteSheet.OpenTrip()
-			elseif Transit.RouteSheet.ShowTrip then Transit.RouteSheet.ShowTrip() end
+		if Transit and Transit.RouteSheet then
+			local RS, Ph, Nav = Transit.RouteSheet, Transit.Phone, Transit.Nav
+			if RS.ToggleCurrent then RS.ToggleCurrent()
+			elseif RS.Hosted and RS.Hosted() and Ph then
+				if RS.IsShown and RS.IsShown() and Ph.IsShown and Ph.IsShown() and Ph.App and Ph.App() == "transit" then
+					if Ph.Hide then Ph.Hide() end
+				elseif Nav and Nav.Trip and Nav.Trip() then
+					if RS.ShowTrip then RS.ShowTrip() end
+				end
+			elseif RS.IsShown and RS.IsShown() then RS.Close()
+			elseif Nav and Nav.Trip and Nav.Trip() then
+				if RS.OpenTrip then RS.OpenTrip()
+				elseif RS.ShowTrip then RS.ShowTrip() end
+			end
 		end
 	</Binding>
 	<Binding name="TRANSIT_PIN">

@@ -84,13 +84,10 @@ function View:buildFrame()
         K.Panel(frame)
         frame:SetFrameStrata("DIALOG")
         frame:EnableMouse(true)
+        K.SpecialFrame("TransitFriendsFrame")
+        K.Scale(frame)
         K.Place(frame, "friends", { "CENTER", UIParent, "CENTER", 0, 60 })
         K.Draggable(frame, "friends")
-        if type(UISpecialFrames) == "table" then
-            local seen = false
-            for _, n in ipairs(UISpecialFrames) do if n == "TransitFriendsFrame" then seen = true; break end end
-            if not seen then table.insert(UISpecialFrames, "TransitFriendsFrame") end
-        end
         self.closeBtn = K.Button(frame, nil, "ghost", { icon = "close", height = 26, onClick = function() FUI.Close() end })
         self.closeBtn:SetWidth(26)
         self.closeBtn:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -12, -12)
@@ -150,7 +147,7 @@ function View:build()
     card:SetSize(W - 24, 52)
     card.bg = K.Slice(card, "rr8", "BACKGROUND", 0)
     card.bg:SetVertexColor(1, 1, 1, A.soft)
-    self.statusText = K.Text(card, SIZE.small, C.text, "regular", { wrap = true, width = W - 110 })
+    self.statusText = K.Text(card, SIZE.small, C.text, "regular", { wrap = true, width = W - 118 })
     self.statusText:SetPoint("LEFT", card, "LEFT", 12, 0)
     self.statusBtn = K.Button(card, "Cancel", "ghost", { height = 26, onClick = function() Friends.CancelOutgoing() end })
     self.statusBtn:SetWidth(64)
@@ -207,10 +204,14 @@ function View:placeRequests(y, nl)
         c:ClearAllPoints()
         c:SetPoint("TOPLEFT", self.body, "TOPLEFT", 12, y)
         c:Show()
-        self:tickRequests()
         y = y - 96
     end
+    self:tickRequests()
     return y - 4, nl
+end
+
+local function friendRowClick(self)
+    if self.friend then Friends.Request(self.friend) end
 end
 
 -- 3. online friends -> the y below them
@@ -224,16 +225,19 @@ function View:placeFriends(y)
     end
     for i, f in ipairs(list) do
         local r = self.friendRows[i]
-        if not r then r = K.Row(self.body, self.W - 12); self.friendRows[i] = r end
-        local friend = f
+        if not r then
+            r = K.Row(self.body, self.W - 12)
+            r:SetScript("OnClick", friendRowClick)
+            self.friendRows[i] = r
+        end
+        r.friend = f
         r:ClearAllPoints()
         r:SetPoint("TOPLEFT", self.body, "TOPLEFT", 6, y)
         K.SetIcon(r.icon, "locate")
-        r.name:SetText(friend.display)
-        local sub = friend.area ~= "" and friend.area or (friend.transport == "bnet" and "Battle.net" or "Online")
+        r.name:SetText(f.display)
+        local sub = f.area ~= "" and f.area or (f.transport == "bnet" and "Battle.net" or "Online")
         r.sub:SetText(sub)
         r.right:SetText("Find")
-        r:SetScript("OnClick", function() Friends.Request(friend) end)
         r:Show()
         y = y - ROW_H
     end
@@ -275,7 +279,8 @@ function View:refresh()
         local cap = MAX_FLOAT_H
         local okU, uh = WS.Quiet("UIParent GetHeight", UIParent.GetHeight, UIParent)
         uh = okU and WS.Num(uh)
-        if uh and uh > 200 then cap = min(cap, floor(uh * 0.78)) end
+        local fs = (WS.Num(frame.__uiScale) and frame.__uiScale > 0) and frame.__uiScale or 1
+        if uh and uh > 200 then cap = min(cap, floor((uh / fs) * 0.78)) end
         self.height = h
         self.body:SetHeight(max(10, h))
         frame:SetHeight(min(h + HEAD_H + 8, cap))
@@ -300,6 +305,10 @@ function FUI.Open()
         frame.__closing = nil; frame:SetAlpha(1); frame:Show()
         if host.onShow then host.onShow() end
     else
+        if not frame:IsShown() or frame.__closing then
+            K.Scale(frame)
+            K.Place(frame, "friends", { "CENTER", UIParent, "CENTER", 0, 60 })
+        end
         K.FadeIn(frame)
     end
 end

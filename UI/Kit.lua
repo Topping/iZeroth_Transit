@@ -251,6 +251,10 @@ function K.Panel(frame, opts)
         bg.fill:SetVertexColor(C.panel[1], C.panel[2], C.panel[3], A.panel)
         bg.border = K.Slice(frame, "rr14b", "BACKGROUND", -5)
         bg.border:SetVertexColor(1, 1, 1, A.border)
+        local okP, par = pcall(frame.GetParent, frame)
+        if not okP or par == nil or par == UIParent then
+            Quiet("SetToplevel", frame.SetToplevel, frame, true)
+        end
     end
     frame.bg = bg
     return frame
@@ -419,6 +423,15 @@ function K.Draggable(frame, key, handle)
         frame.__dragging = nil
         K.SavePos(frame, key)
     end)
+    local function resetDrag()
+        if frame.__dragging then
+            Quiet("StopMovingOrSizing", frame.StopMovingOrSizing, frame)
+            frame.__dragging = nil
+        end
+    end
+    frame:HookScript("OnHide", resetDrag)
+    local dragWatch = CreateFrame("Frame", nil, frame)
+    dragWatch:SetScript("OnHide", resetDrag)
 end
 
 -- Register a frame name with the client's Escape handling: once, and never an error when the table is missing.
@@ -429,21 +442,42 @@ function K.SpecialFrame(name)
     return true
 end
 
--- Apply the floating-window scale (Surface.Scale, TransitDB.ui.scale) to a standalone frame (e.g. TransitPill).
+-- Apply the floating-window scale (Surface.Scale, TransitDB.ui.scale) to a standalone frame (e.g. TransitMapFrame).
 -- Never use it on a hosted view: the phone owns its own scale.
-function K.Scale(frame)
+local scaledFrames = setmetatable({}, { __mode = "k" })
+K.ScaledFrames = scaledFrames
+function K.Scale(frame, s)
     if type(frame) ~= "table" or type(frame.SetScale) ~= "function" then return end
+    scaledFrames[frame] = true
     local S = WS.Surface
-    local s = (S and S.Scale and S.Scale()) or 1
+    s = s or (S and S.Scale and S.Scale()) or 1
     if frame.__uiScale ~= s then
         if pcall(frame.SetScale, frame, s) then frame.__uiScale = s end
     end
+end
+
+local function syncDialogStrata(frame)
+    local okS, cur = pcall(frame.GetFrameStrata, frame)
+    cur = okS and not WS.IsSecret(cur) and cur or nil
+    if cur == "DIALOG" or frame.__baseStrata == "DIALOG" then
+        frame.__baseStrata = "DIALOG"
+        local wm = type(WorldMapFrame) == "table" and WorldMapFrame or nil
+        local okShown, wmShown = false, false
+        if wm and type(wm.IsShown) == "function" then okShown, wmShown = pcall(wm.IsShown, wm) end
+        local okWS, wmStrata = false, nil
+        if okShown and wmShown and type(wm.GetFrameStrata) == "function" then okWS, wmStrata = pcall(wm.GetFrameStrata, wm) end
+        local want = (okShown and wmShown and okWS and not WS.IsSecret(wmStrata) and (wmStrata == "FULLSCREEN" or wmStrata == "FULLSCREEN_DIALOG"))
+            and "FULLSCREEN_DIALOG" or "DIALOG"
+        if cur ~= want then Quiet("SetFrameStrata", frame.SetFrameStrata, frame, want) end
+    end
+    Quiet("Raise", frame.Raise, frame)
 end
 
 -- Fade in and rise 8 px (180 ms); fade out (120 ms) then hide.
 function K.FadeIn(frame)
     local a = frame.__anchor
     frame:SetAlpha(0)
+    syncDialogStrata(frame)
     frame:Show()
     frame.__closing = nil
     K.Tween(frame, "intro", 0, 1, K.MOTION.inDur, function(v)
