@@ -92,8 +92,19 @@ function MB.Build()
     button:RegisterForDrag("LeftButton")
     button:SetScript("OnDragStart", function(self) self:SetScript("OnUpdate", onDragUpdate) end)
     button:SetScript("OnDragStop", function(self) self:SetScript("OnUpdate", nil) end)
+    button:HookScript("OnHide", function(self) self:SetScript("OnUpdate", nil) end)
     button:SetScript("OnClick", function(_, which)
-        if which == "RightButton" and Nav.Trip() then WS.RouteSheet.ShowTrip()
+        local shift = IsShiftKeyDown and IsShiftKeyDown()
+        local ctrl = IsControlKeyDown and IsControlKeyDown()
+        if which == "RightButton" then
+            if ctrl then
+                if Nav.Trip() then Nav.Stop() end
+            elseif shift then
+                if WS.UI and WS.UI.ToggleMap then WS.UI.ToggleMap() end
+            elseif Nav.Trip() then WS.RouteSheet.ShowTrip()
+            elseif WS.UI and WS.UI.ToggleMap then WS.UI.ToggleMap() end
+        elseif shift then
+            if WS.UI and WS.UI.ToggleDepartures then WS.UI.ToggleDepartures() end
         elseif badgeN > 0 and WS.FriendsUI then WS.FriendsUI.Open()
         else WS.Palette.Toggle() end
     end)
@@ -101,12 +112,24 @@ function MB.Build()
         if GameTooltip and GameTooltip.SetOwner then
             GameTooltip:SetOwner(self, "ANCHOR_LEFT")
             GameTooltip:AddLine("Transit")
+            local trip = Nav.Trip()
+            if trip then
+                local dest = type(trip.dest) == "table" and trip.dest.name or nil
+                local st = WS.Pill and WS.Pill.State and WS.Pill.State()
+                local what = st and (st.line1 or st.ringText)
+                local line = "Going to " .. tostring(dest or "your destination")
+                if type(what) == "string" and what ~= "" then line = line .. ": " .. what end
+                GameTooltip:AddLine(line, C.teal[1], C.teal[2], C.teal[3])
+            end
             if badgeN > 0 then
                 GameTooltip:AddLine(badgeN == 1 and "1 friend wants to find you: click to answer." or (badgeN .. " friends want to find you: click to answer."), 0.94, 0.62, 0.15)
-            else
-                GameTooltip:AddLine("Click to search places. Drag to move.", 0.55, 0.58, 0.62)
             end
-            if Nav.Trip() then GameTooltip:AddLine("Right-click for the route.", 0.55, 0.58, 0.62) end
+            GameTooltip:AddLine("Click: Search places \194\183 Shift-click: Departures", 0.55, 0.58, 0.62)
+            if trip then
+                GameTooltip:AddLine("Right-click: Current route \194\183 Shift-right-click: Map \194\183 Ctrl-right-click: Stop", 0.55, 0.58, 0.62)
+            else
+                GameTooltip:AddLine("Right-click: Azeroth Map \194\183 Drag: Move", 0.55, 0.58, 0.62)
+            end
             GameTooltip:Show()
         end
     end)

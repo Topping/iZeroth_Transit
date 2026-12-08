@@ -1,6 +1,6 @@
 ## Interface: 16001
 ## Title: iZeroth: Transit
-## Notes: Route planner, live departures, and interactive map on iZeroth — walk, ride, flights, boats, zeppelins, trams, portals, hearth, and teleports. /transit
+## Notes: Standalone route planner, live departures board, and interactive map — terrain navmesh, flights, boats, zeppelins, trams, portals, hearth, and teleports. /transit
 ## Author: Topping
 ## Version: @project-version@
 ## IconTexture: Interface\AddOns\iZeroth_Transit\Media\i-route

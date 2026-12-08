@@ -212,7 +212,7 @@ local HELP = {
     "/transit  - open the search (also: the minimap button, the key binding, Directions on the world map)",
     "/transit <place>  - lead me there now and print the itinerary (debugging; inn:<name> for inns)",
     "/transit #<n>  - pick from the last list;  /transit pin  - go to my map pin",
-    "/transit rest  |  /transit mail  |  /transit bank  |  /transit auction  |  /transit repair  |  /transit trainer  - route to the nearest one",
+    "/transit rest  |  /transit mail  |  /transit bank  |  /transit ah  |  /transit repair  |  /transit trainer  - route to the nearest one",
     "/transit home  - go to my hearthstone bind inn;  /transit map  - show or hide the world map",
     "/transit friend [name]  - find a friend (opens picker, or requests location from <name>)",
     "/transit departures  - the live board of boats, zeppelins and trams (Esc closes it)",

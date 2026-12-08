@@ -33,6 +33,13 @@
 * **Waypoint and navigation.** The waypoint follows the route, with a navigation pill and a minimap route line.
 * **Optional runtime POI adapter.** Described under Dependencies above: zero-dependency, read-only, and cleanly hidden when no POI provider is loaded.
 
+## Standalone desktop
+
+* **Azeroth Map** (`/transit map`). A standalone interactive map with pan and zoom and a tab for each continent, Zephras Isle included. Pick a destination and the route previews live on the map before you click Start. Sea and air vessels follow the curved paths from the game's own data, and boats and zeppelins move on the map as they sail.
+* **Spotlight search palette.** Type what you would say in chat: nicknames and acronyms (`sw`, `if`, `uc`, `xr`, `gg`, `zg`, `brm`, and more), the 25 dungeon and raid entrances (physical entrances, from DB2), and services such as `bank`, `ah`, `mail`, and `repair`. Star a place (`★`) to keep it in **Favorites**. `Ctrl+Enter` plans and goes, `Shift+Enter` adds the place as a stop, and `Alt+1`..`Alt+9` pick a result.
+* **In-world guidance.** The navigation pill carries a terrain-lookahead compass arrow, redrawn every frame. Elevators prompt you automatically, and a missed boat or a cross-continent voyage is tracked and re-planned without any input. Optional, subtle sound cues can be switched on in settings, and the floating panels scale from 80% to 140%.
+* **Minimap button.** Click for search, Shift-click for Departures. Right-click opens the current route, or the map when no trip is running. Shift-right-click opens the map, Ctrl-right-click stops the trip, and you can drag the button around the rim.
+
 ## Smart Nav (v0.4.0)
 
 Transit owns its whole offline geometry and DB2 pipeline, so the navmesh understands how the game actually plays, not just raw distance. Costs are in seconds, driven by your live movement state:
@@ -57,13 +64,24 @@ The nav packs for Eastern Kingdoms, Kalimdor, and Zephras Isle total about 22.8 
 | `/transit rest` / `/transit mail` (`/transit mailbox`) | Route to the nearest faction-safe rest area or mailbox (needs the optional POI adapter). |
 | `/transit friend [name]` | Find a friend: opens the picker, or requests the location from `<name>`. |
 | `/transit departures` (`/transit board`) | Show or hide the live board of boats, zeppelins and trams (Esc closes it). |
+| `/transit map` | Show or hide the Azeroth Map. |
+| `/transit home` | Plan to your hearthstone bind inn. |
+| `/transit bank` / `ah` / `repair` / `trainer` | Route to the nearest bank, auction house, repair vendor, or class trainer (needs the optional POI adapter). |
 | `/transit minimap` | Show or hide the minimap button. |
 | `/transit stop` | Stop the trip and clear the waypoint. |
 | `/transit status` | Learned speeds, known flight masters, hearthstone, teleports, transport timings, search timings, failed API calls. |
 | `/transit selftest` | Run the Lua planner on the fixed cases in `Data/SelfTest.lua` and compare with the JS planner's answers. |
 | `/transit ui` | Show the component gallery with a canned plan. |
 
-**Key binding:** *Options > Key Bindings > AddOns > Transit > Open Transit* toggles the search palette.
+**Key bindings** (*Options > Key Bindings > AddOns > Transit*):
+
+* **Open Transit** toggles the search palette.
+* **Map** toggles the Azeroth Map.
+* **Departures** toggles the live board.
+* **Route sheet** toggles the route of the trip you are following.
+* **Pin** plans to your world-map pin.
+* **Next stop** skips ahead to the next stop of the trip.
+* **Stop** ends the trip and clears the waypoint.
 
 ## Development
 
