@@ -11,9 +11,9 @@ WS.FriendsUI = FUI
 
 local K, Friends = WS.Kit, WS.Friends
 local C, A, SIZE = K.C, K.A, K.SIZE
-local floor, max = math.floor, math.max
+local floor, max, min = math.floor, math.max, math.min
 
-local ROW_H = 44
+local ROW_H, HEAD_H, MAX_FLOAT_H = 44, 50, 480
 
 local function now() return GetTime and GetTime() or 0 end
 
@@ -22,7 +22,7 @@ View.__index = View
 local function newView(host, spec)
     return setmetatable({ W = host and host.width or spec.W, reqCards = {}, friendRows = {}, labels = {} }, View)
 end
-local surf = WS.Surface.New("friends", { newView = newView, floating = { W = 360 } })
+local surf = WS.Surface.New("friends", { newView = newView, floating = { W = 400 } })
 FUI.Surface = surf
 
 -- host = { parent, width, onShow(), onBack(), active() -> bool } or nil
@@ -34,9 +34,9 @@ function FUI.IsShown() surf:Sync(); return surf:IsShown() end
 
 function View:label(i, text, y)
     local l = self.labels[i]
-    if not l then l = K.Text(self.frame, SIZE.label, C.text2, "medium"); self.labels[i] = l end
+    if not l then l = K.Text(self.body, SIZE.label, C.text2, "medium"); self.labels[i] = l end
     l:ClearAllPoints()
-    l:SetPoint("TOPLEFT", self.frame, "TOPLEFT", 16, y)
+    l:SetPoint("TOPLEFT", self.body, "TOPLEFT", 16, y)
     l:SetText(text)
     l:Show()
     return y - 20
@@ -44,7 +44,7 @@ end
 
 function View:makeReqCard()
     local W = self.W
-    local c = CreateFrame("Frame", nil, self.frame)
+    local c = CreateFrame("Frame", nil, self.body)
     c:SetSize(W - 24, 88)
     c.bg = K.Slice(c, "rr8", "BACKGROUND", 0)
     c.bg:SetVertexColor(1, 1, 1, A.soft)
@@ -86,7 +86,11 @@ function View:buildFrame()
         frame:EnableMouse(true)
         K.Place(frame, "friends", { "CENTER", UIParent, "CENTER", 0, 60 })
         K.Draggable(frame, "friends")
-        table.insert(UISpecialFrames, "TransitFriendsFrame")
+        if type(UISpecialFrames) == "table" then
+            local seen = false
+            for _, n in ipairs(UISpecialFrames) do if n == "TransitFriendsFrame" then seen = true; break end end
+            if not seen then table.insert(UISpecialFrames, "TransitFriendsFrame") end
+        end
         self.closeBtn = K.Button(frame, nil, "ghost", { icon = "close", height = 26, onClick = function() FUI.Close() end })
         self.closeBtn:SetWidth(26)
         self.closeBtn:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -12, -12)
@@ -95,10 +99,36 @@ function View:buildFrame()
     self.frame = frame
 end
 
+-- where the cards, labels and rows live: the hosted frame itself, or (floating) a clipped,
+-- mouse-wheel-scrolled content frame under the header so 30 online friends never outgrow the screen
+function View:buildBody()
+    if self.host then self.body = self.frame; self.top = -56; return end
+    local sf = CreateFrame("ScrollFrame", nil, self.frame)
+    sf:SetPoint("TOPLEFT", self.frame, "TOPLEFT", 0, -HEAD_H)
+    sf:SetPoint("BOTTOMRIGHT", self.frame, "BOTTOMRIGHT", 0, 8)
+    WS.Quiet("SetClipsChildren", sf.SetClipsChildren, sf, true)
+    WS.Quiet("EnableMouseWheel", sf.EnableMouseWheel, sf, true)
+    local content = CreateFrame("Frame", nil, sf)
+    content:SetSize(self.W, 10)
+    WS.Quiet("SetScrollChild", sf.SetScrollChild, sf, content)
+    self.scroll, self.body, self.top, self.offset, self.height = sf, content, -6, 0, 0
+    sf:SetScript("OnMouseWheel", function(_, delta) self:scrollTo(self.offset - (delta or 0) * 48) end)
+end
+
+function View:scrollTo(to)
+    local sf = self.scroll
+    if not sf then return end
+    local okH, vh = WS.Quiet("friends GetHeight", sf.GetHeight, sf)
+    vh = okH and WS.Num(vh) or 0
+    self.offset = max(0, min(max(0, (self.height or 0) - vh), to))
+    WS.Quiet("SetVerticalScroll", sf.SetVerticalScroll, sf, self.offset)
+end
+
 function View:build()
     if self.frame then return end
     self:buildFrame()
     local frame, W = self.frame, self.W
+    self:buildBody()
 
     self.backBtn = K.Button(frame, "< Back", "ghost", { height = 26, onClick = function()
         local h = self.host
@@ -116,7 +146,7 @@ function View:build()
     div:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, -46)
     div:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -12, -46)
 
-    local card = CreateFrame("Frame", nil, frame)
+    local card = CreateFrame("Frame", nil, self.body)
     card:SetSize(W - 24, 52)
     card.bg = K.Slice(card, "rr8", "BACKGROUND", 0)
     card.bg:SetVertexColor(1, 1, 1, A.soft)
@@ -128,21 +158,37 @@ function View:build()
     card:Hide()
     self.statusCard = card
 
-    self.emptyText = K.Text(frame, SIZE.body, C.text2, "regular", { wrap = true, width = W - 36 })
+    self.emptyText = K.Text(self.body, SIZE.body, C.text2, "regular", { wrap = true, width = W - 36 })
     self.emptyText:SetText("No online friends right now")
     self.emptyText:Hide()
 
-    self.hintText = K.Text(frame, SIZE.label, C.text2, "regular", { wrap = true, width = W - 36 })
+    self.hintText = K.Text(self.body, SIZE.label, C.text2, "regular", { wrap = true, width = W - 36 })
     self.hintText:SetText("Tip: /transit friend <name> requests anyone on your realm.")
     self.hintText:Hide()
 
+    -- once a second while shown, only the "Ns left" text of the request cards changes: update those
+    -- FontStrings in place. The full Battle.net + WoW friend list is rebuilt on Friends events only
+    -- (a new request, an expiry, an answer), never on this tick.
     local acc = 0
     frame:SetScript("OnUpdate", function(_, dt)
         acc = acc + (dt or 0)
         if acc < 1 then return end
         acc = 0
-        if FUI.IsShown() and #Friends.Incoming() > 0 then FUI.Refresh() end
+        if frame:IsShown() then self:tickRequests() end
     end)
+end
+
+function View:tickRequests()
+    local t = now()
+    for _, c in ipairs(self.reqCards) do
+        if c:IsShown() and c.expiresAt then
+            local left = max(0, floor(c.expiresAt - t + 0.5))
+            if left ~= c.leftShown then
+                c.leftShown = left
+                c.sub:SetText("Share your current location? · " .. left .. "s left")
+            end
+        end
+    end
 end
 
 -- 1. incoming requests -> the y below them
@@ -156,11 +202,12 @@ function View:placeRequests(y, nl)
         if not c then c = self:makeReqCard(); self.reqCards[i] = c end
         c.reqId = req.id
         c.title:SetText(req.short .. " wants to find you")
-        local left = max(0, floor((req.expiresAt or t) - t + 0.5))
-        c.sub:SetText("Share your current location? · " .. left .. "s left")
+        c.expiresAt = req.expiresAt or t
+        c.leftShown = nil
         c:ClearAllPoints()
-        c:SetPoint("TOPLEFT", self.frame, "TOPLEFT", 12, y)
+        c:SetPoint("TOPLEFT", self.body, "TOPLEFT", 12, y)
         c:Show()
+        self:tickRequests()
         y = y - 96
     end
     return y - 4, nl
@@ -171,16 +218,16 @@ function View:placeFriends(y)
     local list = Friends.List()
     if #list == 0 then
         self.emptyText:ClearAllPoints()
-        self.emptyText:SetPoint("TOPLEFT", self.frame, "TOPLEFT", 18, y - 4)
+        self.emptyText:SetPoint("TOPLEFT", self.body, "TOPLEFT", 18, y - 4)
         self.emptyText:Show()
         return y - 28
     end
     for i, f in ipairs(list) do
         local r = self.friendRows[i]
-        if not r then r = K.Row(self.frame, self.W - 12); self.friendRows[i] = r end
+        if not r then r = K.Row(self.body, self.W - 12); self.friendRows[i] = r end
         local friend = f
         r:ClearAllPoints()
-        r:SetPoint("TOPLEFT", self.frame, "TOPLEFT", 6, y)
+        r:SetPoint("TOPLEFT", self.body, "TOPLEFT", 6, y)
         K.SetIcon(r.icon, "locate")
         r.name:SetText(friend.display)
         local sub = friend.area ~= "" and friend.area or (friend.transport == "bnet" and "Battle.net" or "Online")
@@ -200,13 +247,13 @@ function View:refresh()
     for _, r in ipairs(self.friendRows) do r:Hide() end
     self.statusCard:Hide(); self.emptyText:Hide(); self.hintText:Hide()
 
-    local y, nl = self:placeRequests(-56, 0)
+    local y, nl = self:placeRequests(self.top, 0)
 
     -- 2. Outgoing status
     local out = Friends.Outgoing()
     if out and out.state ~= "located" then
         self.statusCard:ClearAllPoints()
-        self.statusCard:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, y)
+        self.statusCard:SetPoint("TOPLEFT", self.body, "TOPLEFT", 12, y)
         self.statusText:SetText(out.message or "")
         self.statusBtn.text:SetText(out.state == "waiting" and "Cancel" or "Dismiss")
         self.statusCard:Show()
@@ -216,12 +263,25 @@ function View:refresh()
     nl = nl + 1; y = self:label(nl, "Online friends", y)
     y = self:placeFriends(y) - 8
     self.hintText:ClearAllPoints()
-    self.hintText:SetPoint("TOPLEFT", frame, "TOPLEFT", 18, y)
+    self.hintText:SetPoint("TOPLEFT", self.body, "TOPLEFT", 18, y)
     self.hintText:Show()
     y = y - 34
 
-    frame:SetHeight(-y + 10)
-    frame.__contentH = -y + 10
+    local h = -y + 10
+    if self.host then
+        frame:SetHeight(h)
+    else
+        -- the window grows with its list up to a cap (480, or 78% of the screen), then the list scrolls
+        local cap = MAX_FLOAT_H
+        local okU, uh = WS.Quiet("UIParent GetHeight", UIParent.GetHeight, UIParent)
+        uh = okU and WS.Num(uh)
+        if uh and uh > 200 then cap = min(cap, floor(uh * 0.78)) end
+        self.height = h
+        self.body:SetHeight(max(10, h))
+        frame:SetHeight(min(h + HEAD_H + 8, cap))
+        self:scrollTo(self.offset)
+    end
+    frame.__contentH = h
 end
 
 function FUI.Refresh()

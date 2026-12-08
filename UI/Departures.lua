@@ -3,9 +3,13 @@
 --  zeppelins and trams from WS.Clock.Board(State.Now()) (Core/Clock.lua).
 --  Rows: icon, "From -> To", vessel and how the time is known (learned from a
 --  ride, shared, estimate, with +-N s), a countdown that ticks every second
---  ("boarding" while docked). Filters: Nearby (this continent, nearest first)
---  and All; only docks of the player's faction. Clicking a row plans a route
---  to that dock. Without a timetable: "No timetable yet".
+--  ("boarding" while docked, with the exact dwell left in the subtitle and a
+--  thin progress bar along the row's bottom edge). Filters: Nearby (this
+--  continent, nearest first), All, and in the floating window Boats / Zeppelins
+--  / Tram; only docks of the player's faction. A calibrated dock on the
+--  player's continent also says whether it can still be caught. Clicking a row
+--  plans a route to that dock (Shift+click adds it as a stop). Without a
+--  timetable: "No timetable yet".
 --
 --  Two places (UI/Surface.lua), one renderer: a draggable floating window
 --  (standalone: /transit departures, the palette's Departures chip; Esc
@@ -24,7 +28,8 @@ local K, State, Cat = WS.Kit, WS.State, WS.Catalog
 local C, SIZE = K.C, K.SIZE
 local floor, max, min, sqrt = math.floor, math.max, math.min, math.sqrt
 
-local ROW_H, MAX_ROWS, REFETCH = 58, 30, 10
+local ROW_H, ROW_H_TALL, MAX_ROWS, REFETCH = 58, 74, 30, 10
+local CATCH_WALK, CATCH_SLACK, APPROACH = 1.25, 5, 60   -- path/straight-line factor; seconds of margin; the "approaching" bar window
 local FLOAT_POS = { "CENTER", UIParent, "CENTER", 300, 40 }
 local function hex(s) return { tonumber(string.sub(s, 1, 2), 16) / 255, tonumber(string.sub(s, 3, 4), 16) / 255, tonumber(string.sub(s, 5, 6), 16) / 255 } end
 local KIND = {
@@ -34,7 +39,8 @@ local KIND = {
 }
 local TAG = { ride = { "learned", C.teal }, peer = { "shared", hex("7FB2FF") }, twin = { "twin", C.teal }, share = { "shared", hex("7FB2FF") } }
 
-local st = { filter = "nearby", rows = nil, at = 0, dirty = true, listening = false }
+local st = { filter = "nearby", rows = nil, at = 0, dirty = true, listening = false, dwell = {} }
+local KIND_FILTER = { boat = true, zeppelin = true, tram = true }
 local showHooks = {}
 
 -------------------------------------------------------------------------------
@@ -52,12 +58,40 @@ local function fetch()
     local ok, rows = pcall(Clk.Board, st.at)
     if not ok then WS.failures["Clock.Board"] = tostring(rows); st.rows = nil; return end
     st.rows = (type(rows) == "table" and #rows > 0) and rows or nil
+    -- the longest dwell seen per docked row = the bar's full length (the board only knows what is left)
+    local dw = {}
+    for _, r in ipairs(st.rows or {}) do
+        local left = WS.Num(r.departsIn)
+        if r.docked and left and left > 0 then
+            local key = tostring(r.route) .. "|" .. tostring(r.from)
+            dw[key] = max(WS.Num(r.dwell) or 0, st.dwell[key] or 0, left)
+        end
+    end
+    st.dwell = dw
 end
 local function stale() return st.dirty or State.Now() - st.at >= REFETCH end
 
 -- seconds until row r leaves (from the fetch time), never negative
 local function leftOf(r) return max(0, (WS.Num(r.departsIn) or 0) - (State.Now() - st.at)) end
 D.LeftOf = leftOf
+
+-- the row as it is right now: { docked, left, stale }. A docked row whose dwell has run out has already
+-- left (the timetable is only refetched every REFETCH s): it flips to "departed" with the next
+-- departure one period out, and `stale` asks the board to refetch at once.
+local function live(r)
+    local di = WS.Num(r.departsIn) or 0
+    local el = max(0, State.Now() - st.at)
+    if r.docked then
+        if di > 0 and el >= di then
+            local P = WS.Num(r.period)
+            return { docked = false, left = P and max(0, P - (el - di)) or 0, stale = true }
+        end
+        return { docked = true, left = di > 0 and (di - el) or nil }
+    end
+    local left = max(0, di - el)
+    return { docked = false, left = left, stale = di > 0 and el >= di and not r.estimated }
+end
+D.Live = live
 
 -- the rows to show: the player's faction; nearby = this continent, nearest first
 function D.Rows(filter)
@@ -70,7 +104,11 @@ function D.Rows(filter)
         local f = WS.Num(r.faction)
         if not side or not f or f == 3 or f == side then
             local near = map and r.map == map
-            if filter ~= "nearby" or near then
+            local show
+            if filter == "nearby" then show = near
+            elseif KIND_FILTER[filter] then show = r.kind == filter
+            else show = true end
+            if show then
                 local d = (near and WS.Num(r.x) and WS.Num(r.y)) and sqrt((r.x - px) ^ 2 + (r.y - py) ^ 2) or 1e9
                 out[#out + 1] = { r = r, d = d, i = #out + 1 }
             end
@@ -87,11 +125,12 @@ function D.Next()
     if #rows == 0 then rows = D.Rows("all") end
     local best, bl
     for _, r in ipairs(rows) do
-        local l = r.docked and 0 or leftOf(r)
+        local lv = live(r)
+        local l = lv.docked and 0 or (lv.left or 0)
         if not best or l < bl then best, bl = r, l end
     end
     if not best then return nil end
-    return { from = best.from, to = best.to, kind = best.kind, docked = best.docked, left = bl }
+    return { from = best.from, to = best.to, kind = best.kind, docked = live(best).docked, left = bl }
 end
 
 local function tagOf(r)
@@ -103,16 +142,33 @@ local function tagOf(r)
     return text, col
 end
 D.TagOf = tagOf
-local function countdown(r)
-    if r.docked then return "boarding", C.amber end
-    local l = leftOf(r)
+local function countdown(r, lv)
+    lv = lv or live(r)
+    if lv.docked then return "boarding", C.amber end
+    local l = lv.left or 0
     return K.Dur(l), l < 60 and C.amber or C.teal
+end
+
+-- "Easy catch" / "Mount now!" / "Next boat" for a calibrated dock on the player's continent, else nil
+local function catchHint(r, lv, k)
+    if r.estimated or not lv.left or (lv.docked and lv.left <= 0) then return nil end
+    local map, px, py = State.PlayerPos()
+    local x, y = WS.Num(r.x), WS.Num(r.y)
+    if not (map and r.map == map and x and y) then return nil end
+    local okS, sp = pcall(State.Speeds)
+    local speed = okS and type(sp) == "table" and (WS.Num(sp.mounted) or WS.Num(sp.run)) or 7
+    if not speed or speed <= 0 then speed = 7 end
+    local eta = sqrt((x - px) ^ 2 + (y - py) ^ 2) * CATCH_WALK / speed
+    local rem = lv.left
+    if eta > rem + CATCH_SLACK then return "Next " .. string.lower(k.word), C.text2 end
+    if eta > rem - 10 and eta > 5 then return "Mount now!", C.amber end
+    return "Easy catch", C.teal
 end
 
 -------------------------------------------------------------------------------
 --  Plan to a dock
 -------------------------------------------------------------------------------
-function D.PlanTo(r)
+function D.PlanTo(r, addStop)
     local entry
     if r.fromHub and Cat and Cat.Entries then
         local ok, list = pcall(Cat.Entries)
@@ -124,7 +180,7 @@ function D.PlanTo(r)
             icon = k.icon, map = r.map, x = r.x, y = r.y, zone = Cat and Cat.ZoneName and Cat.ZoneName(r.map, r.x, r.y) or "", transient = true }
     end
     if not (entry.map and entry.x and entry.y) then return end
-    WS.RouteSheet.PlanTo(entry, nil)
+    if addStop and WS.RouteSheet.AddStop then WS.RouteSheet.AddStop(entry, nil) else WS.RouteSheet.PlanTo(entry, nil) end
 end
 
 -------------------------------------------------------------------------------
@@ -136,14 +192,21 @@ View.__index = View
 local function newView(host, spec)
     return setmetatable({ W = host and host.width or spec.W, H = spec and spec.H, rows = {} }, View)
 end
-local surf = WS.Surface.New("departures", { newView = newView, floating = { W = 340, H = 440 } })
+local surf = WS.Surface.New("departures", { newView = newView, floating = { W = 460, H = 520 } })
 D.Surface = surf
 
-local function rowClick(self)
+local function rowClick(self, btn)
     if not self.data then return end
+    local shift = false
+    if type(IsShiftKeyDown) == "function" and (btn == nil or btn == "LeftButton") then
+        local okS, s = WS.Quiet("IsShiftKeyDown", IsShiftKeyDown)
+        shift = okS and s == true
+    end
     local v = self.view
-    if v and not v.host and v.frame then K.FadeOut(v.frame) end   -- the floating board makes way for the route sheet
-    D.PlanTo(self.data)
+    -- Shift+click stacks the dock as another stop and leaves the board up for the next one;
+    -- a plain click lets the floating board make way for the route sheet
+    if not shift and v and not v.host and v.frame then K.FadeOut(v.frame) end
+    D.PlanTo(self.data, shift)
 end
 
 function View:row(i)
@@ -161,10 +224,11 @@ function View:row(i)
     r.icon:SetPoint("CENTER", r.tile, "CENTER")
     r.title = K.Text(r, SIZE.body, C.text, "medium")
     r.title:SetPoint("TOPLEFT", r, "TOPLEFT", 52, -12)
-    r.title:SetWidth(w - 52 - 72)
+    r.titleW = w - 52 - 76
+    r.title:SetWidth(r.titleW)
     r.sub = K.Text(r, SIZE.label, C.text2, "regular")
     r.sub:SetPoint("TOPLEFT", r, "TOPLEFT", 52, -31)
-    r.sub:SetWidth(w - 52 - 72)
+    r.sub:SetWidth(w - 52 - 80)
     r.time = K.Text(r, 15, C.teal, "medium", { justify = "RIGHT" })
     r.time:SetPoint("TOPRIGHT", r, "TOPRIGHT", -10, -11)
     r.tagFrame = CreateFrame("Frame", nil, r)
@@ -175,16 +239,49 @@ function View:row(i)
     r.tag:SetPoint("CENTER", 0, 0)
     r.div = K.Divider(r)
     r.div:SetPoint("BOTTOMLEFT", r, "BOTTOMLEFT", 52, 0); r.div:SetPoint("BOTTOMRIGHT", r, "BOTTOMRIGHT", -8, 0)
+    r.barW = w - 52 - 8
+    r.barBg = K.Solid(r, "ARTWORK", C.white, 0.06, 1)
+    r.barBg:SetSize(r.barW, 2); r.barBg:SetPoint("BOTTOMLEFT", r, "BOTTOMLEFT", 52, 3)
+    r.bar = K.Solid(r, "ARTWORK", C.amber, 0.9, 2)
+    r.bar:SetSize(1, 2); r.bar:SetPoint("BOTTOMLEFT", r, "BOTTOMLEFT", 52, 3)
+    r.barBg:Hide(); r.bar:Hide()
     r:SetScript("OnClick", rowClick)
     self.rows[i] = r
     return r
 end
 
+-- the row's bottom bar: an amber dwell bar that shrinks while docked, a teal one that fills as departure nears
+local function paintBar(r, lv, d)
+    local frac, col
+    if lv.docked and lv.left and lv.left > 0 then
+        local total = st.dwell[tostring(d.route) .. "|" .. tostring(d.from)] or lv.left
+        frac, col = min(1, lv.left / max(1, total)), C.amber
+    elseif not lv.docked and lv.left and lv.left <= APPROACH and not d.estimated then
+        frac, col = 1 - lv.left / APPROACH, C.teal
+    end
+    if not frac then r.barBg:Hide(); r.bar:Hide(); return end
+    K.Tint(r.bar, col, 0.9)
+    r.bar:SetWidth(max(1, floor(r.barW * frac + 0.5)))
+    r.barBg:Show(); r.bar:Show()
+end
+
 function View:paintTimes()
     for _, r in ipairs(self.rows) do
         if r:IsShown() and r.data then
-            local text, col = countdown(r.data)
+            local d = r.data
+            local lv = live(d)
+            if lv.stale then st.dirty = true end   -- it left (or is about to dock): refetch the board
+            local k = KIND[d.kind] or KIND.boat
+            local text, col = countdown(d, lv)
             r.time:SetText(text); K.Color(r.time, col)
+            -- subtitle: dwell left while docked (else the vessel), then the catch hint
+            local base = d.vessel and tostring(d.vessel) or k.word
+            if lv.docked and lv.left then base = "At dock · leaves in " .. K.Dur(lv.left)
+            elseif lv.docked then base = "At dock · " .. base end
+            local hint, hcol = catchHint(d, lv, k)
+            if hint then base = base .. " · " .. K.Hex(hcol) .. hint .. "|r" end
+            if r.subText ~= base then r.subText = base; r.sub:SetText(base) end
+            paintBar(r, lv, d)
         end
     end
 end
@@ -194,13 +291,18 @@ function View:render()
     local list = D.Rows(st.filter)
     self.shown = list
     for _, r in ipairs(self.rows) do r:Hide() end
-    self.nearby:SetSelected(st.filter == "nearby"); self.all:SetSelected(st.filter == "all")
+    for _, f in ipairs({ "nearby", "all", "boat", "zeppelin", "tram" }) do
+        local chip = self[f]
+        if chip then chip:SetSelected(st.filter == f) end
+    end
     local y = -4
     local none = #list == 0
     self.empty:SetShown(none)
     if none then
-        self.emptyTitle:SetText(st.rows and (st.filter == "nearby" and "Nothing nearby" or "No departures") or "No timetable yet")
-        self.emptySub:SetText(st.rows and (st.filter == "nearby" and "No boat, zeppelin or tram leaves from this continent for you. Try All." or "")
+        local kindF = KIND_FILTER[st.filter]
+        self.emptyTitle:SetText(st.rows and (st.filter == "nearby" and "Nothing nearby" or (kindF and ("No " .. string.lower(KIND[st.filter].word) .. " departures") or "No departures")) or "No timetable yet")
+        self.emptySub:SetText(st.rows and (st.filter == "nearby" and "No boat, zeppelin or tram leaves from this continent for you. Try All."
+            or (kindF and "Nothing of that kind runs for you right now. Try All." or ""))
             or "Ride a boat, zeppelin or tram once and Transit learns when it leaves.")
     end
     for i, d in ipairs(list) do
@@ -210,8 +312,19 @@ function View:render()
         local k = KIND[d.kind] or KIND.boat
         K.Tint(r.tile, k.tile, 1)
         K.SetIcon(r.icon, k.icon); K.Tint(r.icon, k.ink, 1)
+        r.title:SetWordWrap(false)   -- measure on one line
         r.title:SetText(tostring(d.from or "?") .. "  →  " .. tostring(d.to or "?"))
-        r.sub:SetText(d.vessel and tostring(d.vessel) or k.word)
+        -- the floating board wraps a long route name onto a second line instead of clipping it
+        local tall = not self.host and K.TextWidth(r.title, SIZE.body) > r.titleW
+        r.title:SetWordWrap(tall and true or false)
+        WS.Quiet("SetMaxLines", r.title.SetMaxLines, r.title, tall and 2 or 1)
+        r.title:ClearAllPoints()
+        r.title:SetPoint("TOPLEFT", r, "TOPLEFT", 52, tall and -8 or -12)
+        r.sub:ClearAllPoints()
+        r.sub:SetPoint("TOPLEFT", r, "TOPLEFT", 52, tall and -45 or -31)
+        local rh = tall and ROW_H_TALL or ROW_H
+        r:SetHeight(rh)
+        r.subText = nil
         local tag, col = tagOf(d)
         r.tag:SetText(tag); K.Color(r.tag, col)
         r.tagBg:SetVertexColor(col[1], col[2], col[3], 0.14)
@@ -219,7 +332,7 @@ function View:render()
         r.div:SetShown(i < #list)
         r:ClearAllPoints(); r:SetPoint("TOPLEFT", self.content, "TOPLEFT", 8, y)
         r:Show()
-        y = y - ROW_H
+        y = y - rh
     end
     self.content.SetContentHeight(-y + 8)
     self:paintTimes()
@@ -230,7 +343,7 @@ function View:tick(dt)
     self.acc = (self.acc or 0) + (dt or 0)
     if self.acc < 1 then return end
     self.acc = 0
-    if stale() then self:render() else self:paintTimes() end
+    if stale() then self:render() else self:paintTimes(); if st.dirty then self:render() end end
 end
 
 function View:setFilter(f)
@@ -292,7 +405,13 @@ function View:buildFrame()
         y = -54
         local _, content = floatingScroller(frame, W, y - 34, 10)
         self.content = content
-        frame:SetScript("OnUpdate", function(_, dt) self:tick(dt) end)
+        frame:SetScript("OnUpdate", function(_, dt)
+            local ok, err = pcall(self.tick, self, dt)
+            if not ok then   -- one-shot: record it and stop ticking rather than erroring every frame
+                WS.failures["Departures OnUpdate"] = tostring(err)
+                frame:SetScript("OnUpdate", nil)
+            end
+        end)
     end
     self.frame = frame
     return y
@@ -308,6 +427,16 @@ function View:build()
     self.all:SetPoint("LEFT", self.nearby, "RIGHT", 6, 0)
     self.nearby:SetScript("OnClick", function() self:setFilter("nearby") end)
     self.all:SetScript("OnClick", function() self:setFilter("all") end)
+    if not self.host then   -- the phone page is too narrow for the vessel chips
+        local prev = self.all
+        for _, f in ipairs({ { "boat", "Boats" }, { "zeppelin", "Zeppelins" }, { "tram", "Tram" } }) do
+            local chip = K.Chip(frame, f[2], { height = 26 })
+            chip:SetPoint("LEFT", prev, "RIGHT", 6, 0)
+            chip:SetScript("OnClick", function() self:setFilter(f[1]) end)
+            self[f[1]] = chip
+            prev = chip
+        end
+    end
     self.empty = CreateFrame("Frame", nil, frame)
     self.empty:SetSize(W - 40, 140)
     self.empty:SetPoint("TOP", frame, "TOP", 0, y - 90)
@@ -391,7 +520,9 @@ WS.PhoneApps.departures = {
         surf:Host({ parent = body, width = Ph.SW, active = Ph.ModeOn })
         local v = surf:Sync():build()
         page:HookScript("OnUpdate", function(_, dt)
-            if page:IsShown() and v == surf.cur then v:tick(dt) end
+            if v.tickFailed or not (page:IsShown() and v == surf.cur) then return end
+            local ok, err = pcall(v.tick, v, dt)
+            if not ok then v.tickFailed = true; WS.failures["Departures OnUpdate"] = tostring(err) end
         end)
     end,
     -- the hosted frame may have been hidden by a trip through standalone (Surface:Sync); show it again
