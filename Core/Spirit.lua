@@ -102,6 +102,26 @@ function SP.Hint()
     return nil
 end
 
+-- Terrain-true aim point: the spot `ahead` yards (default 28) further along the path than the
+-- player, clamped to its end -> x, y, map (plain numbers, nothing allocated), or nil with no
+-- active path. The path is the navmesh route (roads, ramps, bridges, detours round cliffs), so a
+-- compass pointed at it steers round obstacles instead of at them.
+function SP.Lookahead(ahead)
+    if not active or not poly or not cum or #poly < 2 then return nil end
+    local want = (SP.along or 0) + (tonumber(ahead) or 28)
+    if want > total then want = total elseif want < 0 then want = 0 end
+    local last = #poly - 1
+    local i = SP.segment or 1
+    if i > last then i = last elseif i < 1 then i = 1 end
+    while i > 1 and cum[i] > want do i = i - 1 end
+    while i < last and cum[i + 1] < want do i = i + 1 end
+    local p, q = poly[i], poly[i + 1]
+    local len = cum[i + 1] - cum[i]
+    local f = len > 0 and (want - cum[i]) / len or 1
+    if f < 0 then f = 0 elseif f > 1 then f = 1 end
+    return p.x + (q.x - p.x) * f, p.y + (q.y - p.y) * f, polyMap
+end
+
 -- called every frame by Main
 function SP.OnUpdate(now)
     if not active or not poly then return end

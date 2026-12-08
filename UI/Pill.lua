@@ -14,11 +14,11 @@ local K, Nav, State, Spirit, RS, Copy = WS.Kit, WS.Nav, WS.State, WS.Spirit, WS.
 local C, A, SIZE = K.C, K.A, K.SIZE
 local floor = math.floor
 
-local W, H, ARRIVED_FOR = 380, 50, 4
+local W, H, ARRIVED_FOR = 430, 50, 4
 local frame, ring, line1, line2, arriveTime, arriveLabel, divider, chevron, closeBtn, check, nextBtn
 local src            -- what the pill shows: a trip (Nav.Trip()) or the gallery's canned one
 local arrivedAt, arrivedName
-local view = {}      -- the last painted state (tests)
+local view = {}      -- the last painted state (tests), mutated in place
 
 local function now() return GetTime and GetTime() or 0 end
 local function spare(s)
@@ -46,8 +46,14 @@ function PL.Describe(it, t, trip)
     local dur = math.max(1, l.arrive - l.depart)
     if m == "walk" or m == "ride" then
         local yards = l.yards and l.yards * math.max(0, l.arrive - t) / dur or 0
-        if trip and trip.res and trip.res.best and trip.res.best.legs[1] == l and Spirit.IsActive() and Spirit.remaining then yards = Spirit.remaining end
+        local spiritLeg = false
+        if trip and trip.res and trip.res.best and trip.res.best.legs[1] == l and Spirit.IsActive() and Spirit.remaining then
+            yards, spiritLeg = Spirit.remaining, true
+        end
         local second = (m == "ride" and "Ride " or "Run ") .. Copy.Yards(yards) .. " yd"
+        -- near a lift on the followed path: "Take The Great Lift · 142 yd"
+        local hint = spiritLeg and Spirit.hint
+        if type(hint) == "string" and hint ~= "" then second = hint .. " · " .. Copy.Yards(yards) .. " yd" end
         if nxt and Copy.TRANSPORT[nxt.mode] then
             second = second .. " · " .. (nxt.tight and "tight" or (spare(nxt.wait or 0) .. " to spare"))
         end
@@ -59,6 +65,10 @@ function PL.Describe(it, t, trip)
             local s = l.estimatedWait and ("about " .. K.Dur(dep - t)) or (spare(dep - t) .. " to spare")
             if l.tight then s = "tight · " .. spare(dep - t) end
             return M .. " to " .. town, "Board at the " .. word .. " · " .. s, dep - t, math.max(1, l.wait or 1), l.tight and C.amber or C.teal
+        end
+        -- a live trip whose vessel left without the player: say so instead of "On board"
+        if Nav.Trip and Nav.Trip() ~= nil and Nav.IsAboardVessel and not (trip and trip.demo) and not Nav.IsAboardVessel(l, nil, t) then
+            return M .. " to " .. town, "Missed departure · replanning", 0, 1, C.amber
         end
         return M .. " to " .. town, "On board · " .. K.Dur(l.arrive - t) .. " to go", l.arrive - t, math.max(1, l.arrive - dep), C.teal
     elseif m == "fly" then
@@ -144,15 +154,194 @@ local function toggleSheet()
     end
 end
 
+local chevronIcon     -- the icon name last set on the chevron
 local function updateChevron()
     if not (chevron and chevron.icon) then return end
-    K.SetIcon(chevron.icon, sheetVisible() and "chevron-up" or "chevron-down")
+    local want = sheetVisible() and "chevron-up" or "chevron-down"
+    if want ~= chevronIcon then chevronIcon = want; K.SetIcon(chevron.icon, want) end
 end
 
-local function paint()
+-------------------------------------------------------------------------------
+--  Audio cues (TransitDB.ui.sounds ~= false): subtle, optional, never logged when absent
+-------------------------------------------------------------------------------
+local function cue(id)
+    if K.DB().sounds == false then return end
+    if type(PlaySound) == "function" then pcall(PlaySound, id) end
+end
+local function arrivedSound() return (SOUNDKIT and SOUNDKIT.IG_QUEST_LIST_COMPLETE) or 878 end
+local function dockSound() return (SOUNDKIT and SOUNDKIT.UI_BNET_TOAST) or 18019 end
+
+-------------------------------------------------------------------------------
+--  What the pill is aiming at (10 Hz) and the compass arrow (every frame)
+-------------------------------------------------------------------------------
+local TRANSPORT = { boat = true, zeppelin = true, tram = true }
+local LOOKAHEAD, ARROW_MIN_YARDS, DOCK_CUE_SECONDS, DOCK_CUE_YARDS = 28, 3, 20, 250
+local TWO_PI = 2 * math.pi
+local aimOK, aimMap, aimX, aimY = false, nil, 0, 0        -- the fallback target (set by sense)
+local sLegIdx, sAboard, sFlight = 0, 0, 0                 -- sensed: leg index, 0/1 aboard/2 not aboard, flight seconds left
+local dockCueKey                                          -- the vessel run the dock cue already fired for
+local badge, arrow                                        -- the compass badge and its arrow texture
+local arrowShown, lastAngle, usedLookahead, arrowTx, arrowTy = false, 0, false, nil, nil
+local arrowTone                                           -- 0 aligned (teal) / 1 turning (text) / 2 facing away (amber)
+local badgeOn = false                                     -- the badge takes the space left of the text
+
+local function onTaxi()
+    if type(UnitOnTaxi) ~= "function" then return false end
+    local ok, v = pcall(UnitOnTaxi, "player")
+    return ok and not WS.IsSecret(v) and v and true or false
+end
+
+local function playerFacing()
+    if type(GetPlayerFacing) ~= "function" then return nil end
+    local ok, f = pcall(GetPlayerFacing)
+    return ok and WS.Num(f) or nil
+end
+
+-- 10 Hz: the leg in play, whether the player rides it, and the point the arrow falls back to
+local function sense(t)
+    aimOK, sLegIdx, sAboard, sFlight = false, 0, 0, 0
+    if not src or arrivedAt then return end
+    if src.adHocFlight then
+        local fl = liveFlight(t)
+        sFlight = fl and floor(fl.remaining or 0) or 0
+        return
+    end
+    if src.demo or (src.pausedAtStop and (src.stopIdx or 1) < (src.stops and #src.stops or 0)) then return end
+    local it = src.res and src.res.best
+    local l, _, idx = nil, nil, 0
+    if it then l, _, idx = Nav.CurrentLeg(it, t) end
+    sLegIdx = idx or 0
+    local tgt
+    if l then
+        local m = l.mode
+        if m == "walk" or m == "ride" then
+            tgt = l.to
+        elseif TRANSPORT[m] then
+            if Nav.IsAboardVessel(l, nil, t) then sAboard = 1; return end
+            sAboard = 2
+            tgt = l.from
+        else
+            if m == "fly" then
+                local fl = liveFlight(t)
+                sFlight = fl and floor(fl.remaining or 0) or 0
+            end
+            return
+        end
+    else
+        tgt = src.dest
+    end
+    if onTaxi() or type(tgt) ~= "table" then return end
+    local tx, ty = tgt.px or tgt.x, tgt.py or tgt.y
+    tx, ty = WS.Num(tx), WS.Num(ty)
+    if not (tgt.map and tx and ty) then return end
+    aimOK, aimMap, aimX, aimY = true, tgt.map, tx, ty
+    -- a calibrated vessel about to leave and the player close to the dock: one gentle cue per run
+    if sAboard == 2 and not l.estimatedWait then
+        local dep = l.depart + (l.wait or 0)
+        local key = tostring(l.route) .. "@" .. floor(dep + 0.5)
+        if dockCueKey ~= key and t < dep and dep - t < DOCK_CUE_SECONDS then
+            local map, px, py = State.PlayerPos()
+            if map == aimMap then
+                local dx, dy = px - tx, py - ty
+                if dx * dx + dy * dy <= DOCK_CUE_YARDS * DOCK_CUE_YARDS then
+                    dockCueKey = key
+                    cue(dockSound())
+                end
+            end
+        end
+    end
+end
+
+local TEXT_LEFT, BADGE_LEFT = 52, 84
+local function layoutText(withBadge)
+    if withBadge == badgeOn or not line1 then return end
+    badgeOn = withBadge
+    local left = withBadge and BADGE_LEFT or TEXT_LEFT
+    line1:ClearAllPoints()
+    line1:SetPoint("TOPLEFT", frame, "TOPLEFT", left, -9)
+    line1:SetWidth(W - left - 120)
+    line2:SetWidth(W - left - 120)
+    if badge then badge:SetShown(withBadge) end
+end
+
+local function hideArrow()
+    layoutText(false)
+    if arrowShown then arrowShown = false; arrow:Hide() end
+    usedLookahead, arrowTx, arrowTy = false, nil, nil
+end
+
+-- every frame: no allocation, only scalar maths
+local function aim()
+    if not aimOK or not arrow then return hideArrow() end
+    local map, px, py = State.PlayerPos()
+    if map ~= aimMap then return hideArrow() end
+    layoutText(true)
+    local tx, ty, look = aimX, aimY, false
+    if Spirit and Spirit.IsActive() and Spirit.Lookahead and Spirit.Map() == map then
+        local lx, ly, lm = Spirit.Lookahead(LOOKAHEAD)
+        if lx and lm == map then tx, ty, look = lx, ly, true end
+    end
+    usedLookahead, arrowTx, arrowTy = look, tx, ty
+    local dx, dy = tx - px, ty - py
+    local facing = playerFacing()
+    if not facing or dx * dx + dy * dy < ARROW_MIN_YARDS * ARROW_MIN_YARDS then
+        if arrowShown then arrowShown = false; arrow:Hide() end
+        return
+    end
+    -- x = north, y = west; facing 0 = north, counter-clockwise: the same frame as SetRotation
+    local rel = math.atan2(dy, dx) - facing
+    while rel > math.pi do rel = rel - TWO_PI end
+    while rel < -math.pi do rel = rel + TWO_PI end
+    if rel ~= lastAngle then lastAngle = rel; arrow:SetRotation(rel) end
+    local a = rel < 0 and -rel or rel
+    local tone = (a <= 0.45) and 0 or ((a > 2.2) and 2 or 1)
+    if tone ~= arrowTone then
+        arrowTone = tone
+        local c = tone == 0 and C.teal or (tone == 2 and C.amber or C.text)
+        K.Tint(arrow, c, 1)
+    end
+    if not arrowShown then arrowShown = true; arrow:Show() end
+end
+
+-------------------------------------------------------------------------------
+--  Painting (10 Hz tick, but text / icons only when something visible changed)
+-------------------------------------------------------------------------------
+local function setView(l1, l2, left, total, text, frac, arrive)
+    view.line1, view.line2 = l1, l2
+    view.ringLeft, view.ringTotal, view.ringText, view.frac, view.arrive = left, total, text, frac, arrive
+    view.arrived, view.adHocFlight = nil, nil
+    view.stopIdx, view.stopCount, view.pausedAtStop, view.nextText = nil, nil, nil, nil
+end
+local function clearView() setView(nil, nil, nil, nil, nil, nil, nil) end
+
+-- the last painted inputs (quantized): equal -> nothing visible would change
+local kSrc, kRes, kLeg, kT, kYards, kPaused, kFlight, kHint, kAboard, kStop, kReplan, kArrived, kDirty
+local function unchanged(t)
+    local spiritOn = Spirit and Spirit.IsActive()
+    local yards = (spiritOn and Spirit.remaining) and floor(Spirit.remaining + 0.5) or 0
+    local hint = spiritOn and Spirit.hint or nil
+    local res = src and src.res
+    local ft = floor(t)
+    local paused = src and src.pausedAtStop or false
+    local stop = src and src.stopIdx or 0
+    local replan = src and src._needsReplan or false
+    local arrived = arrivedAt ~= nil
+    local same = not kDirty and kSrc == src and kRes == res and kLeg == sLegIdx and kT == ft and kYards == yards
+        and kPaused == paused and kFlight == sFlight and kHint == hint and kAboard == sAboard and kStop == stop
+        and kReplan == replan and kArrived == arrived
+    kDirty = false
+    kSrc, kRes, kLeg, kT, kYards, kPaused, kFlight, kHint, kAboard, kStop, kReplan, kArrived =
+        src, res, sLegIdx, ft, yards, paused, sFlight, hint, sAboard, stop, replan, arrived
+    return same
+end
+
+local function paint(force)
     if not frame then return end
-    updateChevron()
     local t = State.Now()
+    sense(t)
+    if force then kDirty = true end
+    if unchanged(t) then return end
+    updateChevron()
     if arrivedAt then
         if nextBtn then nextBtn:Hide() end
         arriveTime:Show(); arriveLabel:Show()
@@ -161,7 +350,8 @@ local function paint()
         line1:SetText("You have arrived")
         line2:SetText(arrivedName or "")
         arriveTime:SetText(""); arriveLabel:SetText("")
-        view = { line1 = "You have arrived", line2 = arrivedName, arrived = true }
+        clearView()
+        view.line1, view.line2, view.arrived = "You have arrived", arrivedName, true
         return
     end
     local nStops = src and src.stops and #src.stops or 0
@@ -176,19 +366,8 @@ local function paint()
         arriveTime:SetText(""); arriveLabel:SetText("")
         arriveTime:Hide(); arriveLabel:Hide()
         if nextBtn then nextBtn:Show() end
-        view = {
-            line1 = l1,
-            line2 = l2,
-            ringLeft = 0,
-            ringTotal = 1,
-            ringText = "",
-            frac = 0,
-            arrive = "",
-            stopIdx = idx,
-            stopCount = n,
-            pausedAtStop = true,
-            nextText = nText,
-        }
+        setView(l1, l2, 0, 1, "", 0, "")
+        view.stopIdx, view.stopCount, view.pausedAtStop, view.nextText = idx, n, true, nText
         return
     end
     check:Hide()
@@ -204,8 +383,8 @@ local function paint()
         ring:SetCountdown(fl.remaining or 0, math.max(1, fl.totalSeconds or 1))
         line1:SetText(l1); line2:SetText(l2)
         arriveTime:SetText(K.Dur(fl.remaining or 0)); arriveLabel:SetText("arrive")
-        view = { line1 = l1, line2 = l2, ringLeft = fl.remaining or 0, ringTotal = fl.totalSeconds or 1, ringText = ring.text:GetText(),
-            frac = ring.frac, arrive = arriveTime:GetText(), adHocFlight = true }
+        setView(l1, l2, fl.remaining or 0, fl.totalSeconds or 1, ring.text:GetText(), ring.frac, arriveTime:GetText())
+        view.adHocFlight = true
         return
     end
     if not (src.res and src.res.best) then
@@ -216,12 +395,8 @@ local function paint()
         ring:SetColor(C.teal)
         ring:SetCountdown(0, 1, "")
         arriveTime:SetText(""); arriveLabel:SetText("")
-        view = { line1 = l1, line2 = l2, ringLeft = 0, ringTotal = 1, ringText = "", frac = 0, arrive = "" }
-        if isMulti then
-            view.stopIdx = idx
-            view.stopCount = nStops
-            view.pausedAtStop = false
-        end
+        setView(l1, l2, 0, 1, "", 0, "")
+        if isMulti then view.stopIdx, view.stopCount, view.pausedAtStop = idx, nStops, false end
         return
     end
     local it = src.res.best
@@ -235,12 +410,8 @@ local function paint()
     ring:SetColor(col)
     ring:SetCountdown(left, total)
     arriveTime:SetText(K.Dur(arriveIn or (it.arrive - t))); arriveLabel:SetText("arrive")
-    view = { line1 = a, line2 = b, ringLeft = left, ringTotal = total, ringText = ring.text:GetText(), frac = ring.frac, arrive = arriveTime:GetText() }
-    if isMulti then
-        view.stopIdx = idx
-        view.stopCount = nStops
-        view.pausedAtStop = false
-    end
+    setView(a, b, left, total, ring.text:GetText(), ring.frac, arriveTime:GetText())
+    if isMulti then view.stopIdx, view.stopCount, view.pausedAtStop = idx, nStops, false end
 end
 
 local function build()
@@ -248,6 +419,7 @@ local function build()
     frame = CreateFrame("Frame", "TransitPill", UIParent)
     frame:SetFrameStrata("MEDIUM")
     frame:SetSize(W, H)
+    K.Scale(frame)
     frame:EnableMouse(true)
     frame:Hide()
     K.Panel(frame, { pill = H, shadow = 0.45 })
@@ -257,9 +429,18 @@ local function build()
     check = K.Icon(ring, "check", 16, C.teal)
     check:SetPoint("CENTER")
     check:Hide()
-    line1 = K.Text(frame, SIZE.body, C.text, "medium", { width = W - 52 - 120 })
-    line1:SetPoint("TOPLEFT", frame, "TOPLEFT", 52, -9)
-    line2 = K.Text(frame, SIZE.small, C.text2, "regular", { width = W - 52 - 120 })
+    -- the compass: a subtle round badge beside the ring with an arrow that turns to the target
+    badge = K.Tex(frame, "circle", "ARTWORK", 1)
+    badge:SetSize(28, 28)
+    badge:SetPoint("LEFT", frame, "LEFT", 48, 0)
+    K.Tint(badge, K.Mix(C.panel, C.white, 0.12), 1)
+    badge:Hide()
+    arrow = K.Icon(frame, "arrow", 22, C.text, 1, "OVERLAY")
+    arrow:SetPoint("CENTER", badge, "CENTER", 0, 0)
+    arrow:Hide()
+    line1 = K.Text(frame, SIZE.body, C.text, "medium", { width = W - TEXT_LEFT - 120 })
+    line1:SetPoint("TOPLEFT", frame, "TOPLEFT", TEXT_LEFT, -9)
+    line2 = K.Text(frame, SIZE.small, C.text2, "regular", { width = W - TEXT_LEFT - 120 })
     line2:SetPoint("TOPLEFT", line1, "BOTTOMLEFT", 0, -3)
     chevron = K.Button(frame, nil, "ghost", { icon = "chevron-down", height = 28, onClick = function() toggleSheet(); updateChevron() end })
     chevron:SetWidth(28)
@@ -286,22 +467,29 @@ local function build()
     closeBtn:SetAlpha(0)
     closeBtn:SetScript("OnClick", function() if src and (src.demo or src.adHocFlight) then PL.Hide() else Nav.Stop() end end)
     local acc, hovered = 0, false
-    frame:SetScript("OnUpdate", function(_, dt)
+    local function step(dt)
         local over = (frame.IsMouseOver and frame:IsMouseOver(8, -8, -8, 8)) and true or false
         if over ~= hovered then
             hovered = over
             K.Tween(closeBtn, "a", nil, over and 1 or 0, K.MOTION.hover, function(v) closeBtn:SetAlpha(v) end)
         end
+        aim()
         acc = acc + (dt or 0)
         if acc < 0.1 then return end
         acc = 0
         if arrivedAt and now() - arrivedAt >= ARRIVED_FOR then
             arrivedAt = nil
             src = nil
+            hideArrow()
             K.FadeOut(frame)
             return
         end
         paint()
+    end
+    frame:SetScript("OnUpdate", function(_, dt)
+        if not frame:IsShown() then return end
+        local ok, err = pcall(step, dt)
+        if not ok and WS.failures and not WS.failures["Pill.OnUpdate"] then WS.failures["Pill.OnUpdate"] = tostring(err) end
     end)
 end
 
@@ -310,18 +498,30 @@ function PL.Show(trip)
     src, arrivedAt = trip, nil
     if not frame:IsShown() or frame.__closing then
         K.Place(frame, "pill", { "TOP", UIParent, "TOP", 0, -64 })
-        paint()
+        paint(true)
         K.FadeIn(frame)
     else
-        paint()
+        paint(true)
     end
 end
-function PL.Hide() if frame then src = nil; arrivedAt = nil; view = {}; if nextBtn then nextBtn:Hide() end; K.FadeOut(frame) end end
+function PL.Hide()
+    if frame then
+        src = nil; arrivedAt = nil
+        clearView()
+        kDirty = true
+        aimOK = false
+        hideArrow()
+        if nextBtn then nextBtn:Hide() end
+        K.FadeOut(frame)
+    end
+end
 function PL.Arrived(name)
     build()
+    local first = arrivedAt == nil
     arrivedAt, arrivedName = now(), name
     if not frame:IsShown() or frame.__closing then K.Place(frame, "pill", { "TOP", UIParent, "TOP", 0, -64 }); K.FadeIn(frame) end
-    paint()
+    paint(true)
+    if first then cue(arrivedSound()) end
 end
 function PL.IsShown() return frame ~= nil and frame:IsShown() and not frame.__closing end
 function PL.NextButton() build(); return nextBtn end
@@ -334,14 +534,18 @@ function PL.State()
     o.shown = PL.IsShown()
     return o
 end
-function PL.Paint() paint() end
+-- tests: the compass arrow (angle in radians, counter-clockwise from straight up)
+function PL.Arrow()
+    return { shown = arrowShown, angle = lastAngle, lookahead = usedLookahead, targetX = arrowTx, targetY = arrowTy }
+end
+function PL.Paint() paint(true) end
 -- gallery: follow a canned view
 function PL.Demo(v, point, rel, relPoint, x, y)
     build()
     src, arrivedAt = { demo = true, dest = { name = v.title }, res = { best = RS.Itineraries(v)[v.sel or 1] } }, nil
     if point then frame.__anchor = { point, rel, relPoint, x, y }; frame:ClearAllPoints(); frame:SetPoint(point, rel, relPoint, x, y)
     else K.Place(frame, "pill", { "TOP", UIParent, "TOP", 0, -64 }) end
-    paint()
+    paint(true)
     K.FadeIn(frame)
 end
 
@@ -360,7 +564,7 @@ Nav.On(function(ev, trip, extra)
     if ev == "flight" then onFlight(trip, extra)
     elseif ev == "start" then PL.Show(trip)
     elseif ev == "replan" or ev == "replan_failed" or ev == "polys" or ev == "pause" or ev == "step" or ev == "refresh" then
-        if src == trip then paint() elseif not src and trip == Nav.Trip() then PL.Show(trip) end
+        if src == trip then paint(true) elseif not src and trip == Nav.Trip() then PL.Show(trip) end
     elseif ev == "stop" then if src == trip then PL.Hide() end
     elseif ev == "arrived" then PL.Arrived(trip.dest and trip.dest.name) end
 end)
