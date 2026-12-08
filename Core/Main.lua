@@ -137,6 +137,125 @@ function Nav.CurrentLeg(it, t)
     return nil
 end
 
+-------------------------------------------------------------------------------
+--  Boarding: is the player on the vessel of a boat / zeppelin / tram leg?
+--  The answer is kept per leg on the trip (cur.boarding = { route, dep, near, aboard }), so a
+--  ride survives the continent change (PLAYER_ENTERING_WORLD fires well before the arrival
+--  dock) and a missed vessel is told apart from a ride that has only just left the dock.
+-------------------------------------------------------------------------------
+local TRANSPORT = { boat = true, zeppelin = true, tram = true }
+local NEAR_DOCK, OFF_DOCK, LIVE_NEAR, LIVE_FAR, PATH_NEAR = 55, 40, 65, 150, 70
+local ARRIVAL_DOCK, VOYAGE_TAIL, DEVIATION = 80, 45, 120
+local function legDep(l) return l.depart + (l.wait or 0) end
+local function legPoint(p) return p.px or p.x, p.py or p.y end
+
+-- the per-leg latch (a new one when the trip's leg is another vessel run)
+local function boardingOf(leg, dep)
+    local b = cur and cur.boarding
+    if b and b.route == leg.route and math.abs(b.dep - dep) <= VOYAGE_TAIL then return b end
+    b = { route = leg.route, dep = dep }
+    if cur then cur.boarding = b end
+    return b
+end
+
+-- the calibrated live position of the leg's vessel on `map`, or nil
+local function liveVesselPos(leg, map, t)
+    local C = WS.Clock
+    if not (C and C.LiveVessels and leg.route) then return nil end
+    local ok, list = pcall(C.LiveVessels, t, map)
+    if not ok or type(list) ~= "table" then return nil end
+    for _, v in ipairs(list) do
+        if v.key == leg.route and v.calibrated and v.map == map then return v.x, v.y end
+    end
+    return nil
+end
+
+local function segDist(px, py, ax, ay, bx, by)
+    local dx, dy = bx - ax, by - ay
+    local len2 = dx * dx + dy * dy
+    local f = len2 > 0 and ((px - ax) * dx + (py - ay) * dy) / len2 or 0
+    if f < 0 then f = 0 elseif f > 1 then f = 1 end
+    return hyp(px, py, ax + dx * f, ay + dy * f)
+end
+
+-- yards from (x, y) to the vessel's dock-to-dock voyage on `map` (DB2 trajectory), or nil
+local function voyageDist(b, leg, map, x, y)
+    local C = WS.Clock
+    if not (C and C.SegmentPolyline and leg.route) then return nil end
+    b.paths = b.paths or {}
+    local subs = b.paths[map]
+    if subs == nil then
+        local ok, r = pcall(C.SegmentPolyline, leg.route, map, leg.from, leg.to)
+        subs = (ok and type(r) == "table") and r or false
+        b.paths[map] = subs
+    end
+    if not subs then return nil end
+    local best
+    for _, poly in ipairs(subs) do
+        for i = 2, #poly do
+            local d = segDist(x, y, poly[i - 1].x, poly[i - 1].y, poly[i].x, poly[i].y)
+            if not best or d < best then best = d end
+        end
+    end
+    return best
+end
+
+-- Nav.IsAboardVessel(leg, pos, t): true while the player rides the vessel of transport `leg`.
+--   pos  { map, x, y } (default: the player now);  t  State.Now() base (default: now)
+-- Sticky once decided by strong evidence: the player was at the dock and has moved off it (or
+-- is on the vessel's voyage path, or is mid-voyage on the arrival map). Standing next to a
+-- docked vessel counts only while the calibrated live vessel is within reach.
+function Nav.IsAboardVessel(leg, pos, t)
+    if not (leg and TRANSPORT[leg.mode] and leg.from and leg.to and leg.depart and leg.arrive) then return false end
+    t = t or State.Now()
+    if t > leg.arrive + VOYAGE_TAIL then return false end
+    local dep = legDep(leg)
+    local b = boardingOf(leg, dep)
+    if b.aboard then return true end
+    local map, x, y
+    if pos then map, x, y = pos.map, pos.x, pos.y else map, x, y = State.PlayerPos() end
+    if not (map and x and y) or t < dep - 60 then return false end
+
+    local fx, fy = legPoint(leg.from)
+    local dFrom = (map == leg.from.map) and hyp(x, y, fx, fy) or nil
+    if dFrom and dFrom <= NEAR_DOCK and t <= dep + 15 then b.near = true end
+    if t < dep - 2 then return false end
+
+    local function latch() b.aboard = true; if cur then cur.aboardRoute = leg.route end; return true end
+    local lx, ly = liveVesselPos(leg, map, t)
+    local dLive = lx and hyp(x, y, lx, ly) or nil
+    local crossMap = leg.from.map ~= leg.to.map
+    -- mid-voyage on the arrival continent (the world changes 40-80 s before the dock)
+    if crossMap and map == leg.to.map and t >= dep - 15 then
+        local tx, ty = legPoint(leg.to)
+        if hyp(x, y, tx, ty) > ARRIVAL_DOCK then return latch() end
+    end
+    -- was at the dock, now away from it with the vessel (or with no vessel position to say otherwise)
+    if b.near and dFrom and dFrom > OFF_DOCK and not (dLive and dLive > LIVE_FAR) then return latch() end
+    -- on the vessel's own path away from the dock
+    if (not dFrom or dFrom > 60) then
+        local dPath = voyageDist(b, leg, map, x, y)
+        if dPath and dPath <= PATH_NEAR then return latch() end
+    end
+    -- standing at the vessel (not sticky: the dock is within reach of a docked vessel too)
+    if dLive and dLive <= LIVE_NEAR then return true end
+    return false
+end
+
+-- the vessel of `leg` left and the player never reached it (on the departure map)
+local function missedVessel(leg, map, x, y, t)
+    if leg.estimatedWait or not TRANSPORT[leg.mode] or map ~= leg.from.map then return false end
+    local dep = legDep(leg)
+    if t <= dep + 8 then return false end
+    local b = boardingOf(leg, dep)
+    if b.aboard then return false end
+    local lx, ly = liveVesselPos(leg, map, t)
+    if lx then return hyp(x, y, lx, ly) > LIVE_FAR end    -- a calibrated vessel is far away and we are not on it
+    if not b.near then return true end                    -- never within reach of the dock
+    local fx, fy = legPoint(leg.from)
+    return t > dep + VOYAGE_TAIL and hyp(x, y, fx, fy) <= OFF_DOCK   -- still on the dock long after
+end
+
 local function startSpirit(res, side)
     -- the spirit leads along the first ground leg on the player's map; otherwise it steps aside
     local Terrain = WS.Terrain
@@ -168,6 +287,31 @@ local function startSpirit(res, side)
     return false
 end
 
+-- DB2 sea / air trajectories of an itinerary's boat / zeppelin / tram legs:
+-- { [leg index] = { [mapId] = { subPolyline, ... } } } or nil. Kept apart from the ground
+-- polylines (polys[li] stays walk / ride / fly only).
+local function transportPolys(legs)
+    local C = WS.Clock
+    if not (C and C.SegmentPolyline) then return nil end
+    local out
+    for i, l in ipairs(legs) do
+        if TRANSPORT[l.mode] and l.route and l.from and l.to then
+            local byMap
+            for _, m in ipairs({ l.from.map, l.to.map }) do
+                if m ~= nil and not (byMap and byMap[m]) then
+                    local ok, subs = pcall(C.SegmentPolyline, l.route, m, l.from, l.to)
+                    if ok and type(subs) == "table" and #subs > 0 then
+                        byMap = byMap or {}
+                        byMap[m] = subs
+                    end
+                end
+            end
+            if byMap then out = out or {}; out[i] = byMap end
+        end
+    end
+    return out
+end
+
 -- polylines of the trip's ground legs for the world map (background)
 local function computePolys(trip)
     Jobs.CancelBackground("poly")
@@ -179,6 +323,7 @@ local function computePolys(trip)
             elseif l.mode == "fly" and l.hops and WS.Flight then polys[i] = WS.Flight.Polyline(l.hops) end
         end
         if cur ~= trip then return end
+        polys.transport = transportPolys(activeLegs)
         trip.polys = polys
         -- over real terrain where the walking router has the map: the first leg takes the
         -- path being followed, the later legs (between fixed points) are found once and kept
@@ -225,6 +370,7 @@ local function computePolys(trip)
                                 end
                             end
                         end
+                        sp.transport = transportPolys(mlegs)
                         byStop[k] = sp
                         legRefs[k] = mleg
                     end
@@ -479,6 +625,8 @@ local function stop(msg)
     Jobs.CancelBackground("poly")
     if WS.Terrain then WS.Terrain.Forget() end
     Spirit.Stop()
+    -- navigation is over: uncompressed navmesh regions go back to the cache's rest size
+    if WS.NavEngine and WS.NavEngine.Trim then pcall(WS.NavEngine.Trim, 4) end
     if type(msg) == "string" then Print(msg) end
     if trip then notify("stop", trip) end
 end
@@ -874,7 +1022,8 @@ end
 local lastSample, lastCheck = 0, 0
 local function onUpdate()
     State.TickClock()
-    Jobs.Step()
+    -- the navmesh engine and the planner jobs share the frame's coroutine budget
+    Jobs.Step(WS.NavEngine and WS.NavEngine.LastStepMs and WS.NavEngine.LastStepMs() or 0)
     local t = now()
     for i = #delayed, 1, -1 do
         local d = delayed[i]
@@ -908,17 +1057,39 @@ local function onUpdate()
     if Jobs.ForegroundBusy() then return end
     local onTaxi = select(2, WS.Quiet("UnitOnTaxi", UnitOnTaxi, "player"))
     if not WS.IsSecret(onTaxi) and onTaxi then return end
-    -- aboard a boat, zeppelin or tram: no re-plans until it should have arrived
+    -- aboard a boat, zeppelin or tram: no re-plans until it should have arrived; a vessel that
+    -- left without the player (still on land, out of reach of it) is re-planned at once
     local st = State.Now()
     local l = Nav.CurrentLeg(cur.res and cur.res.best, st)
-    if l and (l.mode == "boat" or l.mode == "zeppelin" or l.mode == "tram") and st > l.depart + (l.wait or 0)
-        and hyp(x, y, l.from.px or l.from.x, l.from.py or l.from.y) > 40 and st < l.arrive + 20 then return end
+    if l and TRANSPORT[l.mode] then
+        if Nav.IsAboardVessel(l, { map = map, x = x, y = y }, st) then
+            if st < l.arrive + 20 then return end
+        elseif missedVessel(l, map, x, y, st) then
+            local key = tostring(l.route) .. "@" .. floor(legDep(l) + 0.5)
+            if cur.missedReplanFor ~= key then
+                cur.missedReplanFor = key
+                replan()
+                return
+            end
+        end
+    end
     local due = cur._needsReplan or (t - (cur.lastPlan or 0) >= REPLAN_EVERY)
     local since = t - (cur.lastPlan or 0)
-    if Spirit.IsActive() and since >= 5 then
-        if (Spirit.offPath or 0) > OFF_PATH then due = true end
-        -- end of this leg; standing at a dock keeps this true, so not more than every 10 s
-        if since >= 10 and Spirit.remaining and Spirit.remaining < 8 then due = true end
+    if Spirit.IsActive() then
+        if since >= 5 then
+            if (Spirit.offPath or 0) > OFF_PATH then due = true end
+            -- end of this leg; standing at a dock keeps this true, so not more than every 10 s
+            if since >= 10 and Spirit.remaining and Spirit.remaining < 8 then due = true end
+        end
+    elseif l and (l.mode == "walk" or l.mode == "ride") and l.to.map == map then
+        -- no spirit path to measure from: a gross turn away from the leg's end re-plans
+        local d2 = hyp(x, y, legPoint(l.to))
+        if cur.devLeg ~= l or not cur.bestDistToLegEnd or d2 < cur.bestDistToLegEnd then
+            cur.devLeg, cur.bestDistToLegEnd = l, d2
+        elseif d2 > cur.bestDistToLegEnd + DEVIATION then
+            cur.bestDistToLegEnd = d2
+            due = true
+        end
     end
     if due then replan() end
 end
@@ -940,6 +1111,53 @@ local function replanSoon()
     if cur.pausedAtStop then cur.lastRefresh = -1e9 else cur.lastPlan = -1e9 end
 end
 
+-- the trip's current leg is a vessel the player is riding (see Nav.IsAboardVessel)
+local function onVessel()
+    local trip = cur
+    if not trip then return false end
+    local st = State.Now()
+    local l = Nav.CurrentLeg(trip.res and trip.res.best, st)
+    if not (l and TRANSPORT[l.mode]) then return false end
+    local map, x, y = State.PlayerPos()
+    return Nav.IsAboardVessel(l, map and { map = map, x = x, y = y } or nil, st)
+end
+
+-- a calibration moved the timing of a route the itinerary still has to board by 8 s or more
+local EPOCH_SHIFT = 8
+local periodOf = {}
+local function routePeriod(key)
+    local p = periodOf[key]
+    if p == nil then
+        p = false
+        local tr = TransitGraph and TransitGraph.transports
+        for i = 1, tr and #tr or 0 do
+            if tr[i].key == key and type(tr[i].period) == "number" then p = tr[i].period; break end
+        end
+        periodOf[key] = p
+    end
+    return p or nil
+end
+local function onClockChanged(routeKey)
+    local trip = cur
+    if not trip or trip.pausedAtStop or not (trip.res and trip.res.best) or type(routeKey) ~= "string" then return end
+    local st = State.Now()
+    local uses
+    for _, l in ipairs(trip.res.best.legs) do
+        if l.route == routeKey and TRANSPORT[l.mode] and legDep(l) > st and not Nav.IsAboardVessel(l, nil, st) then uses = l; break end
+    end
+    if not uses then return end
+    local epochs = WS.Clock and WS.Clock.Epochs and WS.Clock.Epochs(st)
+    local new = epochs and epochs[routeKey]
+    local old = trip.ctx and trip.ctx.epochs and trip.ctx.epochs[routeKey]
+    if not new then return end
+    if not old then replanSoon(); return end         -- the wait was an estimate until now
+    local P = routePeriod(routeKey) or 0
+    local shift = math.abs(new.e - old.e)
+    if P > 0 then shift = shift % P; if shift > P / 2 then shift = P - shift end end
+    if shift >= EPOCH_SHIFT then replanSoon() end
+end
+if WS.Clock and WS.Clock.On then WS.Clock.On(onClockChanged) end
+
 events:SetScript("OnEvent", function(_, event, arg1, arg2)
     if event == "ADDON_LOADED" then
         if arg1 == "iZeroth_Transit" then
@@ -953,17 +1171,27 @@ events:SetScript("OnEvent", function(_, event, arg1, arg2)
         if WS.Flight then
             -- live flight: tell the UI, and plan again from where the player lands
             WS.Flight.On(function(ev, fl)
-                if ev == "land" and not fl.aborted then replanSoon() end
+                -- a landing, also an early one ("Request Stop"): plan again from the flight master it ends at
+                if ev == "land" then replanSoon() end
                 notify("flight", ev, fl)
             end)
         end
         after(3, function() State.RefreshTaxi() end)
         Print("loaded. Open the search with /transit, the minimap button or a key binding.")
     elseif event == "PLAYER_ENTERING_WORLD" or event == "PLAYER_CONTROL_GAINED" then
-        if cur and not cur.pausedAtStop then after(1.5, function() if cur and not cur.pausedAtStop and not Jobs.ForegroundBusy() then replan() end end) end
+        if cur and not cur.pausedAtStop then
+            after(1.5, function()
+                if not cur or cur.pausedAtStop or Jobs.ForegroundBusy() then return end
+                -- a boat or zeppelin carries the player across the continent change well before the
+                -- arrival dock: the voyage plan stays as it is
+                if onVessel() then return end
+                replan()
+            end)
+        end
     elseif event == "HEARTHSTONE_BOUND" then
         State.OnHearthBound()
         Print("hearthstone bind point recorded.")
+        replanSoon()
     elseif event == "TAXIMAP_OPENED" then
         local n = State.CaptureTaxiMap()
         if n > 0 then
