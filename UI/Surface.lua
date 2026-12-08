@@ -25,12 +25,58 @@ WS.Surface = Surface
 local Proto = {}
 Proto.__index = Proto
 
+-------------------------------------------------------------------------------
+--  UI scale (TransitDB.ui.scale, 0.80 .. 1.40, default 1.0). Applied to the FLOATING
+--  windows only (self.floating.frame); a view hosted in the iZeroth phone is never
+--  scaled, the phone owns its own scale.
+-------------------------------------------------------------------------------
+local SCALE_MIN, SCALE_MAX = 0.80, 1.40
+local all = {}      -- every surface created, in creation order
+
+local function uiTable()
+    if WS.State and WS.State.UI then return WS.State.UI() end
+    if type(TransitDB) ~= "table" then return nil end
+    if type(TransitDB.ui) ~= "table" then TransitDB.ui = {} end
+    return TransitDB.ui
+end
+local function clampScale(s)
+    s = WS.Num and WS.Num(s) or (type(s) == "number" and s == s and s or nil)
+    if not s then return 1 end
+    return math.max(SCALE_MIN, math.min(SCALE_MAX, s))
+end
+
+function Surface.Scale()
+    local ui = uiTable()
+    return clampScale(ui and ui.scale)
+end
+
+-- apply the scale to this surface's floating frame (a no-op while it is already applied)
+local function applyScale(self, s)
+    local v = self.floating
+    local f = v and v.frame
+    if not f or type(f.SetScale) ~= "function" then return end
+    s = s or Surface.Scale()
+    if f.__uiScale == s then return end
+    if pcall(f.SetScale, f, s) then f.__uiScale = s end
+end
+Proto.ApplyScale = applyScale
+
+function Surface.SetScale(s)
+    s = clampScale(s)
+    local ui = uiTable()
+    if ui then ui.scale = s end
+    for _, surf in ipairs(all) do applyScale(surf, s) end
+    return s
+end
+
 -- newView(host, spec) -> a plain table (the View). host is nil for the floating place;
 -- spec is opts.floating for the floating place and nil for the hosted one.
 function Surface.New(name, opts)
     opts = opts or {}
     assert(type(opts.newView) == "function", "Surface.New: newView is required")
-    return setmetatable({ name = name, newView = opts.newView, spec = opts.floating or {} }, Proto)
+    local self = setmetatable({ name = name, newView = opts.newView, spec = opts.floating or {} }, Proto)
+    all[#all + 1] = self
+    return self
 end
 
 local function hide(v)
@@ -78,6 +124,7 @@ function Proto:Active()
 end
 
 function Proto:View()
+    applyScale(self)
     return self.cur or self:Sync()
 end
 
@@ -88,6 +135,7 @@ function Proto:Sync()
         hide(cur)
         self.cur = want
     end
+    applyScale(self)
     return want
 end
 
@@ -95,6 +143,7 @@ end
 function Proto:Floating()
     local f = self:FloatingView()
     if self.cur ~= f then hide(self.cur); self.cur = f end
+    applyScale(self)
     return f
 end
 

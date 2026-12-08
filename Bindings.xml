@@ -2,4 +2,28 @@
 	<Binding name="TRANSIT_OPEN" header="TRANSIT">
 		if Transit and Transit.UI and Transit.UI.TogglePalette then Transit.UI.TogglePalette() end
 	</Binding>
+	<Binding name="TRANSIT_MAP">
+		if Transit and Transit.UI and Transit.UI.ToggleMap then Transit.UI.ToggleMap() end
+	</Binding>
+	<Binding name="TRANSIT_DEPARTURES">
+		if Transit and Transit.UI and Transit.UI.ToggleDepartures then Transit.UI.ToggleDepartures() end
+	</Binding>
+	<Binding name="TRANSIT_SHEET">
+		if Transit and Transit.RouteSheet and Transit.RouteSheet.ToggleCurrent then Transit.RouteSheet.ToggleCurrent()
+		elseif Transit and Transit.RouteSheet and Transit.Nav and Transit.Nav.Trip and Transit.Nav.Trip() then
+			if Transit.RouteSheet.IsShown and Transit.RouteSheet.IsShown() then Transit.RouteSheet.Close()
+			elseif Transit.RouteSheet.OpenTrip then Transit.RouteSheet.OpenTrip()
+			elseif Transit.RouteSheet.ShowTrip then Transit.RouteSheet.ShowTrip() end
+		end
+	</Binding>
+	<Binding name="TRANSIT_PIN">
+		if Transit and Transit.Commands and Transit.Commands.Run then Transit.Commands.Run("pin")
+		elseif SlashCmdList and SlashCmdList.TRANSIT then SlashCmdList.TRANSIT("pin") end
+	</Binding>
+	<Binding name="TRANSIT_NEXT_STOP">
+		if Transit and Transit.Nav and Transit.Nav.NextStop then Transit.Nav.NextStop() end
+	</Binding>
+	<Binding name="TRANSIT_STOP">
+		if Transit and Transit.Nav and Transit.Nav.Stop then Transit.Nav.Stop() end
+	</Binding>
 </Bindings>

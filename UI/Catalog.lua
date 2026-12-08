@@ -1,9 +1,11 @@
 -------------------------------------------------------------------------------
 --  Transit UI/Catalog.lua - the places the search knows: flight masters,
 --  docks, portals and inns from the graph (the player's faction only), quick
---  destinations (home, nearest flight master, map pin, capitals), recents, and
---  services from active POI providers via WS.POI (Core/POI.lua).
---  Entry: { key, name, zone, kind, icon, map, x, y, rank }
+--  destinations (home, nearest flight master, map pin, capitals), recents,
+--  favourites, the 25 dungeon and raid entrances, and services from active POI
+--  providers via WS.POI (Core/POI.lua).
+--  Entry: { key, name, zone, kind, icon, map, x, y, rank [, sub] }; an entry with
+--  `action = "fastest:<id>"` is a service row ("Nearest Bank"), not a place.
 -------------------------------------------------------------------------------
 local WS = Transit or {}
 Transit = WS
@@ -17,6 +19,7 @@ local CONTINENT = { [0] = "Eastern Kingdoms", [1] = "Kalimdor", [369] = "Deeprun
 local CAPITAL_SIDE = { Orgrimmar = 2, ["Thunder Bluff"] = 2, Undercity = 2, Stormwind = 1, Ironforge = 1, Darnassus = 1 }
 local KIND_ICON = { boat = "boat", zeppelin = "zeppelin", tram = "tram" }
 local RECENT_MAX = 6
+local FAVORITE_MAX = 12
 
 local function hyp(ax, ay, bx, by) local dx, dy = ax - bx, ay - by; return sqrt(dx * dx + dy * dy) end
 local function trim(s) return (string.gsub(s or "", "^%s*(.-)%s*$", "%1")) end
@@ -42,6 +45,91 @@ end
 local function side() return Router.SideOf(State.Faction()) end
 
 -------------------------------------------------------------------------------
+--  Tokens and aliases
+-------------------------------------------------------------------------------
+-- "grom'gol" -> words { grom, gol }, joined { gromgol }; "light's hope" -> { light, hope }, { lights }.
+-- A lone letter after an apostrophe (the possessive s) is not a word. Input is lower case.
+local function tokens(str)
+    local words, joined = {}, {}
+    for raw in string.gmatch(str or "", "[%w']+") do
+        local whole = string.gsub(raw, "'", "")
+        if whole ~= raw and whole ~= "" then joined[#joined + 1] = whole end
+        for part in string.gmatch(raw, "[%w]+") do
+            if not (#part == 1 and #words > 0 and string.find(raw, "'" .. part .. "$")) then words[#words + 1] = part end
+        end
+    end
+    return words, joined
+end
+local function initialsOf(words)
+    local t = {}
+    for i, w in ipairs(words) do t[i] = string.sub(w, 1, 1) end
+    return table.concat(t)
+end
+
+-- Clean-room WoW Forever (1.60.1) abbreviations. alias -> the town (or dungeon) names it points at, first = primary.
+local TOWN_ALIAS = {
+    sw = { "stormwind" }, ["if"] = { "ironforge" }, darn = { "darnassus" }, org = { "orgrimmar" }, og = { "orgrimmar" },
+    tb = { "thunder bluff" }, uc = { "undercity" }, shatt = { "dalaran" }, dal = { "dalaran" },
+    val = { "zephras isle" }, zep = { "zephras isle" }, zephras = { "zephras isle" },
+    xr = { "crossroads" }, ss = { "southshore" }, tm = { "tarren mill" }, gg = { "grom'gol" }, bb = { "booty bay" },
+    mh = { "menethil harbor" }, gadz = { "gadgetzan" }, gad = { "gadgetzan" }, rat = { "ratchet" }, aub = { "auberdine" },
+    ther = { "theramore" }, lhc = { "light's hope chapel" }, tp = { "thorium point" }, karg = { "kargath" },
+    ch = { "cenarion hold" }, mr = { "moonglade", "nighthaven" }, moon = { "moonglade", "nighthaven" },
+    ever = { "everlook" }, ston = { "stonard" }, neth = { "nethergarde keep" },
+}
+local DUNGEON_ALIAS = {
+    zg = { "zul'gurub" }, mc = { "molten core" }, bwl = { "blackwing lair" }, brd = { "blackrock depths" },
+    lbrs = { "blackrock spire" }, ubrs = { "blackrock spire" }, brm = { "blackrock spire", "blackrock depths" },
+    ony = { "onyxia's lair" }, aq20 = { "ruins of ahn'qiraj" }, aq40 = { "ahn'qiraj temple" },
+    aq = { "ahn'qiraj temple", "ruins of ahn'qiraj" }, naxx = { "naxxramas" }, strat = { "stratholme" },
+    scholo = { "scholomance" }, sm = { "scarlet monastery" }, dm = { "dire maul" }, vc = { "deadmines" },
+    deadmines = { "deadmines" }, wc = { "wailing caverns" }, sfk = { "shadowfang keep" }, bfd = { "blackfathom deeps" },
+    gnomer = { "gnomeregan" }, rfk = { "razorfen kraul" }, rfd = { "razorfen downs" }, uld = { "uldaman" },
+    zf = { "zul'farrak" }, mara = { "maraudon" }, st = { "sunken temple" }, rfc = { "ragefire chasm" },
+    stock = { "stormwind stockade" }, stocks = { "stormwind stockade" },
+}
+-- names the client calls a dungeon by that differ from the data's
+local ALT_NAMES = { deadmines = "the deadmines", ["stormwind stockade"] = "the stockade" }
+-- zone abbreviations: alias -> text found in the zone name
+local ZONE_ALIAS = { stv = "stranglethorn", wpl = "western plaguelands", epl = "eastern plaguelands" }
+
+-- target name -> { { alias, score }, ... }; 2 letter aliases score highest (96), then 95, 94, 93; a second target is 1 less
+local aliasByTarget = {}
+do
+    for _, map in ipairs({ TOWN_ALIAS, DUNGEON_ALIAS }) do
+        for alias, targets in pairs(map) do
+            local base = #alias <= 2 and 96 or #alias == 3 and 95 or #alias == 4 and 94 or 93
+            for i, target in ipairs(targets) do
+                local l = aliasByTarget[target]
+                if not l then l = {}; aliasByTarget[target] = l end
+                l[#l + 1] = { alias, i == 1 and base or base - 1 }
+            end
+        end
+    end
+end
+
+-- the words, initials and joined (apostrophe-less) form of an entry's name and zone, and its aliases
+local function index(e, ltown)
+    e.lname, e.lzone = string.lower(e.name), string.lower(e.zone or "")
+    local words, joined = tokens(e.lname)
+    local alt = ALT_NAMES[e.lname]
+    if alt then for _, w in ipairs((tokens(alt))) do words[#words + 1] = w end end
+    e.words, e.initials = words, initialsOf(tokens(e.lname))
+    e.joined = (string.gsub(e.lname, "[' ]", ""))
+    local zwords, zjoined = tokens(e.lzone)
+    for _, j in ipairs(zjoined) do zwords[#zwords + 1] = j end        -- "ungoro" next to "un" "goro"
+    e.zwords, e.zinitials = zwords, initialsOf((tokens(e.lzone)))
+    e.zjoined = (string.gsub(e.lzone, "[' ]", ""))
+    ltown = ltown or string.lower(Cat.Town(e.name))
+    e.ltown = ltown
+    local list = aliasByTarget[ltown]
+    if list then
+        e.aliases = {}
+        for _, a in ipairs(list) do if not e.aliases[a[1]] or e.aliases[a[1]] < a[2] then e.aliases[a[1]] = a[2] end end
+    end
+end
+
+-------------------------------------------------------------------------------
 --  Entries
 -------------------------------------------------------------------------------
 local built = {}     -- [side .. class] = list
@@ -57,7 +145,7 @@ function Cat.Entries()
                 e.name, e.kind, e.icon, e.rank = Cat.Town(h.name), "Flight master", "feather", 0
                 e.zone = trim(string.match(h.name, ",%s*(.+)$") or "") ~= "" and trim(string.match(h.name, ",%s*(.+)$")) or Cat.ZoneName(h.map, h.x, h.y)
             elseif h.kind == "dock" then
-                local town, mode, to = string.match(h.name, "^(.-)%s*%((%a+) to (.-)%)")
+                local town, mode, to = string.match(h.name, "^(.-)%s*%((%a+) to (.+)%)%s*$")
                 e.name = town and (town .. " to " .. to) or h.name
                 e.kind, e.icon, e.rank = mode and cap(mode) or "Dock", KIND_ICON[mode or ""] or "boat", 2
                 e.zone = Cat.ZoneName(h.map, h.x, h.y)
@@ -76,23 +164,28 @@ function Cat.Entries()
                 kind = "Inn", icon = "inn", rank = 1, map = inn.map, x = inn.x, y = inn.y, capital = cs and true or nil }
         end
     end
-    for _, e in ipairs(list) do
-        e.lname, e.lzone = string.lower(e.name), string.lower(e.zone or "")
-        e.words = {}
-        local initials = {}
-        for w in string.gmatch(e.lname, "[%w']+") do e.words[#e.words + 1] = w; initials[#initials + 1] = string.sub(w, 1, 1) end
-        e.initials = table.concat(initials)
+    -- the 5-man dungeon and raid entrances (DB2 Map.csv, both factions)
+    if type(TransitGraph.dungeons) == "table" then
+        for _, d in ipairs(TransitGraph.dungeons) do
+            if type(d.name) == "string" and Num(d.map) and Num(d.x) and Num(d.y) then
+                local raid = d.kind == "raid"
+                list[#list + 1] = { key = d.id or ("dg:" .. d.name), name = d.name, zone = d.zone or Cat.ZoneName(d.map, d.x, d.y),
+                    kind = raid and "raid" or "dungeon", icon = "castle", rank = 4, map = d.map, x = d.x, y = d.y,
+                    sub = (d.zone or Cat.ZoneName(d.map, d.x, d.y)) .. (raid and " · Raid" or " · Dungeon"), dungeon = true }
+            end
+        end
     end
+    for _, e in ipairs(list) do index(e, e.dungeon and string.lower(e.name) or nil) end
     built[k] = list
     return list
 end
 
 -------------------------------------------------------------------------------
---  Fuzzy search: exact, prefix and word-start matches first, then substrings,
---  then letters in order. Several words must each match.
+--  Fuzzy search: exact, alias, prefix and word-start matches first, then
+--  substrings, zone words, then letters in order. Several words must each match.
 -------------------------------------------------------------------------------
-local function wordStart(e, q)
-    for _, w in ipairs(e.words) do if string.sub(w, 1, #q) == q then return true end end
+local function wordStart(words, q)
+    for _, w in ipairs(words) do if string.sub(w, 1, #q) == q then return true end end
     return false
 end
 local function subsequence(s, q)
@@ -108,16 +201,16 @@ local function subsequence(s, q)
 end
 local function score(e, q)
     if e.lname == q then return 100 end
-    if string.sub(e.lname, 1, #q) == q then return 90 end
-    if wordStart(e, q) then return 80 end
-    local initials = e.initials
-    if not initials then
-        initials = ""
-        for _, w in ipairs(e.words) do initials = initials .. string.sub(w, 1, 1) end
-    end
-    if #q >= 2 and string.sub(initials, 1, #q) == q then return 70 end
+    local alias = e.aliases and e.aliases[q]
+    if alias then return alias end
+    if string.sub(e.lname, 1, #q) == q or (e.joined and #q >= 3 and string.sub(e.joined, 1, #q) == q) then return 90 end
+    if wordStart(e.words, q) then return 80 end
+    if #q >= 2 and string.sub(e.initials, 1, #q) == q then return 70 end
     if string.find(e.lname, q, 1, true) then return 60 end
-    if string.sub(e.lzone, 1, #q) == q then return 50 end
+    local za = ZONE_ALIAS[q]
+    if za and string.find(e.lzone, za, 1, true) then return 52 end
+    if string.sub(e.lzone, 1, #q) == q or (#q >= 3 and string.sub(e.zjoined, 1, #q) == q) or wordStart(e.zwords, q) then return 50 end
+    if #q >= 2 and string.sub(e.zinitials, 1, #q) == q then return 46 end
     if #q >= 3 then
         local g = subsequence(e.lname, q)
         if g and string.sub(e.lname, 1, 1) == string.sub(q, 1, 1) then return 40 - math.min(20, g * 3) end
@@ -130,11 +223,61 @@ local function bySearchOrder(a, b)
     if #a.e.name ~= #b.e.name then return #a.e.name < #b.e.name end
     return a.e.name < b.e.name
 end
-function Cat.Search(text, limit)
+
+-------------------------------------------------------------------------------
+--  Services as search rows: "flight", "fp" always; "bank", "ah", "mail", ... when a POI provider is
+--  active. The row is an action (fastest of the nearest), never a coordinate entry.
+-------------------------------------------------------------------------------
+local SERVICES = {
+    { id = "flight",  name = "Nearest Flight Master", icon = "feather", always = true, words = { "flight", "fp", "flight master", "flightmaster", "flight path", "flightpath" } },
+    { id = "rest",    name = "Nearest Rest Area",     words = { "rest", "inn", "innkeeper" } },
+    { id = "mail",    name = "Nearest Mailbox",       words = { "mail", "mailbox" } },
+    { id = "bank",    name = "Nearest Bank",          words = { "bank" } },
+    { id = "auction", name = "Nearest Auction House", words = { "auction", "ah", "auction house" } },
+    { id = "trainer", name = "Nearest Class Trainer", words = { "trainer", "class trainer" } },
+    { id = "repair",  name = "Nearest Repair",        words = { "repair", "anvil" } },
+}
+local function poiAvailable()
+    local p = WS.POI
+    if p and type(p.Available) == "function" then local ok, v = pcall(p.Available); return ok and v and true or false end
+    return #Cat.Services() > 0
+end
+local function serviceMatches(svc, q)
+    for _, w in ipairs(svc.words) do
+        if w == q or (#q >= 4 and string.sub(w, 1, #q) == q) then return true end
+    end
+    return false
+end
+local function serviceRows(q)
+    local rows, active = {}, nil
+    for _, svc in ipairs(SERVICES) do
+        if serviceMatches(svc, q) then
+            local cat
+            if not svc.always then
+                if not poiAvailable() then break end
+                if not active then
+                    active = {}
+                    for _, c in ipairs(Cat.Services()) do active[c.key] = c end
+                end
+                cat = active[svc.id]
+            end
+            if svc.always or cat then
+                rows[#rows + 1] = { key = "svc:" .. svc.id, name = svc.name, zone = "", kind = "Nearby", icon = svc.icon or (cat and cat.icon) or "pin",
+                    sub = "Plans the fastest of the nearest", rank = -1, lname = string.lower(svc.name), action = "fastest:" .. svc.id }
+            end
+        end
+    end
+    return rows
+end
+Cat.ServiceRows = serviceRows
+
+-- opts.places: coordinate entries only (no service rows)
+function Cat.Search(text, limit, opts)
     local q = string.lower(trim(text or ""))
     q = string.gsub(q, "%s+", " ")
     local out = {}
     if q == "" then return out end
+    limit = limit or 6
     local toks = {}
     for t in string.gmatch(q, "%S+") do toks[#toks + 1] = t end
     for _, e in ipairs(Cat.Entries()) do
@@ -151,8 +294,12 @@ function Cat.Search(text, limit)
         if s then out[#out + 1] = { e = e, s = s } end
     end
     table.sort(out, bySearchOrder)
-    local res = {}
-    for i = 1, math.min(#out, limit or 6) do res[i] = out[i].e end
+    local res = (opts and opts.places) and {} or serviceRows(q)
+    for i = 1, #out do
+        if #res >= limit then break end
+        res[#res + 1] = out[i].e
+    end
+    while #res > limit do table.remove(res) end
     return res
 end
 
@@ -241,19 +388,83 @@ function Cat.NearestMailboxes(n)
 end
 
 -------------------------------------------------------------------------------
---  Recents (TransitDB.ui.recent, newest first)
+--  Recents (TransitDB.ui.recent) and favourites (TransitDB.ui.favorites), newest first. Both come
+--  out of saved variables, so every entry is checked: a table with a string key and name and finite
+--  map / x / y. Bad entries are dropped in place (the list's identity does not change).
 -------------------------------------------------------------------------------
-function Cat.Recent()
-    local s = WS.Nav.Settings()
-    if type(s.recent) ~= "table" then s.recent = {} end
-    return s.recent
+local function plainString(v) return type(v) == "string" and not WS.IsSecret(v) and v ~= "" end
+local function cleanEntry(e)
+    if type(e) ~= "table" or not plainString(e.key) or not plainString(e.name) then return nil end
+    local map, x, y = Num(e.map), Num(e.x), Num(e.y)
+    if not (map and x and y) then return nil end
+    return { key = e.key, name = e.name, zone = plainString(e.zone) and e.zone or nil, kind = plainString(e.kind) and e.kind or nil,
+        icon = plainString(e.icon) and e.icon or nil, sub = plainString(e.sub) and e.sub or nil, map = map, x = x, y = y }
 end
+-- keep the valid entries of list (cleaned copies written back in place), at most max of them
+local function sanitize(list, max)
+    local n, w = #list, 0
+    local kept, seen = {}, {}
+    for i = 1, n do
+        local c = cleanEntry(list[i])
+        if c and not seen[c.key] and #kept < max then seen[c.key] = true; kept[#kept + 1] = c end
+    end
+    -- anything past #list (a hole in the middle) is cleared too
+    local top = n
+    for k in pairs(list) do if type(k) == "number" and k > top then top = k end end
+    for i = 1, top do list[i] = kept[i] end
+    return list
+end
+local function savedList(field, max)
+    local s = WS.Nav.Settings()
+    if type(s[field]) ~= "table" then s[field] = {} end
+    return sanitize(s[field], max)
+end
+
+function Cat.Recent() return savedList("recent", RECENT_MAX) end
 function Cat.PushRecent(e)
-    if not e or e.transient then return end
+    if type(e) ~= "table" or e.transient or e.action then return end
+    local c = cleanEntry(e)
+    if not c then return end
     local r = Cat.Recent()
-    for i = #r, 1, -1 do if r[i].key == e.key then table.remove(r, i) end end
-    table.insert(r, 1, { key = e.key, name = e.name, zone = e.zone, kind = e.kind, icon = e.icon, map = e.map, x = e.x, y = e.y })
+    for i = #r, 1, -1 do if r[i].key == c.key then table.remove(r, i) end end
+    table.insert(r, 1, c)
     while #r > RECENT_MAX do table.remove(r) end
+end
+
+function Cat.Favorites()
+    local s = WS.Nav.Settings()
+    if type(s.favorites) ~= "table" then return {} end            -- not created until something is starred
+    return sanitize(s.favorites, FAVORITE_MAX)
+end
+function Cat.IsFavorite(key)
+    if type(key) ~= "string" then return false end
+    for _, f in ipairs(Cat.Favorites()) do if f.key == key then return true end end
+    return false
+end
+-- star or unstar an entry -> true when it is now a favourite (false for unstarred or an entry that cannot be saved)
+function Cat.ToggleFavorite(e)
+    if type(e) ~= "table" or e.transient or e.action then return false end
+    local c = cleanEntry(e)
+    if not c then return false end
+    local s = WS.Nav.Settings()
+    if type(s.favorites) ~= "table" then s.favorites = {} end
+    local f = sanitize(s.favorites, FAVORITE_MAX)
+    for i = #f, 1, -1 do
+        if f[i].key == c.key then table.remove(f, i); return false end
+    end
+    table.insert(f, 1, c)
+    while #f > FAVORITE_MAX do table.remove(f) end
+    return true
+end
+
+-- a flight master that is known NOT to be discovered yet (some are recorded, this one is not)
+function Cat.IsUndiscovered(e)
+    if type(e) ~= "table" or e.kind ~= "Flight master" then return false end
+    local h = hubIndex()[e.key]
+    if not (h and h.kind == "fp" and h.taxiNode) then return false end
+    local ok, known, n = pcall(State.KnownTaxi, false)
+    if not ok or type(known) ~= "table" or not Num(n) or n <= 0 then return false end
+    return not known[h.taxiNode]
 end
 
 -------------------------------------------------------------------------------
@@ -316,6 +527,7 @@ function Cat.PlanFastest(cands, cb)
 end
 
 WS.UI = WS.UI or {}
-WS.UI.SearchPlaces = Cat.Search
+-- /transit <place> and Core/Commands.lua take coordinate entries only: no service rows
+WS.UI.SearchPlaces = function(text, limit) return Cat.Search(text, limit, { places = true }) end
 WS.UI.TownOf = Cat.Town
 WS.UI.HomePlace = Cat.Home
