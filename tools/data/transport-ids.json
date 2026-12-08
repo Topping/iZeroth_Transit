@@ -118,7 +118,7 @@
       "vessel": "Skycutter",
       "docks": [
         { "hub": "dk:ZI_MU:1", "place": "Mulgore (Thunder Bluff side, approx.)", "stopNodeIndex": 5 },
-        { "hub": "dk:ZI_MU:2", "place": "Zephyr Isle", "stopNodeIndex": 17 }
+        { "hub": "dk:ZI_MU:2", "place": "Zephras Isle (Valanaar Skydocks)", "stopNodeIndex": 17 }
       ]
     },
     "ZI_DA": {
@@ -127,8 +127,8 @@
       "faction": 1,
       "vessel": "Skycutter",
       "docks": [
-        { "hub": "dk:ZI_DA:1", "place": "Dalaran, Alterac Mountains", "stopNodeIndex": 13 },
-        { "hub": "dk:ZI_DA:2", "place": "Zephyr Isle", "stopNodeIndex": 31 }
+        { "hub": "dk:ZI_DA:1", "place": "Dalaran, Alterac Mountains", "stopNodeIndex": 13, "pier": { "x": 543.8, "y": 428.4 } },
+        { "hub": "dk:ZI_DA:2", "place": "Zephras Isle (Valanaar Skydocks)", "stopNodeIndex": 31 }
       ]
     },
     "TRAM_N": {

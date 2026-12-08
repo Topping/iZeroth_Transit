@@ -7,5 +7,5 @@
   { "spell": 3567, "name": "Teleport: Orgrimmar", "level": 20, "class": "MAGE", "faction": 2, "cast": 10, "to": { "name": "Orgrimmar", "map": 1, "x": 1469.9, "y": -4221.5 } },
   { "spell": 1297659, "name": "Teleport: Dalaran", "level": 50, "class": "MAGE", "faction": 1, "cast": 10, "dockFallback": "dk:ZI_DA:1", "approx": true },
   { "spell": 18960, "name": "Teleport: Moonglade", "level": 10, "class": "DRUID", "faction": 3, "cast": 10, "to": { "name": "Moonglade", "map": 1, "x": 7991.9, "y": -2679.8 } },
-  { "spell": 556, "name": "Astral Recall", "level": 30, "class": "SHAMAN", "faction": 2, "cast": 10, "hearth": true }
+  { "spell": 556, "name": "Astral Recall", "level": 30, "class": "SHAMAN", "faction": 3, "cast": 10, "hearth": true }
 ]

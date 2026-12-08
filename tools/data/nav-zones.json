@@ -154,6 +154,20 @@
         "hostileTo": "Alliance"
       },
       {
+        "name": "Rog'mar",
+        "x": -7923.7,
+        "y": -4783,
+        "radius": 90,
+        "hostileTo": "Alliance"
+      },
+      {
+        "name": "Farholde Keep",
+        "x": -9104.1,
+        "y": -4830.5,
+        "radius": 90,
+        "hostileTo": "Horde"
+      },
+      {
         "name": "Stormwind",
         "x": -8868.1,
         "y": 673.5,

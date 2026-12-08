@@ -35,6 +35,7 @@ const { buildTaxi, buildUiMap, zoneRects, round } = require('./lib/db2');
 const { readTable } = require('./lib/db2');
 const { writeZonesLua } = require('./lib/zones');
 const { compileTransports, formatRoutesLua } = require('./lib/transports');
+const { compileDungeons } = require('./lib/dungeons');
 const { compileFlights, formatFlightPathsLua, FLIGHT_YARDS_PER_SECOND } = require('./lib/flights');
 const { makeGround } = require('./lib/ground');
 const { emitFile, emit } = require('./lib/lua-emit');
@@ -45,7 +46,7 @@ const r1 = v => round(v, 1);
 // Flight-master filter (see SOURCES.md / report): TaxiNodes rows a player can use as a flight master.
 const EPL_TOWERS = new Set([84, 85, 86, 87]);   // EPL tower nodes: only 0-copper one-way paths 84->85/86/87 (TBC world-PvP style), no way in
 const DRUID_NODES = new Set([62, 63]);          // Nighthaven: druid-only flight masters (paths 62->27, 63->22, cost 0)
-const NODE_MAPS = new Set([0, 1]);              // 30 = Alterac Valley (battleground) nodes are left out
+const NODE_MAPS = new Set([0, 1, 2991]);        // 2991 = Zephras Isle (kept only when a usable node is linked); 30 = Alterac Valley (battleground) nodes are left out
 
 function read(file) { return fs.readFileSync(file, 'utf8'); }
 // Data/SelfTest.lua: fixed planner cases with the JS planner's answers (tools/lib/selftest-cases.js).
@@ -189,6 +190,11 @@ function build() {
     }
   }
 
+  // ---------------------------------------------------------------- dungeons / raids (Map.csv outer-world entrances, tools/lib/dungeons.js)
+  const dg = compileDungeons({ db2Dir: CONFIG.db2Dir });
+  const dungeons = dg.dungeons;
+  report.dungeonsSkipped = dg.skipped;
+
   // ---------------------------------------------------------------- walk matrix
   // No baked walk net: hub-to-hub ground links are straight line x detour (maps with terrain meshes get
   // terrain-aware yards from Core/Terrain.lua at run time). Terrain-aware matrix returns in Phase 3.
@@ -234,11 +240,12 @@ function build() {
       factions: '1 Alliance, 2 Horde, 3 both',
       walk: 'walk[map] = {from, to, yardsAlliance, yardsHorde}; -1 = no way for that faction or longer than walkMaxYards. Maps 0, 1 and 2991 are listed with terrain-true yards from the baked nav packs (tools/nav/hub-matrix.js) when tools/out/hub-walk.json exists, else maps 0 and 1 use straight line x detour; other maps use straight line x detour at run time.',
       transports: 'docks in loop order; arrive/depart = seconds into the loop; depart < arrive: the stay wraps over the loop end. Cycle position = (now - epoch) mod period. hub.dock is the 1-based index into docks.',
+      dungeons: 'dungeons[] = outer-world entrances of 5-man dungeons and raids on continents 0, 1, 2991 from DB2 Map.csv (CorpseMapID, Corpse_0/1); kind dungeon|raid, mapId = the instance map, map/x/y = the entrance, zone = best-fit UiMap zone name (zone rectangles overlap).',
       sources: 'see Transit/tools/SOURCES.md',
       db2Build: CONFIG.db2Build, walkMaxYards: CONFIG.walkMaxYards, walkDetour: CONFIG.detour,
       flightYardsPerSecond: FLIGHT_YARDS_PER_SECOND,
     },
-    hubs, walk: walkOut, flights, transports, portals, teleports, regions, inns,
+    hubs, walk: walkOut, flights, transports, portals, teleports, regions, inns, dungeons,
   };
 
   // integrity
@@ -267,7 +274,7 @@ function build() {
   ]);
   fs.mkdirSync(path.dirname(CONFIG.luaOut), { recursive: true });
   fs.writeFileSync(CONFIG.luaOut, lua);
-  report.counts = { hubs: hubs.length, fp: hubs.filter(h => h.kind === 'fp').length, docks: hubs.filter(h => h.kind === 'dock').length, portalsHubs: hubs.filter(h => h.kind === 'portal').length, flights: flights.length, transports: transports.length, portals: portals.length, teleports: teleports.length, regions: regions.length, inns: inns.length, zones: zonesOut.rows };
+  report.counts = { hubs: hubs.length, fp: hubs.filter(h => h.kind === 'fp').length, docks: hubs.filter(h => h.kind === 'dock').length, portalsHubs: hubs.filter(h => h.kind === 'portal').length, flights: flights.length, transports: transports.length, portals: portals.length, teleports: teleports.length, regions: regions.length, inns: inns.length, dungeons: dungeons.length, zones: zonesOut.rows };
   report.sizes = { graphJson: Buffer.byteLength(json), graphLua: Buffer.byteLength(lua), routesLua: Buffer.byteLength(routesLua), flightPathsLua: Buffer.byteLength(fpLua), zonesLua: zonesOut.bytes, selfTestLua: Buffer.byteLength(st.lua) };
   report.ms = Date.now() - t0;
   fs.writeFileSync(path.join(CONFIG.outDir, 'build-report.json'), JSON.stringify(report, null, 1) + '\n');

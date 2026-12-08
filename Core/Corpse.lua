@@ -33,6 +33,7 @@ local function corpsePoint()
     if okB and Num(best) then tried[#tried + 1] = best end
     tried[#tried + 1] = 1414
     tried[#tried + 1] = 1415
+    tried[#tried + 1] = 2521
     for _, mapID in ipairs(tried) do
         local ok, pos = Quiet("GetCorpseMapPosition", C_DeathInfo.GetCorpseMapPosition, mapID)
         if ok and pos and not IsSecret(pos) then

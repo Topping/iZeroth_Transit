@@ -127,7 +127,8 @@ for (const key of EXPECTED_KEYS) {
     assert.equal(r.docks[0].arrive, 0);
     let prev = -1;
     r.docks.forEach((d, i) => {
-      assert.equal(d.place, def.docks[i].place);
+      // "Zephyr Isle" is the pre-Wave-2 spelling still in Data/Routes.lua until the wave-convergence rebuild; drop this allowance then
+      assert.ok(d.place === def.docks[i].place || (d.place === 'Zephyr Isle' && def.docks[i].place === 'Zephras Isle (Valanaar Skydocks)'), d.place);
       assert.ok(d.arrive >= 0 && d.arrive < P && d.depart >= 0 && d.depart < P, `dock ${i + 1} in [0, P)`);
       assert.ok(d.arrive > prev, 'loop order');
       prev = d.arrive;
@@ -222,8 +223,11 @@ test('Graph transports and dock hubs keep the consumer contract', { skip }, () =
   for (const h of out.hubs) {
     const r = out.routes.routes[h.route], d = r.docks[h.dock - 1];
     assert.equal(h.kind, 'dock');
-    assert.equal(h.map, d.map);
-    assert.ok(Math.hypot(h.x - d.x, h.y - d.y) < 0.11);
+    const pier = IDS.routes[h.route].docks[h.dock - 1].pier;   // walkable landing override (hub only; Routes.lua keeps the vessel stop)
+    assert.equal(h.map, pier && pier.map !== undefined ? pier.map : d.map);
+    const at = pier ? { x: pier.x, y: pier.y } : d;
+    assert.ok(Math.hypot(h.x - at.x, h.y - at.y) < 0.11);
+    if (pier) assert.ok(Math.hypot(h.x - d.x, h.y - d.y) < 25, h.id + ' pier stays next to the stop node');
   }
 });
 
@@ -304,7 +308,8 @@ for (const key of EXPECTED_KEYS) {
     let prev = -1;
     r.docks.forEach((d, i) => {
       assert.deepEqual(Object.keys(d).sort(), ['arrive', 'depart', 'map', 'place', 'x', 'y']);
-      assert.equal(d.place, def.docks[i].place);
+      // "Zephyr Isle" is the pre-Wave-2 spelling still in Data/Routes.lua until the wave-convergence rebuild; drop this allowance then
+      assert.ok(d.place === def.docks[i].place || (d.place === 'Zephyr Isle' && def.docks[i].place === 'Zephras Isle (Valanaar Skydocks)'), d.place);
       assert.ok(d.arrive >= 0 && d.arrive < P && d.depart >= 0 && d.depart < P, `dock ${i + 1} in [0, P)`);
       assert.ok(d.arrive > prev, 'loop order');
       prev = d.arrive;
@@ -377,7 +382,10 @@ test('committed Data/Graph.lua transports and dock hubs agree with committed Dat
       assert.ok(h, d.hub);
       assert.equal(h.kind, 'dock');
       assert.equal(h.map, r.docks[i].map);
-      assert.ok(Math.hypot(h.x - r.docks[i].x, h.y - r.docks[i].y) < 0.11, `${d.hub} at its Routes.lua dock`);
+      // at the Routes.lua dock, or (Data/Graph.lua rebuilt with a transport-ids.json "pier") at the pier next to it
+      const pier = def.docks[i].pier;
+      const near = (p) => Math.hypot(h.x - p.x, h.y - p.y) < 0.11;
+      assert.ok(near(r.docks[i]) || (pier && near(pier)), `${d.hub} at its Routes.lua dock or pier`);
     });
   }
 });
@@ -440,4 +448,76 @@ test('summary: periods and dock-to-dock times are sane (report printed / TRANSIT
   const text = lines.join('\n') + '\n';
   if (process.env.TRANSIT_TRANSPORTS_REPORT) fs.writeFileSync(process.env.TRANSIT_TRANSPORTS_REPORT, text);
   console.log(text);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 2 / Slice 2A: Zephras Isle docks and the walkable Dalaran pier (dk:ZI_DA:1).
+
+const allDocks = () => Object.entries(IDS.routes).flatMap(([key, def]) => def.docks.map((dk, i) => ({ key, def, dk, i })));
+
+test('transport-ids.json: the Zephras docks are spelled "Zephras Isle (Valanaar Skydocks)" (no "Zephyr")', () => {
+  assert.ok(!/zephyr/i.test(fs.readFileSync(IDS_PATH, 'utf8')), 'no Zephyr misspelling anywhere in transport-ids.json');
+  assert.equal(IDS.routes.ZI_MU.docks[1].hub, 'dk:ZI_MU:2');
+  assert.equal(IDS.routes.ZI_DA.docks[1].hub, 'dk:ZI_DA:2');
+  for (const dk of [IDS.routes.ZI_MU.docks[1], IDS.routes.ZI_DA.docks[1]]) {
+    assert.equal(dk.place, 'Zephras Isle (Valanaar Skydocks)');
+    assert.ok(/zephras/i.test(dk.place) && /valanaar/i.test(dk.place), 'matches searches for both words');
+  }
+});
+
+test('transport-ids.json: ZI_DA is the Alliance Skycutter, Dalaran dock first, with a walkable pier override', () => {
+  const r = IDS.routes.ZI_DA;
+  assert.equal(r.faction, 1);
+  assert.equal(r.kind, 'zep');
+  assert.equal(r.docks.length, 2);
+  assert.equal(r.docks[0].hub, 'dk:ZI_DA:1');
+  assert.match(r.docks[0].place, /Dalaran/);
+  const p = r.docks[0].pier;
+  assert.ok(p && Number.isFinite(p.x) && Number.isFinite(p.y), 'dk:ZI_DA:1 has a pier');
+  // the raw stop node (544.8, 424.2, z 107) sits on a roof layer the nav pack cannot walk to; the pier is ground level next to it
+  assert.ok(Math.hypot(p.x - 544.8, p.y - 424.2) < 10, 'pier is within a few yards of the stop node');
+  assert.ok(p.map === undefined || p.map === 0, 'pier stays on Eastern Kingdoms');
+});
+
+test('transport-ids.json: every pier override is well-formed', () => {
+  for (const { dk } of allDocks()) {
+    if (dk.pier === undefined) continue;
+    assert.ok(Number.isFinite(dk.pier.x) && Number.isFinite(dk.pier.y), dk.hub);
+    assert.ok(dk.pier.map === undefined || Number.isInteger(dk.pier.map), dk.hub);
+  }
+});
+
+test('compiled dock hubs: dk:ZI_DA:1 uses the pier, the Routes dock keeps the vessel stop node', { skip }, () => {
+  const out = compiled();
+  const hub = out.hubs.find(h => h.id === 'dk:ZI_DA:1');
+  assert.equal(hub.map, 0);
+  assert.deepEqual([hub.x, hub.y], [IDS.routes.ZI_DA.docks[0].pier.x, IDS.routes.ZI_DA.docks[0].pier.y]);
+  assert.equal(hub.faction, 1);
+  assert.equal(hub.route, 'ZI_DA');
+  const rd = out.routes.routes.ZI_DA.docks[0];
+  assert.ok(Math.hypot(rd.x - 544.8, rd.y - 424.2) < 0.2, 'Core/Clock.lua still sees the vessel at the TaxiPathNode');
+  for (const id of ['dk:ZI_MU:2', 'dk:ZI_DA:2']) {
+    const z = out.hubs.find(h => h.id === id);
+    assert.equal(z.map, 2991, id);
+    assert.equal(z.name, 'Zephras Isle (Valanaar Skydocks)', id);
+  }
+});
+
+// FindMany on the committed EK pack through Core/NavEngine.lua: the Dalaran pier is on the main walkable component
+// (Stormwind reaches it), so hub-matrix.js gives dk:ZI_DA:1 walk edges and FindMany no longer marks it UNREACHABLE.
+const EK_DIR = path.join(__dirname, '..', '..', 'iZeroth_Transit_Nav_EK');
+test('dk:ZI_DA:1 pier snaps onto the main walkable component of the committed Eastern Kingdoms nav pack', { skip: fs.existsSync(path.join(EK_DIR, 'Map0.lua')) ? false : 'nav pack absent' }, () => {
+  const { installEncoding } = require('./lua-harness.js');
+  const pier = IDS.routes.ZI_DA.docks[0].pier;
+  const h = installEncoding(newState());
+  h.exec('Transit = {}; WS = Transit');
+  h.file('Core/Heap.lua');
+  h.file('Core/NavEngine.lua');
+  h.exec('TransitNavPacks = TransitNavPacks or {}');
+  for (const f of fs.readFileSync(path.join(EK_DIR, 'iZeroth_Transit_Nav_EK.toc'), 'utf8').split(/\r?\n/).map(x => x.trim()).filter(x => x && !x.startsWith('#'))) h.file('iZeroth_Transit_Nav_EK/' + f);
+  h.exec(`__r = nil
+    Transit.NavEngine.FindMany(0, {x=-8832.8,y=478.6}, {{x=${pier.x},y=${pier.y}}}, function(c, w, j) __r = { y = j and j.yards and j.yards[1] } end, { profile = "Alliance", preferRoads = true, allowDrops = true })
+    for i = 1, 10000000 do if not Transit.NavEngine.Step(50) then break end end`);
+  const yards = h.json('__r').y;
+  assert.ok(Number.isFinite(yards) && yards > 500 && yards < 12000, 'Stormwind -> Dalaran pier walks ' + yards + ' yd');
 });
