@@ -190,6 +190,7 @@ local DIAG = SQRT2 - 1
 E.config = {
     maxCachedRegions = 24,   -- LRU ceiling on decoded fine regions (all maps)
     sliceMs = nil,           -- per-frame budget; nil -> Jobs.sliceMs or 1.5, never above 2
+    leadSliceMs = 4,         -- per-frame budget while an active lead path waits (when sliceMs is nil)
     checkEvery = 16,         -- inner-loop iterations between clock reads
     snapCells = 6,           -- search radius (cells) for the nearest walkable cell
     maxLook = 64,            -- string-pull lookahead (raw cells)
@@ -247,7 +248,13 @@ local heapNew, heapPush, heapPop = HP.New, HP.Push, HP.Pop
 -------------------------------------------------------------------------------
 local sliceStart, sliceBudget, counter = 0, 1.5, 0
 
-local function budget()
+local function budget(hasLead)
+    if hasLead and not cfg.sliceMs then
+        local lb = tonumber(cfg.leadSliceMs) or 4
+        if lb > 5 then lb = 5 end
+        if lb <= 0 then lb = 0.5 end
+        return lb
+    end
     local b = cfg.sliceMs or (WS.Jobs and WS.Jobs.sliceMs) or 1.5
     if b > 2 then b = 2 end
     if b <= 0 then b = 0.1 end
@@ -438,6 +445,15 @@ local function indexCluster(P, key, n)
             local l = inn[lid]
             if not l then l = {}; inn[lid] = l end
             l[#l + 1] = a
+            if P.pKey[f] == key then
+                local di, dj = abs(P.pI[t] - P.pI[f]), abs(P.pJ[t] - P.pJ[f])
+                if di < dj then di, dj = dj, di end
+                local od = (di + DIAG * dj) * cs
+                if od > 0.5 and P.aCost[a] / od < P.omRatio then
+                    P.omRatio = P.aCost[a] / od
+                    P.prof, P.nprof = {}, 0
+                end
+            end
         end
     end
     P.omOut[key], P.omIn[key] = out, inn
@@ -970,7 +986,7 @@ end
 --  so Lua 5.1 stores them in contiguous array slots while keeping deduplicated
 --  span columns distinct; cidOf[sidx] = (j * n + i) * 16 + l recovers coordinates in O(1).
 -------------------------------------------------------------------------------
-local function fineSearch(S, P, cx, cy, seedId, seedCost, seedYards, reverse, goalId, want, wantCount, pf)
+local function fineSearch(S, P, cx, cy, seedId, seedCost, seedYards, reverse, goalId, want, wantCount, pf, maxCost)
     local lbyte, lsqrt = byte, sqrt
     local lDX, lDY, lDB, lODD = DX1, DY1, DBYTE1, DODD1
     local lDIAG, lDROP = DIAG, DROP_MIN
@@ -1027,9 +1043,7 @@ local function fineSearch(S, P, cx, cy, seedId, seedCost, seedYards, reverse, go
     for k = 1, #seedId do
         local lid, c = seedId[k], seedCost[k]
         local sidx = sidxOf(S, r, lid)
-        if sidx and (st[sidx] ~= go or c < dist[sidx]) then
-            st[sidx] = go; dist[sidx] = c; yd[sidx] = seedYards[k]
-            par[sidx] = false; via[sidx] = false; cidOf[sidx] = lid
+        if sidx and (not maxCost or c < maxCost) and (st[sidx] ~= go or c < dist[sidx]) then
             local hval = 0
             if goalSidx then
                 local col = (lid - lid % 16) * 0.0625
@@ -1040,7 +1054,12 @@ local function fineSearch(S, P, cx, cy, seedId, seedCost, seedYards, reverse, go
                 if di < dj then di, dj = dj, di end
                 hval = (di + lDIAG * dj) * hcs
             end
-            push(h, c + hval, sidx)
+            local nf = c + hval
+            if not maxCost or nf < maxCost then
+                st[sidx] = go; dist[sidx] = c; yd[sidx] = seedYards[k]
+                par[sidx] = false; via[sidx] = false; cidOf[sidx] = lid
+                push(h, nf, sidx)
+            end
         end
     end
     local mlTop, mlN = S.mlTop, S.mlN
@@ -1049,7 +1068,8 @@ local function fineSearch(S, P, cx, cy, seedId, seedCost, seedYards, reverse, go
     local rem = checkStep
     local settled = 0
     while h.size > 0 do
-        local _, sidx = pop(h)
+        local fPop, sidx = pop(h)
+        if maxCost and fPop >= maxCost then break end
         if st[sidx] ~= gc then
             st[sidx] = gc
             rem = rem - 1
@@ -1142,9 +1162,7 @@ local function fineSearch(S, P, cx, cy, seedId, seedCost, seedYards, reverse, go
                                         end
                                         if cost then
                                             local ng = g + cost
-                                            if sn ~= go or ng < dist[nsidx] then
-                                                st[nsidx] = go; dist[nsidx] = ng; yd[nsidx] = y + len
-                                                par[nsidx] = sidx; via[nsidx] = false; cidOf[nsidx] = ncid
+                                            if (not maxCost or ng < maxCost) and (sn ~= go or ng < dist[nsidx]) then
                                                 local hval = 0
                                                 if goalSidx then
                                                     local di, dj = (i + lDX[d]) - gi, (j + lDY[d]) - gj
@@ -1153,7 +1171,12 @@ local function fineSearch(S, P, cx, cy, seedId, seedCost, seedYards, reverse, go
                                                     if di < dj then di, dj = dj, di end
                                                     hval = (di + lDIAG * dj) * hcs
                                                 end
-                                                push(h, ng + hval, nsidx)
+                                                local nf = ng + hval
+                                                if not maxCost or nf < maxCost then
+                                                    st[nsidx] = go; dist[nsidx] = ng; yd[nsidx] = y + len
+                                                    par[nsidx] = sidx; via[nsidx] = false; cidOf[nsidx] = ncid
+                                                    push(h, nf, nsidx)
+                                                end
                                             end
                                         end
                                     end
@@ -1235,9 +1258,7 @@ local function fineSearch(S, P, cx, cy, seedId, seedCost, seedYards, reverse, go
                                                 end
                                                 if cost then
                                                     local ng = g + cost
-                                                    if sn ~= go or ng < dist[usidx] then
-                                                        st[usidx] = go; dist[usidx] = ng; yd[usidx] = y + len
-                                                        par[usidx] = sidx; via[usidx] = false; cidOf[usidx] = ucid
+                                                    if (not maxCost or ng < maxCost) and (sn ~= go or ng < dist[usidx]) then
                                                         local hval = 0
                                                         if goalSidx then
                                                             local di, dj = (i - lDX[d]) - gi, (j - lDY[d]) - gj
@@ -1246,7 +1267,12 @@ local function fineSearch(S, P, cx, cy, seedId, seedCost, seedYards, reverse, go
                                                             if di < dj then di, dj = dj, di end
                                                             hval = (di + lDIAG * dj) * hcs
                                                         end
-                                                        push(h, ng + hval, usidx)
+                                                        local nf = ng + hval
+                                                        if not maxCost or nf < maxCost then
+                                                            st[usidx] = go; dist[usidx] = ng; yd[usidx] = y + len
+                                                            par[usidx] = sidx; via[usidx] = false; cidOf[usidx] = ucid
+                                                            push(h, nf, usidx)
+                                                        end
                                                     end
                                                 end
                                             end
@@ -1272,9 +1298,7 @@ local function fineSearch(S, P, cx, cy, seedId, seedCost, seedYards, reverse, go
                             local sn = st[nsidx]
                             if sn ~= gc then
                                 local ng = g + aCost[arc]
-                                if sn ~= go or ng < dist[nsidx] then
-                                    st[nsidx] = go; dist[nsidx] = ng; yd[nsidx] = y + aYd[arc]
-                                    par[nsidx] = sidx; via[nsidx] = arc; cidOf[nsidx] = ncid
+                                if (not maxCost or ng < maxCost) and (sn ~= go or ng < dist[nsidx]) then
                                     local hval = 0
                                     if goalSidx then
                                         local col = (ncid - ncid % 16) * 0.0625
@@ -1285,7 +1309,12 @@ local function fineSearch(S, P, cx, cy, seedId, seedCost, seedYards, reverse, go
                                         if di < dj then di, dj = dj, di end
                                         hval = (di + lDIAG * dj) * hcs
                                     end
-                                    push(h, ng + hval, nsidx)
+                                    local nf = ng + hval
+                                    if not maxCost or nf < maxCost then
+                                        st[nsidx] = go; dist[nsidx] = ng; yd[nsidx] = y + aYd[arc]
+                                        par[nsidx] = sidx; via[nsidx] = arc; cidOf[nsidx] = ncid
+                                        push(h, nf, nsidx)
+                                    end
                                 end
                             end
                         end
@@ -1333,7 +1362,7 @@ local function coarseSearch(P, seeds, seedCost, seedYards, reverse, pf, goalCost
     best = best or HUGE
     while h.size > 0 do
         local f, p = pop(h)
-        if goalCost and f >= best then break end
+        if (goalCost or best < HUGE) and f >= best then break end
         if not closed[p] then
             closed[p] = true
             check()
@@ -1635,62 +1664,134 @@ local function doFind(job)
     local sc = scratchFor(job.lane)
     local SA, SB, SC = sc[1], sc[2], sc[3]      -- start cluster, goal cluster, intra edge
 
-    -- start cluster: from s to its portals (and to g when it is there too)
     local sPorts, gPorts = P.cports[s.key], P.cports[g.key]
-    local want, cnt = {}, 0
-    if sPorts then for _, p in ipairs(sPorts) do want[lidOf(P, p)] = true; cnt = cnt + 1 end end
-    if same and not want[g.id] then want[g.id] = true; cnt = cnt + 1 end
-    local sPortSidx, gSidxA = {}, nil
+    local gx, gy = P.ox + (g.cx * g.n + g.i + 0.5) * (P.size / g.n), P.oy + (g.cy * g.n + g.j + 0.5) * (P.size / g.n)
+    local intraS, gSidxA = SA, nil
     local best
-    do
-        local _, rA = fineSearch(SA, P, s.cx, s.cy, { s.id }, { 0 }, { 0 }, false, nil, want, cnt, pf)
-        if rA then
-            if same then gSidxA = sidxOf(SA, rA, g.id); best = reached(SA, gSidxA) end
-            if sPorts then
-                for _, p in ipairs(sPorts) do sPortSidx[p] = sidxOf(SA, rA, lidOf(P, p)) end
-            end
+
+    -- same cluster: focused A* finds the intra-cluster optimum first so dense 305x305 city walks
+    -- bound (or skip) full-cluster portal Dijkstras whenever leaving the cluster cannot beat `best`
+    if same then
+        local _, rI = fineSearch(SC, P, s.cx, s.cy, { s.id }, { 0 }, { 0 }, false, g.id, nil, 0, pf)
+        if rI then
+            gSidxA = sidxOf(SC, rI, g.id)
+            best = reached(SC, gSidxA)
+            if best then intraS = SC end
         end
     end
 
-    -- goal cluster: from its portals to g
-    local goalCost, gPortSidx = {}, {}
-    if gPorts and sPorts then
-        want, cnt = {}, 0
-        for _, p in ipairs(gPorts) do want[lidOf(P, p)] = true; cnt = cnt + 1 end
-        local _, rB = fineSearch(SB, P, g.cx, g.cy, { g.id }, { 0 }, { 0 }, true, nil, want, cnt, pf)
-        if rB then
-            for _, p in ipairs(gPorts) do
-                local sidx = sidxOf(SB, rB, lidOf(P, p))
-                if sidx then
-                    gPortSidx[p] = sidx
-                    local c = reached(SB, sidx)
-                    if c then goalCost[p] = c end
+    -- start cluster -> its portals (bounded by `best - min_p heur(p, g)` when `best` is known)
+    local sPortSidx = {}
+    local seeds, seedC, seedY, minSeedC = {}, {}, {}, HUGE
+    if sPorts and (not same or gPorts) then
+        local saMax
+        if best then
+            local minPortH = HUGE
+            for _, p in ipairs(sPorts) do
+                local dx, dy = P.pX[p] - gx, P.pY[p] - gy
+                local h = sqrt(dx * dx + dy * dy) * pf.hmul
+                if h < minPortH then minPortH = h end
+            end
+            saMax = best - minPortH
+        end
+        if not saMax or saMax > 0 then
+            local want, cnt = {}, 0
+            for _, p in ipairs(sPorts) do want[lidOf(P, p)] = true; cnt = cnt + 1 end
+            local _, rA = fineSearch(SA, P, s.cx, s.cy, { s.id }, { 0 }, { 0 }, false, nil, want, cnt, pf, saMax)
+            if rA then
+                for _, p in ipairs(sPorts) do
+                    local psidx = sidxOf(SA, rA, lidOf(P, p))
+                    sPortSidx[p] = psidx
+                    local c = reached(SA, psidx)
+                    if c then
+                        local keep = true
+                        if best then
+                            local dx, dy = P.pX[p] - gx, P.pY[p] - gy
+                            keep = (c + sqrt(dx * dx + dy * dy) * pf.hmul) < best
+                        end
+                        if keep then
+                            seeds[#seeds + 1] = p; seedC[#seeds] = c; seedY[#seeds] = 0
+                            if c < minSeedC then minSeedC = c end
+                        end
+                    end
                 end
             end
         end
     end
 
-    -- portal graph
+    -- goal cluster: from its portals to g (when `best` is already known, probe the tiny coarse
+    -- portal graph first so `SB` only runs on portals actually reachable from `seeds` below `best`)
+    local goalCost, gPortSidx = {}, {}
     local bestP, parE
-    if sPorts and gPorts then
-        local seeds, seedC, seedY = {}, {}, {}
-        for _, p in ipairs(sPorts) do
-            local c = reached(SA, sPortSidx[p])
-            if c then seeds[#seeds + 1] = p; seedC[#seeds] = c; seedY[#seeds] = 0 end
+    if gPorts and #seeds > 0 then
+        if best then
+            local cd, _, pe = coarseSearch(P, seeds, seedC, seedY, false, pf, nil, best, gx, gy)
+            local candP, minCoarse = {}, HUGE
+            local want, cnt = {}, 0
+            local sKey = s.key
+            for _, p in ipairs(gPorts) do
+                local cp = cd[p]
+                if cp and pe[p] then
+                    local left, curP = false, p
+                    while curP do
+                        if P.pKey[curP] ~= sKey then left = true; break end
+                        local e = pe[curP]
+                        curP = e and P.eFrom[e] or nil
+                    end
+                    local dx, dy = P.pX[p] - gx, P.pY[p] - gy
+                    if left and cp + sqrt(dx * dx + dy * dy) * pf.hmul < best then
+                        candP[#candP + 1] = p
+                        if cp < minCoarse then minCoarse = cp end
+                        local lid = lidOf(P, p)
+                        if not want[lid] then want[lid] = true; cnt = cnt + 1 end
+                    end
+                end
+            end
+            local sbMax = best - minCoarse
+            if #candP > 0 and sbMax > 0 then
+                local _, rB = fineSearch(SB, P, g.cx, g.cy, { g.id }, { 0 }, { 0 }, true, nil, want, cnt, pf, sbMax)
+                if rB then
+                    for _, p in ipairs(candP) do
+                        local sidx = sidxOf(SB, rB, lidOf(P, p))
+                        if sidx then
+                            gPortSidx[p] = sidx
+                            local c = reached(SB, sidx)
+                            if c and cd[p] + c < best then
+                                best = cd[p] + c
+                                bestP = p
+                                parE = pe
+                            end
+                        end
+                    end
+                end
+            end
+        else
+            local want, cnt = {}, 0
+            for _, p in ipairs(gPorts) do want[lidOf(P, p)] = true; cnt = cnt + 1 end
+            local _, rB = fineSearch(SB, P, g.cx, g.cy, { g.id }, { 0 }, { 0 }, true, nil, want, cnt, pf)
+            if rB then
+                for _, p in ipairs(gPorts) do
+                    local sidx = sidxOf(SB, rB, lidOf(P, p))
+                    if sidx then
+                        gPortSidx[p] = sidx
+                        local c = reached(SB, sidx)
+                        if c then goalCost[p] = c end
+                    end
+                end
+            end
+            local _, _, pe, bp, b = coarseSearch(P, seeds, seedC, seedY, false, pf, goalCost, best, gx, gy)
+            if bp then bestP, parE, best = bp, pe, b end
         end
-        local gx, gy = P.ox + (g.cx * g.n + g.i + 0.5) * (P.size / g.n), P.oy + (g.cy * g.n + g.j + 0.5) * (P.size / g.n)
-        local _, _, pe, bp, b = coarseSearch(P, seeds, seedC, seedY, false, pf, goalCost, best, gx, gy)
-        if bp then bestP, parE, best = bp, pe, b end
     end
     if not best then return nil, "no path" end
 
     -- refine into cells
     local raw = rawNew()
     if not bestP then
-        local chain = chainBack(SA.par, gSidxA)
+        local chain = chainBack(intraS.par, gSidxA)
         for k = 1, #chain do
             local x = chain[k]
-            rawPush(raw, s.cx, s.cy, SA.cidOf[x], SA.via[x])
+            rawPush(raw, s.cx, s.cy, intraS.cidOf[x], intraS.via[x])
         end
     else
         local ports = {}
@@ -1836,19 +1937,26 @@ end
 -------------------------------------------------------------------------------
 --  Job queue
 -------------------------------------------------------------------------------
--- Two lanes: foreground (Plan / Lead / planner batches: someone is waiting) and
--- background (PathAsync polylines, estimates). A background job only runs when
--- the foreground lane is empty, and a suspended background search is simply left
--- parked (its coroutine keeps its own state) while foreground work goes ahead.
--- Lane: opts.lane == "background" or opts.priority == "low" -> background;
--- anything else (every pre-lane caller) -> foreground.
-local fg, bg = {}, {}
+-- Three lanes: lead (active Spirit guidance path the player is walking right now),
+-- foreground (Plan / planner batches someone is actively waiting on) and
+-- background (PathAsync polylines, estimates, timed-out planner batches).
+-- Higher lanes pre-empt lower ones cleanly because each lane owns its own
+-- scratch bundle (`scratch[lane]`), leaving parked coroutines intact.
+local lead, fg, bg = {}, {}, {}
+local LANE_RANK = { background = 1, foreground = 2, lead = 3 }
 local driver
 local serial = 0
 
 local function laneOf(opts)
+    if opts.lane == "lead" or opts.priority == "high" then return "lead" end
     if opts.lane == "background" or opts.priority == "low" then return "background" end
     return "foreground"
+end
+
+local function queueOf(lane)
+    if lane == "lead" then return lead end
+    if lane == "background" then return bg end
+    return fg
 end
 
 local function wake()
@@ -1871,13 +1979,6 @@ local function newJob(kind, map, callback, opts)
     return job
 end
 
-local function enqueue(job)
-    local q = job.lane == "background" and bg or fg
-    q[#q + 1] = job
-    wake()
-    return job
-end
-
 local function removeFrom(q, job)
     for i = 1, #q do
         if q[i] == job then table.remove(q, i); return true end
@@ -1886,10 +1987,30 @@ local function removeFrom(q, job)
 end
 
 local function removeJob(job)
-    if not removeFrom(fg, job) then removeFrom(bg, job) end
+    if not removeFrom(lead, job) and not removeFrom(fg, job) then removeFrom(bg, job) end
 end
 
-local function nextJob() return fg[1] or bg[1] end
+local function parkDemotedHead()
+    local head = fg[1]
+    if head and head.demoted then
+        table.remove(fg, 1)
+        head.demoted = nil
+        head.co = nil
+        head.status = "queued"
+        head.lane = "background"
+        table.insert(bg, 1, head)
+    end
+end
+
+local function enqueue(job)
+    if job.lane == "foreground" then parkDemotedHead() end
+    local q = queueOf(job.lane)
+    q[#q + 1] = job
+    wake()
+    return job
+end
+
+local function nextJob() return lead[1] or fg[1] or bg[1] end
 
 local function runJob(job)
     if job.kind == "find" then
@@ -1922,7 +2043,7 @@ end
 function E.Step(budgetMs)
     local b = budgetMs
     if not b then
-        b = budget()
+        b = budget(lead[1] ~= nil)
         local J = WS.Jobs
         if J and type(J.LastStepMs) == "function" and type(GetTime) == "function" then
             local jSpent = J.LastStepMs()
@@ -1993,7 +2114,47 @@ function E.Cancel(job)
     job.cancelled = true
     job.status = "cancelled"
     job.co = nil
+    job.demoted = nil
     removeJob(job)
+    return true
+end
+
+-- Move an open job up to a higher-priority lane ("foreground" or "lead").
+function E.Promote(job, targetLane)
+    if type(job) ~= "table" or job.status == "done" or job.status == "failed" or job.cancelled then return false end
+    targetLane = (targetLane == "lead") and "lead" or "foreground"
+    if job.lane == targetLane then
+        job.demoted = nil
+        return true
+    end
+    if (LANE_RANK[targetLane] or 0) <= (LANE_RANK[job.lane] or 0) then return false end
+    removeJob(job)
+    if job.co then
+        job.co = nil
+        job.status = "queued"
+    end
+    job.demoted = nil
+    job.lane = targetLane
+    if targetLane == "foreground" then parkDemotedHead() end
+    local q = queueOf(targetLane)
+    q[#q + 1] = job
+    wake()
+    return true
+end
+
+-- Yield a foreground job once its caller stops blocking on it: unstarted jobs move to background
+-- immediately; an in-flight head finishes unless a fresh foreground job arrives to pre-empt it.
+function E.Demote(job)
+    if type(job) ~= "table" or job.status == "done" or job.status == "failed" or job.cancelled then return false end
+    if job.lane ~= "foreground" then return false end
+    if not job.co then
+        removeFrom(fg, job)
+        job.demoted = nil
+        job.lane = "background"
+        bg[#bg + 1] = job
+        return true
+    end
+    job.demoted = true
     return true
 end
 
@@ -2014,7 +2175,7 @@ end
 function E.Trim(keep)
     keep = keep or 0
     while cacheCount > keep and evictOne() do end
-    if keep <= 0 and #fg == 0 and #bg == 0 then scratch = {} end
+    if keep <= 0 and #lead == 0 and #fg == 0 and #bg == 0 then scratch = {} end
 end
 
 function E.Configure(t)
@@ -2033,16 +2194,19 @@ function E.Stats()
         lanes = lanes + 1
         for q = 1, #b do searches = searches + b[q].runs end
     end
+    local nLead, nFg, nBg = #lead, #fg, #bg
     return {
         scratchLanes = lanes, scratchSearches = searches,
         cachedRegions = cacheCount, maxCachedRegions = cfg.maxCachedRegions, peakCachedRegions = stats.peak,
         decodes = stats.decodes, evictions = stats.evictions, hits = stats.hits, misses = stats.misses,
-        packs = np, packBuilds = stats.packBuilds, queued = #fg + #bg, foreground = #fg, background = #bg,
+        packs = np, packBuilds = stats.packBuilds,
+        queued = nLead + nFg + nBg, lead = nLead, foreground = nLead + nFg, background = nBg,
     }
 end
 
 -- forget every decoded pack, cached region, queued search and load attempt (tests, /reload-free resets)
 function E.Reset()
+    for i = #lead, 1, -1 do E.Cancel(lead[i]) end
     for i = #fg, 1, -1 do E.Cancel(fg[i]) end
     for i = #bg, 1, -1 do E.Cancel(bg[i]) end
     E.ClearCache()

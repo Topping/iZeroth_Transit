@@ -254,6 +254,15 @@ function T.DropSearches(onlyFrom)
     for _, key in ipairs(open) do dropBatch(key) end
     openFrom = {}
 end
+-- Yield open foreground planner batches once nobody is actively waiting on them
+function T.YieldSearches()
+    if not (engine and type(engine.Demote) == "function") then return end
+    for _, b in pairs(batches) do
+        if b.open > 0 then
+            for i = 1, #b.jobs do pcall(engine.Demote, b.jobs[i]) end
+        end
+    end
+end
 local function tkey(p) return r4(p.x) .. ":" .. r4(p.y) end
 
 local function touch(key)
@@ -266,10 +275,14 @@ end
 -- secondary: a batch beside the origin's (hearth / teleport landings): it never drops the origin's open searches
 local function batch(map, point, targets, reverse, lane, secondary)
     local o = navOpts()
+    local wantLane = lane or "foreground"
     local key = profileKey(o) .. "|" .. map .. "|" .. r15(point.x) .. "|" .. r15(point.y) .. (reverse and "|to" or "|from")
     local b = batches[key]
     if b then
         touch(key)
+        if wantLane ~= "background" and b.open > 0 and engine and type(engine.Promote) == "function" then
+            for i = 1, #b.jobs do pcall(engine.Promote, b.jobs[i], wantLane) end
+        end
         -- targets this batch never asked for (the destination changes) go in a second one
         local missing
         for _, t in ipairs(targets) do
@@ -322,7 +335,7 @@ local function batch(map, point, targets, reverse, lane, secondary)
                 b.costs[k] = false                         -- settled, not reached
             end
         end
-    end, copy(o, { lane = lane or "foreground" }), reverse and true or false)
+    end, copy(o, { lane = wantLane }), reverse and true or false)
     if not ok then b.open = b.open - 1
     elseif type(j) == "table" then started = j; if b.open > 0 and not b.dead then b.jobs[#b.jobs + 1] = j end end
     return b
@@ -384,22 +397,25 @@ end
 function T.Costs(graph, ctx)
     local o, d = ctx.origin, ctx.dest
     if not (o and d) then return nil end
+    local originOnly = ctx.terrainWhich == "origin"
     local ob, dbt
     if T.Available(o.map) then
         local targets = hubsNear(graph, o)
         if d.map == o.map then targets[#targets + 1] = d end
         ob = batch(o.map, o, targets, false, ctx.lane)
     end
-    if T.Available(d.map) then
+    if not originOnly and T.Available(d.map) then
         dbt = batch(d.map, d, hubsNear(graph, d), true, ctx.lane)
     end
     if not ob and not dbt then return nil end
     local srcs
-    for _, L in ipairs(landings(graph, ctx, o, d)) do
-        local targets = hubsNear(graph, L)
-        if d.map == L.map then targets[#targets + 1] = d end
-        srcs = srcs or {}
-        srcs[#srcs + 1] = { pt = L, b = batch(L.map, L, targets, false, ctx.lane, true) }
+    if not originOnly then
+        for _, L in ipairs(landings(graph, ctx, o, d)) do
+            local targets = hubsNear(graph, L)
+            if d.map == L.map then targets[#targets + 1] = d end
+            srcs = srcs or {}
+            srcs[#srcs + 1] = { pt = L, b = batch(L.map, L, targets, false, ctx.lane, true) }
+        end
     end
     local function at(p, q) return p.map == q.map and math.abs(p.x - q.x) < 0.01 and math.abs(p.y - q.y) < 0.01 end
     local function lookup(a, b)
@@ -475,7 +491,7 @@ function T.Lead(map, fx, fy, tx, ty, cb, opts)
         led = { map = map, tx = tx, ty = ty, pts = pts }
         local okCb, err = pcall(cb, pts)
         if not okCb then T.lastReason = "callback: " .. tostring(err) end
-    end, navOpts(opts))
+    end, copy(navOpts(opts), { lane = "lead" }))
     if not ok then
         T.lastReason = "Find failed: " .. tostring(j)
         token, pending = nil, nil

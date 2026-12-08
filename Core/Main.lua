@@ -425,13 +425,14 @@ end
 local function withTerrain(ctx, wait, which, lane)
     local T = WS.Terrain
     if not T or not T.Costs then return end
-    ctx.lane = lane
+    ctx.lane, ctx.terrainWhich = lane, which
     local ok, lookup, pending = pcall(T.Costs, TransitGraph, ctx)
-    ctx.lane = nil
+    ctx.lane, ctx.terrainWhich = nil, nil
     if not ok or type(lookup) ~= "function" then return end
     if inCoroutine() then
         local t0 = GetTime()
         while pending(which) and GetTime() - t0 < wait do coroutine.yield() end
+        if lane ~= "background" and pending(which) and T.YieldSearches then T.YieldSearches() end
     end
     ctx.params = ctx.params or {}
     ctx.params.terrain = lookup
@@ -566,6 +567,7 @@ function Nav.Follow(dest, res, sel, ctx, opts)
             if WS.Terrain then WS.Terrain.Forget() end
             Spirit.Stop()
         else
+            if WS.Terrain and WS.Terrain.YieldSearches then WS.Terrain.YieldSearches() end
             startSpirit(trip.res, side)
         end
         computePolys(trip)
@@ -1131,8 +1133,8 @@ local function register(e)
     local ok, err = pcall(events.RegisterEvent, events, e)
     if not ok then WS.failures["event " .. e] = tostring(err) end
 end
-for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "PLAYER_CONTROL_GAINED", "HEARTHSTONE_BOUND",
-    "TAXIMAP_OPENED", "UI_INFO_MESSAGE" }) do register(e) end
+for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "PLAYER_CONTROL_GAINED", "PLAYER_REGEN_ENABLED",
+    "HEARTHSTONE_BOUND", "TAXIMAP_OPENED", "UI_INFO_MESSAGE" }) do register(e) end
 
 -- something changed the ways (a landing, a flight master learned): plan again soon
 local function replanSoon()
@@ -1216,6 +1218,15 @@ events:SetScript("OnEvent", function(_, event, arg1, arg2)
                 if onVessel() then return end
                 replan()
             end)
+        end
+    elseif event == "PLAYER_REGEN_ENABLED" then
+        if cur and not cur.pausedAtStop and WS.Terrain then
+            local l = cur.res and cur.res.best and cur.res.best.legs and cur.res.best.legs[1]
+            local map = State.PlayerPos()
+            if l and (l.mode == "walk" or l.mode == "ride") and l.from and l.from.map == map
+                and WS.Terrain.Available(map) and not WS.Terrain.Fits(map, l.to.x, l.to.y, Spirit.offPath) then
+                replanSoon()
+            end
         end
     elseif event == "HEARTHSTONE_BOUND" then
         State.OnHearthBound()

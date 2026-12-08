@@ -467,3 +467,105 @@ test('Smart Nav e2e: NavEngine.Status / Terrain.Status report the loaded pack an
   assert.deepEqual(o.pack, { schema: 2, map: ZEP, enc: 'b64zlib' });
   assertClean(s);
 });
+
+test('Smart Nav e2e: Follow upgrades straight-line chord to curved terrain path ahead of open FindMany batches and right after combat ends', () => {
+  const s = bootZephras();
+  // Plan once to get a valid itinerary object, then clear caches so Follow runs cold against busy FindMany batches
+  s.exec(`
+    __planReal(${luaVal(DOCK_MU)})
+    __savedRes, __savedCtx = __plan.res, __plan.ctx
+    Transit.Terrain.Forget()
+    Transit.NavEngine.Reset()
+  `);
+  const pre = s.json(`(function()
+    local NE = Transit.NavEngine
+    __doneOrder = {}
+    local targets = {}
+    for i = 1, #TransitGraph.hubs do
+      local h = TransitGraph.hubs[i]
+      if h.map == ${ZEP} then targets[#targets + 1] = { x = h.x, y = h.y } end
+    end
+    -- Queue 3 foreground FindMany batches and step a tiny budget so batch 1 is running mid-coroutine
+    for k = 1, 3 do
+      NE.FindMany(${ZEP}, { x = ${DOCK_DA.x} + k * 5, y = ${DOCK_DA.y} }, targets, function()
+        __doneOrder[#__doneOrder + 1] = "many" .. k
+      end, { profile = "Alliance" }, k == 2)
+    end
+    NE.Step(0.2)
+    local st0 = NE.Stats()
+    -- Start following: frame 1 starts the 2-point straight chord and enqueues Terrain.Lead on the "lead" lane
+    Transit.Nav.Follow(${luaVal(DOCK_MU)}, __savedRes, 1, __savedCtx)
+    __tick(0.05)
+    local chordN = Transit.Spirit.Path() and #Transit.Spirit.Path() or 0
+    local framesToCurved = 0
+    for f = 1, 60 do
+      NE.Step(4)
+      __tick(0.02)
+      local p = Transit.Spirit.Path()
+      if p and #p >= 3 then
+        framesToCurved = f
+        break
+      end
+    end
+    local manyDoneWhenCurved = #__doneOrder
+    for _ = 1, 500 do if not NE.Step(50) then break end end
+    return {
+      fgBefore = st0.foreground,
+      chordN = chordN,
+      framesToCurved = framesToCurved,
+      curvedN = Transit.Spirit.Path() and #Transit.Spirit.Path() or 0,
+      manyDoneWhenCurved = manyDoneWhenCurved,
+      totalManyDone = #__doneOrder,
+    }
+  end)()`);
+  assert.equal(pre.fgBefore, 3);
+  assert.equal(pre.chordN, 2, 'starts immediately on the 2-point chord while Lead is queued');
+  assert.ok(pre.framesToCurved > 0 && pre.framesToCurved <= 25, `Terrain.Lead resolved in ${pre.framesToCurved} frames instead of waiting 30s+`);
+  assert.ok(pre.curvedN >= 3, `Spirit upgraded to curved terrain polyline (${pre.curvedN} points)`);
+  assert.equal(pre.manyDoneWhenCurved, 0, 'Terrain.Lead pre-empted all 3 open foreground FindMany batches');
+  assert.equal(pre.totalManyDone, 3, 'parked FindMany batches resumed and finished cleanly afterwards');
+
+  // Combat deferral recovery: Follow started in combat (before LoadOnDemand pack is loaded) upgrades as soon as PLAYER_REGEN_ENABLED fires
+  const combat = s.json(`(function()
+    Transit.Nav.Stop()
+    Transit.Terrain.Forget()
+    Transit.NavEngine.Reset()
+    local savedPack = TransitNavPacks[${ZEP}]
+    TransitNavPacks[${ZEP}] = nil
+    local inCombat = true
+    local loaded = false
+    InCombatLockdown = function() return inCombat end
+    C_AddOns = {
+      IsAddOnLoaded = function(n) return n == "iZeroth_Transit_Nav_Zephras" and loaded or false end,
+      IsAddOnLoadable = function(n) return n == "iZeroth_Transit_Nav_Zephras" end,
+      GetAddOnInfo = function(n) return n, n, "", true, true, "DEMAND_LOADED" end,
+      LoadAddOn = function(n)
+        if n == "iZeroth_Transit_Nav_Zephras" then
+          TransitNavPacks[${ZEP}] = savedPack
+          loaded = true
+          return true
+        end
+        return false, "MISSING"
+      end,
+    }
+    Transit.Nav.Follow(${luaVal(DOCK_MU)}, __savedRes, 1, __savedCtx)
+    __tick(0.05)
+    local inCombatN = Transit.Spirit.Path() and #Transit.Spirit.Path() or 0
+    local availInCombat = Transit.Terrain.Available(${ZEP})
+    -- Leave combat: PLAYER_REGEN_ENABLED triggers immediate replan (< 1.5s, well before 30s REPLAN_EVERY)
+    inCombat = false
+    __fire("PLAYER_REGEN_ENABLED")
+    for _ = 1, 30 do
+      __tick(0.05)
+      Transit.NavEngine.Step(50)
+    end
+    local afterCombatN = Transit.Spirit.Path() and #Transit.Spirit.Path() or 0
+    InCombatLockdown = function() return false end
+    return { inCombatN = inCombatN, availInCombat = availInCombat, afterCombatN = afterCombatN, loaded = loaded }
+  end)()`);
+  assert.equal(combat.availInCombat, false, 'unloaded demand pack is deferred during combat');
+  assert.equal(combat.inCombatN, 2, 'starts on 2-point chord during combat');
+  assert.equal(combat.loaded, true, 'pack loaded immediately upon leaving combat');
+  assert.ok(combat.afterCombatN >= 3, `curved terrain path recovered immediately on PLAYER_REGEN_ENABLED (${combat.afterCombatN} pts)`);
+  assertClean(s);
+});

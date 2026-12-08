@@ -1351,6 +1351,117 @@ test('two-lane queue: a foreground search runs ahead of queued and suspended bac
   assert.equal(r.fin.queued, 0);
 });
 
+test('three-lane priority: lead pre-empts in-flight foreground FindMany without scratch bleed; Promote and Demote preserve results', () => {
+  const w = wallsWorld();
+  const pack = w.encode(501);
+  const h = engine({ 501: pack });
+  const fresh = engine({ 501: pack });
+  const targets = [w.at(28, 3), w.at(30, 14), w.at(30, 9), w.at(26, 10), w.at(3, 14)];
+  const refMany = findMany(fresh, 501, w.at(3, 3), targets, {}, false);
+  const refLead = find(fresh, 501, w.at(3, 3), w.at(30, 14));
+
+  h.exec(RUN);
+  h.exec(`__fakeMs = 0
+    function debugprofilestop() __fakeMs = __fakeMs + 0.05; return __fakeMs end
+    Transit.NavEngine.Configure({ sliceMs = 0.25 })
+    local NE = Transit.NavEngine
+    __order = {}
+    __bgPromoted = NE.Find(501, ${toLua(w.at(30, 9))}, ${toLua(w.at(3, 14))}, function(pts) __order[#__order + 1] = "promoted" .. (pts and "" or "-nil") end, { lane = "background" })
+    NE.Step()
+    __bgWasRunning = (__bgPromoted.status == "running" and __bgPromoted.lane == "background")
+    __fg1 = NE.FindMany(501, ${toLua(w.at(3, 3))}, ${toLua(targets)}, function(c)
+      __fg1Costs = {}
+      for i = 1, ${targets.length} do __fg1Costs[i] = c[i] or false end
+      __order[#__order + 1] = "fg1"
+    end)
+    __fg2 = NE.Find(501, ${toLua(w.at(28, 3))}, ${toLua(w.at(3, 3))}, function(pts) __order[#__order + 1] = "fg2" .. (pts and "" or "-nil") end)
+    NE.Step()
+    __fg1Status = __fg1.status
+    -- active Spirit lead arrives while fg1 is mid-coroutine holding foreground scratch
+    __lead = NE.Find(501, ${toLua(w.at(3, 3))}, ${toLua(w.at(30, 14))}, function(pts, c) __leadPts, __leadC = pts, c; __order[#__order + 1] = "lead" end, { lane = "lead" })
+    __midStats = NE.Stats()
+    -- demote unstarted fg2 to background, and promote bgPromoted up to foreground
+    __demotedFg2 = NE.Demote(__fg2)
+    __promotedBg = NE.Promote(__bgPromoted, "foreground")
+    __run()`);
+  const r = h.json(`{
+    order = __order, bgWasRunning = __bgWasRunning, fg1Status = __fg1Status,
+    leadLane = __lead.lane, fg2Lane = __fg2.lane, promLane = __bgPromoted.lane,
+    demotedFg2 = __demotedFg2, promotedBg = __promotedBg,
+    mid = __midStats, fin = Transit.NavEngine.Stats(),
+    fg1Costs = __fg1Costs, leadPts = __leadPts, leadC = __leadC
+  }`);
+  assert.equal(r.bgWasRunning, true);
+  assert.equal(r.fg1Status, 'running', 'fg1 FindMany was suspended mid-search');
+  assert.equal(r.leadLane, 'lead');
+  assert.equal(r.mid.lead, 1);
+  assert.equal(r.demotedFg2, true);
+  assert.equal(r.fg2Lane, 'background', 'unstarted foreground job demoted directly to background');
+  assert.equal(r.promotedBg, true);
+  assert.equal(r.promLane, 'foreground', 'parked background job promoted cleanly to foreground');
+  assert.equal(r.order[0], 'lead', `lead finished ahead of all foreground/background searches: ${JSON.stringify(r.order)}`);
+  assert.deepEqual(r.order, ['lead', 'fg1', 'promoted', 'fg2']);
+  assert.deepEqual(r.leadPts, refLead.pts, 'lead path matches fresh engine');
+  assert.equal(r.leadC, refLead.c, 'lead cost matches fresh engine');
+  assert.deepEqual(r.fg1Costs, refMany.costs, 'resumed foreground FindMany had zero scratch bleed from lead');
+  assert.equal(r.fin.queued, 0);
+});
+
+test('Terrain.Costs originOnly + Promote + YieldSearches + Lead lane', () => {
+  const h = newState();
+  h.exec(`
+    Transit = {}; WS = Transit
+    __jobs, __promoted, __demoted = {}, 0, 0
+    Transit.NavEngine = {
+      Available = function() return true end,
+      ProfileKey = function(o) return tostring(o.profile) .. "," .. tostring(o.mountSpeed) end,
+      Find = function(map, a, b, cb, opts) local j = { kind = "find", map = map, cb = cb, opts = opts, lane = opts and opts.lane or "foreground", status = "queued" }; __jobs[#__jobs + 1] = j; return j end,
+      FindMany = function(map, p, t, cb, opts, rev) local j = { kind = "many", map = map, cb = cb, opts = opts, lane = opts and opts.lane or "foreground", rev = rev, status = "queued" }; __jobs[#__jobs + 1] = j; return j end,
+      Promote = function(j, lane) j.lane = lane or "foreground"; __promoted = __promoted + 1; return true end,
+      Demote = function(j) if j.lane == "foreground" then j.lane = "background"; __demoted = __demoted + 1; return true end return false end,
+      Cancel = function(j) j.status = "cancelled"; return true end,
+    }
+  `);
+  h.file('Core/Terrain.lua');
+  const r = h.json(`(function()
+    local T, out = Transit.Terrain, {}
+    local g = { hubs = { { map = 1, x = 100, y = 100 }, { map = 0, x = 200, y = 200 } } }
+    -- 1. Palette background estimate (terrainWhich = "origin"): only queues origin map=1 batch, NOT dest map=0 or hearth landings
+    T.Costs(g, {
+      origin = { map = 1, x = 10, y = 10 },
+      dest = { map = 0, x = 250, y = 250 },
+      hearth = { map = 1, x = 900, y = 900, readyAt = 0 },
+      lane = "background",
+      terrainWhich = "origin",
+    })
+    out.afterEstimateJobs = #__jobs
+    out.estLane = __jobs[1].lane
+    -- 2. Full foreground plan at same origin promotes the in-flight origin batch and adds dest + hearth batches
+    T.Costs(g, {
+      origin = { map = 1, x = 10, y = 10 },
+      dest = { map = 0, x = 250, y = 250 },
+      hearth = { map = 1, x = 900, y = 900, readyAt = 0 },
+    })
+    out.afterPlanJobs = #__jobs
+    out.promoted = __promoted
+    out.originLaneAfterPlan = __jobs[1].lane
+    -- 3. YieldSearches demotes open foreground planner jobs once the planner wait finishes
+    T.YieldSearches()
+    out.demoted = __demoted
+    -- 4. Terrain.Lead uses the dedicated top-priority "lead" lane
+    T.Lead(1, 10, 10, 100, 100, function() end)
+    out.leadLane = __jobs[#__jobs].lane
+    return out
+  end)()`);
+  assert.equal(r.afterEstimateJobs, 1, 'origin-only background estimate never queues foreign-continent dest or landing batches');
+  assert.equal(r.estLane, 'background');
+  assert.equal(r.afterPlanJobs, 3, 'full plan reuses origin batch and adds dest + hearth batches');
+  assert.equal(r.promoted, 1, 'foreground plan promotes in-flight background origin batch');
+  assert.equal(r.originLaneAfterPlan, 'foreground');
+  assert.equal(r.demoted, 3, 'YieldSearches demotes open foreground planner batches');
+  assert.equal(r.leadLane, 'lead', 'Terrain.Lead dispatches on top-priority lead lane');
+});
+
 test('E.ProfileKey: every schema-2 option, defaults folded, 0.05 speed buckets, 0.67 swim kept apart', () => {
   const h = engine({});
   const k = h.json(`(function()
