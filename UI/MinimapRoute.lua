@@ -141,12 +141,12 @@ local function asleep(trip)
     if not trip or Path.Path() then return false end
     if trip.pausedAtStop then return true end
     local leg = currentLeg()
-    return leg ~= nil and (leg.mode == "fly" or leg.mode == "boat" or leg.mode == "zeppelin")
+    return leg ~= nil and (leg.mode == "fly" or leg.mode == "boat" or leg.mode == "zeppelin" or leg.mode == "tram")
 end
 
 local function minimapHalf()
     local ok, w = pcall(Minimap.GetWidth, Minimap)
-    w = ok and (WS.Num and WS.Num(w) or (type(w) == "number" and not IsSecret(w) and w)) or nil
+    w = ok and WS.Num(w) or nil
     if not w or w <= 0 then return nil end
     return w / 2
 end

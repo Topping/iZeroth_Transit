@@ -11,7 +11,7 @@ local WS = Transit or {}
 Transit = WS
 local Cat = {}
 WS.Catalog = Cat
-local State, Router, Jobs, HP = WS.State, WS.Router, WS.Jobs, WS.Heap
+local State, Router, Jobs = WS.State, WS.Router, WS.Jobs
 local Quiet, Num = WS.Quiet, WS.Num
 
 local floor, sqrt = math.floor, math.sqrt
@@ -23,9 +23,19 @@ local FAVORITE_MAX = 12
 
 local function hyp(ax, ay, bx, by) local dx, dy = ax - bx, ay - by; return sqrt(dx * dx + dy * dy) end
 local function trim(s) return (string.gsub(s or "", "^%s*(.-)%s*$", "%1")) end
+local function stripParens(s)
+    s = string.gsub(s, "%s*%b()", "")
+    if string.find(s, "[()]") then s = string.gsub((string.gsub(s, "[()]+", " ")), "%s+", " ") end
+    return trim(s)
+end
 local function cap(s) return string.upper(string.sub(s, 1, 1)) .. string.sub(s, 2) end
--- the part before " (" and before ", "
-function Cat.Town(name) return trim(string.match(name or "", "^[^,(]*") or name) end
+-- the part before " (", ")" and ", "
+function Cat.Town(name)
+    if WS.IsSecret(name) or type(name) ~= "string" then return "" end
+    local t = trim(string.match(name, "^[^,()]*") or "")
+    if t ~= "" then return t end
+    return trim(string.match(stripParens(name), "^[^,()]*") or "")
+end
 
 local zoneCache = {}
 function Cat.ZoneName(map, x, y)
@@ -111,7 +121,7 @@ end
 -- the words, initials and joined (apostrophe-less) form of an entry's name and zone, and its aliases
 local function index(e, ltown)
     e.lname, e.lzone = string.lower(e.name), string.lower(e.zone or "")
-    local words, joined = tokens(e.lname)
+    local words = tokens(e.lname)
     local alt = ALT_NAMES[e.lname]
     if alt then for _, w in ipairs((tokens(alt))) do words[#words + 1] = w end end
     e.words, e.initials = words, initialsOf(tokens(e.lname))
@@ -150,7 +160,7 @@ function Cat.Entries()
                 e.kind, e.icon, e.rank = mode and cap(mode) or "Dock", KIND_ICON[mode or ""] or "boat", 2
                 e.zone = Cat.ZoneName(h.map, h.x, h.y)
             else
-                e.name, e.kind, e.icon, e.rank = trim(string.gsub(h.name, "%s*%(.-%)", "")), "Portal", "portal", 3
+                e.name, e.kind, e.icon, e.rank = stripParens(h.name), "Portal", "portal", 3
                 e.zone = Cat.ZoneName(h.map, h.x, h.y)
             end
             list[#list + 1] = e
@@ -402,7 +412,7 @@ local function cleanEntry(e)
 end
 -- keep the valid entries of list (cleaned copies written back in place), at most max of them
 local function sanitize(list, max)
-    local n, w = #list, 0
+    local n = #list
     local kept, seen = {}, {}
     for i = 1, n do
         local c = cleanEntry(list[i])

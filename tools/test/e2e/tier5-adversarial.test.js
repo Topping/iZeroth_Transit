@@ -2391,6 +2391,40 @@ describe('Tier 5 — Wave 2C: boarding detection, voyage survival, slash command
     assert.equal(a.json('Transit.Nav.Trip().aboardRoute'), 'TRAM_N');
     assert.equal(a.json('__trReplans'), 0, 'no mid-tram replans on Map 369');
     a.assertNoLuaErrors();
+
+    // a final-leg vessel running 5-15 s late (dest IS the arrival tower, so legs[#legs] is the zeppelin) stays protected during the +20 s grace
+    const late = hordeOG();
+    const tl0 = late.now();
+    late.setEpochs({ OG_UC: { e: tl0 - 40, acc: 0.3 } });
+    late.setPos(1, 1320, -4647);
+    const ucDock = { key: 'dk:OG_UC:2', name: 'Undercity zeppelin tower', map: 0, x: 2062.4, y: 293 };
+    late.exec(`Transit.Nav.Plan(${luaVal(ucDock)}, function(res, ctx) Transit.Nav.Follow(${luaVal(ucDock)}, res, 1, ctx) end)`);
+    late.drainJobs();
+    late.exec('Transit.Spirit.Stop(); __lateReplans = 0; Transit.Nav.On(function(ev) if ev == "replan" then __lateReplans = __lateReplans + 1 end end)');
+    assert.equal(late.json('(function() local legs = Transit.Nav.Trip().res.best.legs; return legs[#legs].mode end)()'), 'zeppelin');
+    late.exec(`
+      local legs = Transit.Nav.Trip().res.best.legs
+      local last = legs[#legs]
+      local rem = math.floor(last.arrive - Transit.State.Now())
+      -- ride normally until 10 s before planned arrival, then hold 60 yd off the arrival tower until +10 s past last.arrive
+      for i = 1, rem - 10 do
+        for _, m in ipairs({ 1, 0 }) do
+          for _, v in ipairs(Transit.Clock.LiveVessels(Transit.State.Now(), m)) do
+            if v.key == "OG_UC" then __mock.inst, __mock.px, __mock.py = v.map, v.x, v.y end
+          end
+        end
+        __mock.speed = 0
+        __tick(1)
+      end
+      __mock.inst, __mock.px, __mock.py = 0, 2062.4 + 60, 293
+      for _ = 1, 20 do __tick(1) end
+    `);
+    assert.equal(late.json('Transit.Nav.CurrentLeg(Transit.Nav.Trip().res.best, Transit.State.Now())'), null, 'past planned arrive');
+    assert.equal(late.json('__lateReplans'), 0, 'final transport leg +20s aboard grace suppresses mid-air replan');
+    late.setPos(0, 2062.4, 293);
+    late.advance(0.5);
+    assert.equal(late.json('Transit.Nav.Trip()'), null, 'touching down at the dock completes the trip');
+    late.assertNoLuaErrors();
   });
 });
 
@@ -2506,6 +2540,18 @@ describe('Tier 5 — Wave 5B: Standalone Desktop Security, Combat & Scale Regres
     c.exec(`__fire("CHAT_MSG_ADDON", "iZTransit", string.format("T1|OG_UC|%.2f|1.0|%d|P", ${t0 - 20}, ${Math.floor(t0)}), "YELL", "Spam1-Realm")`);
     assert.equal(c.json('Transit.Clock.GetEntry("OG_UC").src'), 'peer');
     assert.equal(lastInboundSize(c), before.inbound + 1);
+    // 600 distinct Sybil senders spamming a valid routeKey within 30 s are strictly bounded <= INBOUND_KEEP (256)
+    upvalue(c, 'Transit.ClockSync.ResetState', 'lastInbound');
+    c.exec(`__peakInbound = 0
+      for i = 1, 600 do
+        __fire("CHAT_MSG_ADDON", "iZTransit", string.format("T1|OG_UC|%.2f|1.0|%d|P", ${t0 - 20}, ${Math.floor(t0)}), "YELL", string.format("Sybil%03d-Realm", i))
+        local n = 0; for _ in pairs(__uv) do n = n + 1 end
+        if n > __peakInbound then __peakInbound = n end
+      end`);
+    assert.ok(c.json('__peakInbound') <= 256, `lastInbound peak under 600-sender flood must stay <= 256, got ${c.json('__peakInbound')}`);
+    assert.ok(lastInboundSize(c) <= 256, `lastInbound final count must stay <= 256, got ${lastInboundSize(c)}`);
+    upvalue(c, 'Transit.ClockSync.ResetState', 'inboundCount');
+    assert.equal(c.json('__uv'), lastInboundSize(c), 'inboundCount tracks exact lastInbound cardinality');
     c.assertNoLuaErrors();
   });
 
@@ -2643,12 +2689,31 @@ describe('Tier 5 — Wave 5B: Standalone Desktop Security, Combat & Scale Regres
     const keep = pos().sheet;
     s.exec('Transit.Surface.SetScale(0.85)');
     assert.deepEqual(pos().sheet, keep, 'an unchanged scale leaves the positions alone');
-    for (const [arg, want] of [['9', 1.4], ['0.1', 0.8], ['"junk"', 1], ['0/0', 1], ['math.huge', 1.4]]) {
+    for (const [arg, want] of [['9', 1.4], ['0.1', 0.8], ['"junk"', 1], ['0/0', 1], ['math.huge', 1], ['-math.huge', 1]]) {
       s.exec(`Transit.Surface.SetScale(${arg})`);
       p = pos();
       assert.equal(p.scale, want, `SetScale(${arg}) -> ${want}`);
       near2(phys(p.sheet, p.scale), [600, -180], `physical position after SetScale(${arg})`);
     }
+    // clicking RouteSheet's Map button mid-FadeIn (0.04 s into the 0.18 s rise tween) preserves side-by-side placement
+    s.exec('Transit.RouteSheet.Close(); __tick(0.25); local ui = Transit.State.UI(); ui.pos = {}; Transit.Surface.SetScale(1)');
+    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
+    s.waitForSheet();
+    s.advance(0.04);
+    s.exec('__script(Transit.RouteSheet.Surface:View().mapBtn, "OnClick")');
+    s.advance(0.5);
+    const midFadeBoxes = s.json(`(function()
+      local function box(f)
+        local pt = f.__points[#f.__points]
+        local half = f:GetWidth() / 2
+        local cx = UIParent:GetWidth() / 2 + pt.x
+        return { left = cx - half, right = cx + half, alpha = f:GetAlpha() }
+      end
+      return { sheet = box(TransitRouteSheet), map = box(TransitMapFrame) }
+    end)()`);
+    assert.ok(midFadeBoxes.sheet.right < midFadeBoxes.map.left, `mid-FadeIn Map click keeps side-by-side layout: ${JSON.stringify(midFadeBoxes)}`);
+    assert.equal(midFadeBoxes.sheet.alpha, 1);
+    s.exec('Transit.PhoneMap.Close(); __tick(0.2)');
     s.assertNoLuaErrors();
 
     // --- Copy.AltStats / AltTip / LegTip / ChipLabels ---
@@ -2724,10 +2789,35 @@ describe('Tier 5 — Wave 5B: Standalone Desktop Security, Combat & Scale Regres
       try("AltStats secret seconds / wait / cost", function() assert(C.AltStats({ { seconds = SECRET, legs = { { mode = "boat", wait = SECRET }, { mode = "fly", cost = SECRET } } } }, 1).cost == 0) end)
       try("AltStats secret yards", function() assert(C.AltStats({ { seconds = 10, legs = { { mode = "walk", yards = SECRET } } } }, 1).walk == 0) end)
       try("ChipLabels nil seconds", function() assert(#C.ChipLabels({ { legs = {} }, { seconds = SECRET, legs = {} } }) == 2) end)
-      try("Money secret / nil", function() assert(C.Money(SECRET) == C.Money(nil)) end)
+      try("Money secret / nil / huge", function() assert(C.Money(SECRET) == C.Money(nil) and C.Money(math.huge) == "0c" and C.Money(-math.huge) == "0c") end)
+      try("PlaceName nested parens & all hubs", function()
+        assert(C.PlaceName({ name = "Dalaran, Alterac Mountains (zeppelin to Zephras Isle (Valanaar Skydocks))" }, { mode = "zeppelin" }) == "Dalaran, Alterac Mountains zeppelin tower")
+        assert(C.PlaceName({ name = "Zephras Isle (Valanaar Skydocks) (zeppelin to Dalaran, Alterac Mountains)" }, { mode = "zeppelin" }) == "Zephras Isle zeppelin tower")
+        for _, h in ipairs(TransitGraph.hubs) do
+          local pn = C.PlaceName(h, { mode = "zeppelin" })
+          local tn = C.TownOf(h)
+          assert(not string.find(pn, "[()]"), "stray paren in PlaceName: " .. pn)
+          assert(not string.find(tn, "[()]"), "stray paren in TownOf: " .. tn)
+        end
+      end)
+      try("Yards / PlaceName / TownOf / LegText / Badge / via / TripSummary secrets", function()
+        assert(C.Yards(SECRET) == "0" and C.Yards(math.huge) == "0" and C.Yards(0/0) == "0")
+        assert(C.PlaceName(SECRET, SECRET) == "?" and C.PlaceName({ name = SECRET }, { mode = SECRET }) == "?")
+        assert(C.TownOf(SECRET) == "?" and C.TownOf({ name = SECRET }) == "?")
+        assert(C.LegText(SECRET) == "?" and C.LegText({ mode = SECRET }) == "?")
+        assert(C.LegText({ mode = "walk", yards = SECRET }) == "Walk 0 yd")
+        assert(C.LegText({ mode = "fly", via = SECRET, to = SECRET }) == "Fly to ?")
+        assert(C.LegText({ mode = "fly", via = { "Crossroads", SECRET, 42, {} }, to = { name = "Gadgetzan, Tanaris" } }) == "Fly to Gadgetzan · 1 stop")
+        local lt = C.LegTip({ mode = "fly", via = { "Crossroads", SECRET, 42, {} }, to = { name = "Gadgetzan, Tanaris" } })
+        assert(lt[2] == "Via Crossroads" and lt[3] == "2 hops")
+        assert(C.Badge(SECRET, SECRET) == nil)
+        assert(C.Badge({ mode = "boat", depart = SECRET, wait = SECRET }, SECRET) == nil)
+        assert(C.Badge({ mode = "hearth", depart = 10, wait = SECRET }, 12) == nil)
+        assert(C.Badge({ mode = "fly", splitFlight = true, splitRebookAt = "X", to = { name = "X" }, savedSeconds = SECRET }, 0) == "Land & re-book · saves 0s")
+        assert(C.TripSummary(SECRET, SECRET) == nil)
+      end)
       return out
     end)()`);
-    // (only the fields Copy.lua reads through tonumber / WS.Num are hardened: cost, wait, margin, spell, vessel, seconds, yards in AltStats)
     for (const e of edge) assert.ok(e.ok, `${e.name}: ${e.err}`);
     s.assertNoLuaErrors();
   });

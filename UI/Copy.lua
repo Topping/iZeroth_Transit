@@ -21,9 +21,34 @@ Copy.GROUND = { walk = true, ride = true }
 Copy.PLACE_WORD = { zeppelin = "tower", boat = "dock", tram = "station" }
 local MODE, TRANSPORT, GROUND, PLACE_WORD = Copy.MODE, Copy.TRANSPORT, Copy.GROUND, Copy.PLACE_WORD
 
+local function isSecret(v) return WS.IsSecret ~= nil and WS.IsSecret(v) end
+local function plainStr(v) return (not isSecret(v) and type(v) == "string") and v or nil end
+local function plainTbl(v) return (not isSecret(v) and type(v) == "table") and v or nil end
+local function num(v)
+    if WS.Num then return WS.Num(v) end
+    if isSecret(v) or type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then return nil end
+    return v
+end
+local function trim(s) return (string.gsub(s, "^%s*(.-)%s*$", "%1")) end
+local function stripParens(s)
+    s = string.gsub(s, "%s*%b()", "")
+    if string.find(s, "[()]") then s = string.gsub((string.gsub(s, "[()]+", " ")), "%s+", " ") end
+    return trim(s)
+end
+local function cleanVia(v)
+    v = plainTbl(v)
+    if not v then return nil end
+    local out
+    for i = 1, #v do
+        local s = plainStr(v[i])
+        if s and s ~= "" then out = out or {}; out[#out + 1] = s end
+    end
+    return out
+end
+
 -- 1234 -> "1,234"
 function Copy.Yards(n)
-    n = floor((n or 0) + 0.5)
+    n = floor(math.max(0, num(n) or 0) + 0.5)
     if n >= 1000 then return string.format("%d,%03d", floor(n / 1000), n % 1000) end
     return tostring(n)
 end
@@ -31,60 +56,117 @@ local yd = Copy.Yards
 
 -- a stop's name: "Your location", no "Hearthstone: " or "(...)", plus the dock word before a transport leg
 function Copy.PlaceName(p, nextLeg)
-    local n = p and p.name or "?"
+    p = plainTbl(p)
+    nextLeg = plainTbl(nextLeg)
+    local n = (p and plainStr(p.name)) or "?"
     if n == "You" or n == "Start" then return "Your location" end
     n = string.gsub(n, "^Hearthstone: ", "")
-    n = string.gsub(n, "%s*%(.-%)", "")
-    local w = nextLeg and PLACE_WORD[nextLeg.mode]
-    if w and not string.find(string.lower(n), w, 1, true) then n = n .. " " .. (nextLeg.mode == "zeppelin" and "zeppelin tower" or w) end
+    n = stripParens(n)
+    if n == "" then n = "?" end
+    local nm = nextLeg and plainStr(nextLeg.mode)
+    local w = nm and PLACE_WORD[nm]
+    if w and not string.find(string.lower(n), w, 1, true) then n = n .. " " .. (nm == "zeppelin" and "zeppelin tower" or w) end
     return n
 end
 
-function Copy.TownOf(p) return Cat.Town(string.gsub(p and p.name or "?", "^Hearthstone: ", "")) end
+function Copy.TownOf(p)
+    p = plainTbl(p)
+    local n = (p and plainStr(p.name)) or "?"
+    local t = Cat.Town((string.gsub(n, "^Hearthstone: ", "")))
+    return t ~= "" and t or "?"
+end
 local town = Copy.TownOf
 
 -- "Walk 120 yd", "Fly to Gadgetzan · 1 stop", "Zeppelin to Undercity", ...
 function Copy.LegText(l)
-    local m = l.mode
+    l = plainTbl(l)
+    if not l then return "?" end
+    local m = plainStr(l.mode)
+    if not m then return "?" end
     if m == "walk" then return "Walk " .. yd(l.yards) .. " yd"
     elseif m == "ride" then return "Ride " .. yd(l.yards) .. " yd"
-    elseif m == "fly" then return "Fly to " .. town(l.to) .. ((l.via and #l.via > 0) and (" · " .. #l.via .. (#l.via == 1 and " stop" or " stops")) or "")
+    elseif m == "fly" then
+        local via = cleanVia(l.via)
+        return "Fly to " .. town(l.to) .. ((via and #via > 0) and (" · " .. #via .. (#via == 1 and " stop" or " stops")) or "")
     elseif TRANSPORT[m] then return MODE[m] .. " to " .. town(l.to)
     elseif m == "portal" then return "Portal to " .. town(l.to)
     elseif m == "hearth" then return "Hearthstone to " .. town(l.to)
     elseif m == "teleport" then
-        local tn = l.to and l.to.name
-        return string.match(tn or "", "^(.*): ") or string.gsub(tn or "Teleport", "%s*%(.-%)", "")
+        local to = plainTbl(l.to)
+        local tn = to and plainStr(to.name)
+        local head = tn and string.match(tn, "^(.-): ")
+        if head and head ~= "" then return head end
+        local stripped = tn and stripParens(tn)
+        return (stripped and stripped ~= "") and stripped or "Teleport"
     end
     return m
 end
 
 -- the live badge of a leg (departures, cooldowns) -> text, colour
 function Copy.Badge(l, t)
-    if TRANSPORT[l.mode] then
-        local left = l.depart + (l.wait or 0) - t
+    l = plainTbl(l)
+    if not l then return nil end
+    local m = plainStr(l.mode)
+    local now = num(t)
+    if m and TRANSPORT[m] then
+        local dep = num(l.depart)
+        if not (dep and now) then return nil end
+        local left = dep + (num(l.wait) or 0) - now
         if left < 0 then return "departed", C.text2 end
-        local s = "departs " .. (l.estimatedWait and "about " or "") .. K.Dur(left)
-        if l.tight then return "tight · " .. s, C.amber end
+        local est = not isSecret(l.estimatedWait) and l.estimatedWait
+        local s = "departs " .. (est and "about " or "") .. K.Dur(left)
+        if not isSecret(l.tight) and l.tight then return "tight · " .. s, C.amber end
         return s, C.teal
-    elseif (l.mode == "hearth" or l.mode == "teleport") and (l.wait or 0) > 0.5 then
-        local left = l.depart + l.wait - t
-        if left > 0 then return "ready " .. K.Dur(left), C.teal end
-    elseif l.mode == "fly" and l.splitFlight and l.splitRebookAt and l.to and l.to.name == l.splitRebookAt then
-        -- a land-and-rebook split that beats the one-click flight (Core/Router.lua)
-        return "Land & re-book · saves " .. floor((l.savedSeconds or 0) + 0.5) .. "s", C.teal
+    elseif m == "hearth" or m == "teleport" then
+        local dep, w = num(l.depart), num(l.wait) or 0
+        if dep and now and w > 0.5 then
+            local left = dep + w - now
+            if left > 0 then return "ready " .. K.Dur(left), C.teal end
+        end
+    elseif m == "fly" and not isSecret(l.splitFlight) and l.splitFlight then
+        local at = plainStr(l.splitRebookAt)
+        local to = plainTbl(l.to)
+        if at and to and plainStr(to.name) == at then
+            -- a land-and-rebook split that beats the one-click flight (Core/Router.lua)
+            return "Land & re-book · saves " .. floor((num(l.savedSeconds) or 0) + 0.5) .. "s", C.teal
+        end
     end
     return nil
 end
 
-local function firstVehicle(it) for _, l in ipairs(it.legs) do if not GROUND[l.mode] then return l end end end
+local function legsOf(it)
+    it = plainTbl(it)
+    return it and plainTbl(it.legs) or nil
+end
+local function firstVehicle(it)
+    local legs = legsOf(it)
+    if not legs then return nil end
+    for _, raw in ipairs(legs) do
+        local l = plainTbl(raw)
+        local m = l and plainStr(l.mode)
+        if m and not GROUND[m] then return l end
+    end
+end
 -- the first town only this itinerary's vehicles reach ("Via Grom'gol")
 local function uniqueTown(its, i)
-    for _, l in ipairs(its[i].legs) do
-        if not GROUND[l.mode] then
+    local legs = legsOf(its[i])
+    if not legs then return nil end
+    for _, raw in ipairs(legs) do
+        local l = plainTbl(raw)
+        local m = l and plainStr(l.mode)
+        if m and not GROUND[m] then
             local tn, shared = town(l.to), false
             for j, o in ipairs(its) do
-                if j ~= i then for _, ol in ipairs(o.legs) do if not GROUND[ol.mode] and town(ol.to) == tn then shared = true end end end
+                if j ~= i then
+                    local olegs = legsOf(o)
+                    if olegs then
+                        for _, oraw in ipairs(olegs) do
+                            local ol = plainTbl(oraw)
+                            local om = ol and plainStr(ol.mode)
+                            if om and not GROUND[om] and town(ol.to) == tn then shared = true end
+                        end
+                    end
+                end
             end
             if not shared then return "Via " .. tn end
         end
@@ -92,43 +174,60 @@ local function uniqueTown(its, i)
 end
 -- the first hearthstone / teleport leg of an itinerary, wherever it stands (not only the first vehicle)
 local function cooldownLeg(it)
-    for _, l in ipairs(it.legs) do if l.mode == "hearth" or l.mode == "teleport" then return l end end
+    local legs = legsOf(it)
+    if not legs then return nil end
+    for _, raw in ipairs(legs) do
+        local l = plainTbl(raw)
+        local m = l and plainStr(l.mode)
+        if m == "hearth" or m == "teleport" then return l end
+    end
 end
 Copy.CooldownLeg = cooldownLeg
 
 -- chip labels: the distinguishing leg + total ("Zeppelin · 10:56", "Via Grom'gol · 14:27");
 -- a hearthstone / teleport after another vehicle is named too ("Boat + Hearthstone · 12:01")
 function Copy.ChipLabels(its)
+    its = plainTbl(its)
     local out = {}
-    for i, it in ipairs(its) do
+    if not its then return out end
+    for i, rawIt in ipairs(its) do
+        local it = plainTbl(rawIt)
+        local legs = legsOf(it)
         local f, label = firstVehicle(it), nil
-        if it.splitAlternative == "direct" then label = "Direct"
-        elseif it.splitAlternative == "split" then
-            for _, l in ipairs(it.legs) do
-                if l.splitFlight and l.splitRebookAt then label = "Split via " .. (string.match(l.splitRebookAt, "^[^,]+") or l.splitRebookAt); break end
+        local sa = it and plainStr(it.splitAlternative)
+        if sa == "direct" then label = "Direct"
+        elseif sa == "split" and legs then
+            for _, raw in ipairs(legs) do
+                local l = plainTbl(raw)
+                local at = l and not isSecret(l.splitFlight) and l.splitFlight and plainStr(l.splitRebookAt)
+                if at then label = "Split via " .. (string.match(at, "^[^,]+") or at); break end
             end
         end
         if label then -- a split-ticket pair keeps its own wording
-        elseif not f then label = (it.legs[1] and it.legs[1].mode == "ride") and "Ride" or "Walk"
+        elseif not f then
+            local l1 = legs and plainTbl(legs[1])
+            label = (l1 and plainStr(l1.mode) == "ride") and "Ride" or "Walk"
         else
+            local fm = plainStr(f.mode) or "?"
             local unique = true
-            for j, o in ipairs(its) do local g = j ~= i and firstVehicle(o); if g and g.mode == f.mode then unique = false end end
-            if unique then label = MODE[f.mode] or f.mode else label = uniqueTown(its, i) end
+            for j, o in ipairs(its) do local g = j ~= i and firstVehicle(o); if g and plainStr(g.mode) == fm then unique = false end end
+            if unique then label = MODE[fm] or fm else label = uniqueTown(its, i) end
             local cd = cooldownLeg(it)
-            if cd and cd ~= f then label = (label or MODE[f.mode] or f.mode) .. " + " .. (MODE[cd.mode] or cd.mode) end
+            local cdm = cd and plainStr(cd.mode)
+            if cd and cd ~= f and cdm then label = (label or MODE[fm] or fm) .. " + " .. (MODE[cdm] or cdm) end
         end
-        out[i] = (label or ("Option " .. i)) .. " · " .. K.Dur(it.seconds)
+        out[i] = (label or ("Option " .. i)) .. " · " .. K.Dur(it and it.seconds)
     end
     return out
 end
 
 -- copper -> "4s 50c" (the client's coin string when it has one)
 function Copy.Money(copper)
-    local n = WS.Num and WS.Num(copper) or ((not (WS.IsSecret and WS.IsSecret(copper))) and tonumber(copper)) or 0
+    local n = num(copper) or 0
     copper = math.max(0, floor(n + 0.5))
     if type(GetCoinTextureString) == "function" then
         local ok, s = pcall(GetCoinTextureString, copper)
-        if ok and type(s) == "string" and not (WS.IsSecret and WS.IsSecret(s)) and s ~= "" then return s end
+        if ok and plainStr(s) and s ~= "" then return s end
     end
     local g, sv, c = floor(copper / 10000), floor(copper / 100) % 100, copper % 100
     local parts = {}
@@ -139,20 +238,23 @@ function Copy.Money(copper)
 end
 
 local function spellName(l)
-    local raw = l and l.spell
-    local id = (not (WS.IsSecret and WS.IsSecret(raw))) and tonumber(raw) or nil
+    l = plainTbl(l)
+    local id = l and num(l.spell)
     if id and C_Spell and C_Spell.GetSpellName then
         local ok, n = pcall(C_Spell.GetSpellName, id)
-        if ok and type(n) == "string" and not (WS.IsSecret and WS.IsSecret(n)) and n ~= "" then return n end
+        if ok and plainStr(n) and n ~= "" then return n end
     end
     return nil
 end
 
 local costByPath, costGraph
 local function flightCost(l)
-    local c = (not (WS.IsSecret and WS.IsSecret(l.cost))) and tonumber(l.cost) or nil
+    l = plainTbl(l)
+    if not l then return 0 end
+    local c = num(l.cost)
     if c and c > 0 then return c end
-    if type(l.hops) ~= "table" or type(TransitGraph) ~= "table" or type(TransitGraph.flights) ~= "table" then return 0 end
+    local hops = plainTbl(l.hops)
+    if not hops or type(TransitGraph) ~= "table" or type(TransitGraph.flights) ~= "table" then return 0 end
     if costGraph ~= TransitGraph.flights then
         costByPath, costGraph = {}, TransitGraph.flights
         for _, f in ipairs(costGraph) do
@@ -160,29 +262,38 @@ local function flightCost(l)
         end
     end
     local sum = 0
-    for _, pid in ipairs(l.hops) do sum = sum + (costByPath[pid] or 0) end
+    for _, rawPid in ipairs(hops) do
+        local pid = num(rawPid)
+        if pid then sum = sum + (costByPath[pid] or 0) end
+    end
     return sum
 end
 
 -- the numbers behind alternative i of its (chip tooltips) -> { seconds, slower, walk, dockWait, cost, uses }
 function Copy.AltStats(its, i)
-    if type(its) ~= "table" then return nil end
-    local it = its[i]
-    if not (it and type(it.legs) == "table") then return nil end
-    local secs = tonumber(it.seconds) or 0
+    its = plainTbl(its)
+    if not its then return nil end
+    local idx = num(i)
+    local it = idx and plainTbl(its[idx])
+    local legs = legsOf(it)
+    if not legs then return nil end
+    local secs = num(it.seconds) or 0
     local fastest = secs
-    for _, o in ipairs(its) do
-        local os = type(o) == "table" and tonumber(o.seconds) or nil
+    for _, rawO in ipairs(its) do
+        local o = plainTbl(rawO)
+        local os = o and num(o.seconds)
         if os and os < fastest then fastest = os end
     end
     local st = { seconds = secs, slower = math.max(0, secs - fastest), walk = 0, dockWait = 0, cost = 0 }
-    for _, l in ipairs(it.legs) do
-        if GROUND[l.mode] then st.walk = st.walk + (tonumber(l.yards) or 0)
-        elseif TRANSPORT[l.mode] then st.dockWait = st.dockWait + (tonumber(l.wait) or 0)
-        elseif l.mode == "fly" then st.cost = st.cost + flightCost(l) end
+    for _, rawL in ipairs(legs) do
+        local l = plainTbl(rawL)
+        local m = l and plainStr(l.mode)
+        if m and GROUND[m] then st.walk = st.walk + (num(l.yards) or 0)
+        elseif m and TRANSPORT[m] then st.dockWait = st.dockWait + (num(l.wait) or 0)
+        elseif m == "fly" then st.cost = st.cost + flightCost(l) end
     end
     local cd = cooldownLeg(it)
-    if cd then st.uses = (cd.mode == "hearth") and "Hearthstone" or (spellName(cd) or Copy.LegText(cd)) end
+    if cd then st.uses = (plainStr(cd.mode) == "hearth") and "Hearthstone" or (spellName(cd) or Copy.LegText(cd)) end
     return st
 end
 
@@ -200,68 +311,85 @@ end
 
 -- timeline leg tooltip lines (frame-free): title first, then what the one-line row leaves out
 function Copy.LegTip(l, t)
-    if type(l) ~= "table" then return nil end
+    l = plainTbl(l)
+    if not l then return nil end
     local lines = { Copy.LegText(l) }
-    local m = l.mode
+    local m = plainStr(l.mode)
     if m == "fly" then
-        local via = type(l.via) == "table" and l.via or nil
+        local via = cleanVia(l.via)
         if via and #via > 0 then lines[#lines + 1] = "Via " .. table.concat(via, ", ") end
         local hops = (via and #via or 0) + 1
         lines[#lines + 1] = hops .. (hops == 1 and " hop" or " hops")
         local cost = flightCost(l)
         if cost > 0 then lines[#lines + 1] = "Cost " .. Copy.Money(cost) end
-        lines[#lines + 1] = l.learned and "Duration learned from your flights" or (l.estimatedTime and "Duration estimated" or "Duration from game data")
-        if l.splitFlight and type(l.splitRebookAt) == "string" then
-            lines[#lines + 1] = "Land & re-book at " .. (string.match(l.splitRebookAt, "^[^,]+") or l.splitRebookAt) .. " to save " .. K.Dur(l.savedSeconds or 0)
+        local lrn = not isSecret(l.learned) and l.learned
+        local est = not isSecret(l.estimatedTime) and l.estimatedTime
+        lines[#lines + 1] = lrn and "Duration learned from your flights" or (est and "Duration estimated" or "Duration from game data")
+        local rebook = not isSecret(l.splitFlight) and l.splitFlight and plainStr(l.splitRebookAt)
+        if rebook then
+            lines[#lines + 1] = "Land & re-book at " .. (string.match(rebook, "^[^,]+") or rebook) .. " to save " .. K.Dur(num(l.savedSeconds) or 0)
         end
-    elseif TRANSPORT[m] then
-        if type(l.vessel) == "string" and l.vessel ~= "" then lines[#lines + 1] = l.vessel end
+    elseif m and TRANSPORT[m] then
+        local vessel = plainStr(l.vessel)
+        if vessel and vessel ~= "" then lines[#lines + 1] = vessel end
         lines[#lines + 1] = town(l.from) .. " to " .. town(l.to)
-        local w = tonumber(l.wait) or 0
-        if w >= 1 then lines[#lines + 1] = "Wait " .. K.Dur(w) .. (l.estimatedWait and " estimated" or " live synced") end
-        if l.tight then lines[#lines + 1] = "Tight boarding" .. (type(l.margin) == "number" and (" · " .. floor(l.margin + 0.5) .. "s to spare") or "") end
-    elseif GROUND[m] then
+        local w = num(l.wait) or 0
+        local est = not isSecret(l.estimatedWait) and l.estimatedWait
+        if w >= 1 then lines[#lines + 1] = "Wait " .. K.Dur(w) .. (est and " estimated" or " live synced") end
+        if not isSecret(l.tight) and l.tight then
+            local margin = num(l.margin)
+            lines[#lines + 1] = "Tight boarding" .. (margin and (" · " .. floor(margin + 0.5) .. "s to spare") or "")
+        end
+    elseif m and GROUND[m] then
         lines[#lines + 1] = yd(l.yards) .. " yd on foot" .. ((m == "ride") and " (mounted)" or "")
-        if l.how == "terrain" then lines[#lines + 1] = "Terrain-true path"
-        elseif l.how == "nonet" then lines[#lines + 1] = "Straight-line estimate" end
+        local how = plainStr(l.how)
+        if how == "terrain" then lines[#lines + 1] = "Terrain-true path"
+        elseif how == "nonet" then lines[#lines + 1] = "Straight-line estimate" end
         local st = Nav and Nav.Settings and Nav.Settings() or {}
         lines[#lines + 1] = (st.preferRoads ~= false and "Roads preferred" or "Roads not preferred") .. " · " .. (st.allowDropShortcuts ~= false and "safe drops on" or "safe drops off")
     elseif m == "hearth" or m == "teleport" then
-        local w = tonumber(l.wait) or 0
-        if w > 0.5 and type(l.depart) == "number" and type(t) == "number" then
-            local left = l.depart + w - t
+        local w, dep, now = num(l.wait) or 0, num(l.depart), num(t)
+        if w > 0.5 and dep and now then
+            local left = dep + w - now
             if left > 0 then lines[#lines + 1] = "Ready in " .. K.Dur(left) end
         end
         lines[#lines + 1] = "Uses " .. ((m == "hearth") and "Hearthstone" or (spellName(l) or Copy.LegText(l)))
     elseif m == "portal" then
-        if l.from then lines[#lines + 1] = town(l.from) .. " to " .. town(l.to) end
+        if plainTbl(l.from) then lines[#lines + 1] = town(l.from) .. " to " .. town(l.to) end
     end
     return lines
 end
 
 -- the trip at time t in three lines -> { label, title, text } (phone widget, alerts), or nil without a plan
 function Copy.TripSummary(trip, t)
-    if not (trip and trip.res and trip.res.best) then return nil end
-    local it = trip.res.best
-    t = t or (WS.State and WS.State.Now()) or 0
+    trip = plainTbl(trip)
+    local res = trip and plainTbl(trip.res)
+    local it = res and plainTbl(res.best)
+    if not it then return nil end
+    t = num(t) or (WS.State and WS.State.Now()) or 0
     local l = Nav and Nav.CurrentLeg and Nav.CurrentLeg(it, t)
     local badge = l and Copy.Badge(l, t)
-    local destName = tostring(trip.dest and trip.dest.name or "?")
+    local dest = plainTbl(trip.dest)
+    local destName = (dest and plainStr(dest.name)) or "?"
     local tail = (l and (" · " .. Copy.LegText(l)) or "") .. (badge and (" · " .. badge) or "")
-    if trip.stops and #trip.stops >= 2 then
-        local idx, n = trip.stopIdx or 1, #trip.stops
+    local stops = plainTbl(trip.stops)
+    if stops and #stops >= 2 then
+        local idx, n = num(trip.stopIdx) or 1, #stops
         local frac = string.format("%d/%d", idx, n)
-        if trip.pausedAtStop and idx < n then
-            local nxt = trip.stops[idx + 1]
-            local legPlan = trip.multi and trip.multi.legs and trip.multi.legs[idx + 1]
-            local eta = (legPlan and legPlan.seconds) or (legPlan and legPlan.it and legPlan.it.seconds)
+        if not isSecret(trip.pausedAtStop) and trip.pausedAtStop and idx < n then
+            local nxt = plainTbl(stops[idx + 1])
+            local multi = plainTbl(trip.multi)
+            local mlegs = multi and plainTbl(multi.legs)
+            local legPlan = mlegs and plainTbl(mlegs[idx + 1])
+            local legIt = legPlan and plainTbl(legPlan.it)
+            local eta = (legPlan and num(legPlan.seconds)) or (legIt and num(legIt.seconds))
             return {
                 label = "Waiting · " .. frac,
-                title = "Next: " .. tostring(nxt and nxt.name or "?"),
+                title = "Next: " .. ((nxt and plainStr(nxt.name)) or "?"),
                 text = "Tap Next in pill" .. (eta and (" · " .. K.Dur(eta)) or ""),
             }
         end
-        return { label = "Navigating", title = frac .. " · " .. destName, text = "Arrive in " .. K.Dur((it.arrive or t) - t) .. tail }
+        return { label = "Navigating", title = frac .. " · " .. destName, text = "Arrive in " .. K.Dur((num(it.arrive) or t) - t) .. tail }
     end
-    return { label = "Navigating", title = destName, text = "Arrive in " .. K.Dur((it.arrive or t) - t) .. tail }
+    return { label = "Navigating", title = destName, text = "Arrive in " .. K.Dur((num(it.arrive) or t) - t) .. tail }
 end

@@ -207,8 +207,6 @@ E.EDGE_FLAGS = { INTER = EF_INTER, HOSTILE_A = EF_HOSTILE_A, HOSTILE_H = EF_HOST
 local DROP_MIN = 1.1
 local OMKIND = { [1] = "elevator", [2] = "drop" }
 
-local DX = { [0] = 1, 1, 0, -1, -1, -1, 0, 1 }
-local DY = { [0] = 0, 1, 1, 1, 0, -1, -1, -1 }
 local DBYTE = { [0] = 4, 4, 5, 5, 6, 6, 7, 7 }
 local DODD = { [0] = false, true, false, true, false, true, false, true }
 local DX1 = { 1, 1, 0, -1, -1, -1, 0, 1 }

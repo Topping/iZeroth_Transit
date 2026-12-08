@@ -40,7 +40,11 @@ local function uiTable()
     return TransitDB.ui
 end
 local function clampScale(s)
-    s = WS.Num and WS.Num(s) or (type(s) == "number" and s == s and s or nil)
+    if WS.Num then
+        s = WS.Num(s)
+    elseif (WS.IsSecret and WS.IsSecret(s)) or type(s) ~= "number" or s ~= s or s == math.huge or s == -math.huge then
+        s = nil
+    end
     if not s then return 1 end
     return math.max(SCALE_MIN, math.min(SCALE_MAX, s))
 end
@@ -69,8 +73,10 @@ function Surface.SetScale(s)
         if type(ui.pos) == "table" and oldS > 0 and s > 0 and math.abs(oldS - s) > 1e-6 then
             local ratio = oldS / s
             for _, p in pairs(ui.pos) do
-                if type(p) == "table" and type(p.x) == "number" and type(p.y) == "number" then
-                    p.x, p.y = p.x * ratio, p.y * ratio
+                local px = type(p) == "table" and (WS.Num and WS.Num(p.x) or (type(p.x) == "number" and p.x == p.x and p.x)) or nil
+                local py = type(p) == "table" and (WS.Num and WS.Num(p.y) or (type(p.y) == "number" and p.y == p.y and p.y)) or nil
+                if px and py then
+                    p.x, p.y = px * ratio, py * ratio
                 end
             end
         end

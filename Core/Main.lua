@@ -256,6 +256,16 @@ function Nav.IsAboardVessel(leg, pos, t)
     return false
 end
 
+-- the transport leg running at st, including a 20 s arrival grace on a final vessel leg running late
+local function activeTransportLeg(it, st)
+    local l = Nav.CurrentLeg(it, st)
+    if l then return TRANSPORT[l.mode] and l or nil, true end
+    local legs = it and it.legs
+    local last = legs and legs[#legs]
+    if last and TRANSPORT[last.mode] and st < last.arrive + 20 then return last, false end
+    return nil, false
+end
+
 -- the vessel of `leg` left and the player never reached it (on the departure map)
 local function missedVessel(leg, map, x, y, t)
     if leg.estimatedWait or not TRANSPORT[leg.mode] or map ~= leg.from.map then return false end
@@ -1077,12 +1087,14 @@ local function onUpdate()
     -- aboard a boat, zeppelin or tram: no re-plans until it should have arrived; a vessel that
     -- left without the player (still on land, out of reach of it) is re-planned at once
     local st = State.Now()
-    local l = Nav.CurrentLeg(cur.res and cur.res.best, st)
-    if l and TRANSPORT[l.mode] then
-        if Nav.IsAboardVessel(l, { map = map, x = x, y = y }, st) then
-            if st < l.arrive + 20 then return end
-        elseif missedVessel(l, map, x, y, st) then
-            local key = tostring(l.route) .. "@" .. floor(legDep(l) + 0.5)
+    local best = cur.res and cur.res.best
+    local l = Nav.CurrentLeg(best, st)
+    local tl, isCurrent = activeTransportLeg(best, st)
+    if tl then
+        if Nav.IsAboardVessel(tl, { map = map, x = x, y = y }, st) then
+            if st < tl.arrive + 20 then return end
+        elseif isCurrent and missedVessel(tl, map, x, y, st) then
+            local key = tostring(tl.route) .. "@" .. floor(legDep(tl) + 0.5)
             if cur.missedReplanFor ~= key then
                 cur.missedReplanFor = key
                 replan()
@@ -1133,10 +1145,10 @@ local function onVessel()
     local trip = cur
     if not trip then return false end
     local st = State.Now()
-    local l = Nav.CurrentLeg(trip.res and trip.res.best, st)
-    if not (l and TRANSPORT[l.mode]) then return false end
+    local tl = activeTransportLeg(trip.res and trip.res.best, st)
+    if not tl then return false end
     local map, x, y = State.PlayerPos()
-    return Nav.IsAboardVessel(l, map and { map = map, x = x, y = y } or nil, st)
+    return Nav.IsAboardVessel(tl, map and { map = map, x = x, y = y } or nil, st)
 end
 
 -- a calibration moved the timing of a route the itinerary still has to board by 8 s or more

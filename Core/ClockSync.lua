@@ -242,20 +242,34 @@ local function suppressPendingReplies(routeKey, incomingAcc, incomingAt)
     end
 end
 
+local function pruneInbound(t)
+    local n = 0
+    for k, v in pairs(lastInbound) do
+        if (t - v) >= INBOUND_GAP then lastInbound[k] = nil else n = n + 1 end
+    end
+    if n >= INBOUND_KEEP then
+        local list = {}
+        for k, v in pairs(lastInbound) do list[#list + 1] = { k = k, v = v } end
+        table.sort(list, function(a, b)
+            if a.v ~= b.v then return a.v < b.v end
+            return a.k < b.k
+        end)
+        local drop = #list - floor(INBOUND_KEEP / 2)
+        for i = 1, drop do lastInbound[list[i].k] = nil end
+        n = #list - drop
+    end
+    inboundCount = n
+end
+
 -- true when this sender's reading of this route may be taken now (>= INBOUND_GAP since the last)
 local function inboundAllowed(sender, routeKey, t)
-    local key = (type(sender) == "string" and sender ~= "" and sender or "?") .. ":" .. routeKey
+    local s = (not (WS.IsSecret and WS.IsSecret(sender)) and type(sender) == "string" and sender ~= "") and sender or "?"
+    local key = s .. ":" .. routeKey
     local prev = lastInbound[key]
     if prev and (t - prev) < INBOUND_GAP then return false end
     if not prev then
+        if inboundCount >= INBOUND_KEEP then pruneInbound(t) end
         inboundCount = inboundCount + 1
-        if inboundCount > INBOUND_KEEP then
-            inboundCount = 0
-            for k, v in pairs(lastInbound) do
-                if (t - v) >= INBOUND_GAP then lastInbound[k] = nil else inboundCount = inboundCount + 1 end
-            end
-            inboundCount = inboundCount + 1
-        end
     end
     lastInbound[key] = t
     return true

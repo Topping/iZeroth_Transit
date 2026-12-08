@@ -402,6 +402,7 @@ function K.Place(frame, key, default)
         a = { "TOPLEFT", UIParent, "TOPLEFT", K.Snap(x), K.Snap(y) }
     end
     frame.__anchor = a
+    frame.__riseAnchor = nil
     anchorTo(frame, a)
 end
 function K.SavePos(frame, key)
@@ -422,7 +423,7 @@ function K.Draggable(frame, key, handle)
     Quiet("SetClampedToScreen", frame.SetClampedToScreen, frame, true)
     handle:EnableMouse(true)
     handle:RegisterForDrag("LeftButton")
-    handle:SetScript("OnDragStart", function() frame.__dragging = true; frame:StartMoving() end)
+    handle:SetScript("OnDragStart", function() frame.__dragging = true; frame.__riseAnchor = nil; frame:StartMoving() end)
     handle:SetScript("OnDragStop", function()
         frame:StopMovingOrSizing()
         frame.__dragging = nil
@@ -480,17 +481,21 @@ end
 
 -- Fade in and rise 8 px (180 ms); fade out (120 ms) then hide.
 function K.FadeIn(frame)
-    local a = frame.__anchor
+    frame.__riseAnchor = frame.__anchor
     frame:SetAlpha(0)
     syncDialogStrata(frame)
     frame:Show()
     frame.__closing = nil
     K.Tween(frame, "intro", 0, 1, K.MOTION.inDur, function(v)
         frame:SetAlpha(v)
+        local a = frame.__riseAnchor
         if a and not frame.__dragging then anchorTo(frame, a, -K.MOTION.rise * (1 - v)) end
+    end, function()
+        frame.__riseAnchor = nil
     end)
 end
 function K.FadeOut(frame, done)
+    frame.__riseAnchor = nil
     if not frame:IsShown() then if done then done() end; return end
     frame.__closing = true
     local okA, curA = pcall(frame.GetAlpha, frame)
