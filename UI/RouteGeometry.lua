@@ -53,8 +53,96 @@ local function legIt(trip, k)
 end
 RG.LegIt = legIt
 
-local function drawable(l, cont)
-    return l.from.map == cont and l.to.map == cont and not RG.JUMP[l.mode]
+-- legs sailed / flown along a DB2 trace (Core/Clock.lua SegmentPolyline): drawn as a curved
+-- vessel trajectory on every continent the leg touches, not as a line between the docks
+RG.VESSEL = { boat = true, zeppelin = true }
+
+-- Liang-Barsky: the part of (x1,y1)-(x2,y2) inside [x0,x1] x [y0,y1] -> ta, tb (fractions of the
+-- segment) or nil when wholly outside / not finite. Callers clip before dashing, so a
+-- 1e16-pixel segment can never spin a dash loop.
+local ct0, ct1 = 0, 1              -- Liang-Barsky state (hoisted: no closure per segment)
+local function clipEdge(p, q)
+    if p == 0 then return q >= 0 end
+    local t = q / p
+    if p < 0 then
+        if t > ct1 then return false elseif t > ct0 then ct0 = t end
+    else
+        if t < ct0 then return false elseif t < ct1 then ct1 = t end
+    end
+    return true
+end
+function RG.ClipT(ax, ay, bx, by, minX, minY, maxX, maxY)
+    local dx, dy = bx - ax, by - ay
+    if not (dx - dx == 0 and dy - dy == 0) then return nil end   -- NaN or infinite
+    ct0, ct1 = 0, 1
+    if clipEdge(-dx, ax - minX) and clipEdge(dx, maxX - ax) and clipEdge(-dy, ay - minY) and clipEdge(dy, maxY - ay) then return ct0, ct1 end
+    return nil
+end
+
+-- DashSegment: dashes of segment (x1,y1)-(x2,y2) clipped to [minX,maxX] x [minY,maxY], the dash /
+-- gap pattern continuing from `phase` (distance into the period). Each dash calls
+-- emit(sx, sy, ex, ey, a, b, c); emit returning true stops. -> new phase, stopped.
+-- Bounded whatever the coordinates: clipped length is at most the box diagonal, every step is
+-- >= 1e-3 and the loop has an iteration guard (a 1e16 px segment never spins).
+function RG.DashSegment(x1, y1, x2, y2, phase, dashLen, gapLen, minX, minY, maxX, maxY, emit, a, b, c)
+    local period = dashLen + gapLen
+    local len = math.sqrt((x2 - x1) ^ 2 + (y2 - y1) ^ 2)
+    if not (len == len and len < math.huge) or not (period > 0) then return phase, false end
+    local ta, tb = RG.ClipT(x1, y1, x2, y2, minX, minY, maxX, maxY)
+    if not ta then return (phase + len) % period, false end
+    local cx1, cy1 = x1 + (x2 - x1) * ta, y1 + (y2 - y1) * ta
+    local cx2, cy2 = x1 + (x2 - x1) * tb, y1 + (y2 - y1) * tb
+    local clen = (tb - ta) * len
+    phase = (phase + ta * len) % period
+    local at, guard = 0, 0
+    while at < clen and guard < 4096 do
+        guard = guard + 1
+        local inDash = phase < dashLen
+        local step = math.min(clen - at, inDash and (dashLen - phase) or (period - phase))
+        if step < 1e-3 then step = 1e-3 end
+        if inDash then
+            local f0, f1 = at / clen, math.min(1, (at + step) / clen)
+            if emit(cx1 + (cx2 - cx1) * f0, cy1 + (cy2 - cy1) * f0, cx1 + (cx2 - cx1) * f1, cy1 + (cy2 - cy1) * f1, a, b, c) then
+                return phase, true
+            end
+        end
+        at = at + step
+        phase = (phase + step) % period
+    end
+    return (phase + (1 - tb) * len) % period, false
+end
+
+-- sub-polylines of a vessel leg on continent cont: the trip's own (polys.transport[li][cont],
+-- computed by Core/Main.lua) else the clock's trace directly (an un-followed plan), cached per leg
+local traceCache = setmetatable({}, { __mode = "k" })
+local function vesselSubs(l, cont, li, polys)
+    if not (RG.VESSEL[l.mode] and l.route and l.from and l.to) then return nil end
+    local byMap = polys and polys.transport and li and polys.transport[li]
+    local subs = byMap and byMap[cont]
+    if type(subs) == "table" and #subs > 0 then return subs end
+    if not (l.from.map == cont or l.to.map == cont) then return nil end
+    local C = WS.Clock
+    if not (C and C.SegmentPolyline) then return nil end
+    local per = traceCache[l]
+    if not per then per = {}; traceCache[l] = per end
+    local hit = per[cont]
+    if hit == nil then
+        local ok, res = pcall(C.SegmentPolyline, l.route, cont, l.from, l.to)
+        hit = (ok and type(res) == "table" and #res > 0) and res or false
+        per[cont] = hit
+    end
+    return hit or nil
+end
+RG.VesselSubs = vesselSubs
+
+-- is leg l (number li of its itinerary) drawn on continent cont
+local function drawable(l, cont, li, polys)
+    if RG.JUMP[l.mode] then return false end
+    if l.from.map == cont and l.to.map == cont then return true end
+    if RG.VESSEL[l.mode] and l.route and (l.from.map == cont or l.to.map == cont) then
+        return vesselSubs(l, cont, li, polys) ~= nil
+    end
+    return false
 end
 
 -- Strokes: the drawable legs of trip on continent cont, in draw order (completed
@@ -73,7 +161,7 @@ local function project(c, sx, sy, x, y)
     return u * sx, v * sy
 end
 
-local function addStroke(out, c, l, poly, role, cap, sx, sy, minStepSq)
+local function addStroke(out, c, l, poly, role, cap, sx, sy, minStepSq, vessel)
     local pts = {}
     local n = 0
     if poly and #poly >= 2 then
@@ -97,7 +185,21 @@ local function addStroke(out, c, l, poly, role, cap, sx, sy, minStepSq)
     end
     if n < 4 then return end
     out.n = out.n + 1
-    out[out.n] = { pts = pts, ground = RG.GROUND[l.mode] or false, role = role, cap = cap }
+    out[out.n] = { pts = pts, ground = RG.GROUND[l.mode] or false, role = role, cap = cap, vessel = vessel or false }
+end
+
+-- the stroke(s) of leg li: a vessel's DB2 trajectory pieces, else the ground / flight polyline,
+-- else the straight line between its ends (same continent only)
+local function addLeg(out, c, l, li, polys, role, cap, sx, sy, minStepSq)
+    if not drawable(l, c.cont, li, polys) then return end
+    local subs = RG.VESSEL[l.mode] and vesselSubs(l, c.cont, li, polys)
+    if subs then
+        for _, sub in ipairs(subs) do addStroke(out, c, l, sub, role, cap, sx, sy, minStepSq, true) end
+        return
+    end
+    if l.from.map == c.cont and l.to.map == c.cont then
+        addStroke(out, c, l, polys and polys[li], role, cap, sx, sy, minStepSq)
+    end
 end
 
 local function addMark(out, c, l, role, sx, sy)
@@ -116,7 +218,7 @@ function RG.Strokes(trip, c, opts)
         if not (trip.res and trip.res.best and trip.res.best.legs) then return out end
         local legs = trip.res.best.legs
         for i, l in ipairs(legs) do
-            if drawable(l, cont) then addStroke(out, c, l, trip.polys and trip.polys[i], "single", maxLines, sx, sy, minStepSq) end
+            addLeg(out, c, l, i, trip.polys, "single", maxLines, sx, sy, minStepSq)
             if l.from.map == cont then addMark(out, c, l, "single", sx, sy) end
         end
         local last = legs[#legs]
@@ -132,8 +234,8 @@ function RG.Strokes(trip, c, opts)
     local hasActive = false
     local activeIt = legIt(trip, idx)
     if activeIt and activeIt.legs then
-        for _, l in ipairs(activeIt.legs) do
-            if drawable(l, cont) then hasActive = true; break end
+        for li, l in ipairs(activeIt.legs) do
+            if drawable(l, cont, li, trip.polys) then hasActive = true; break end
         end
     end
     local bgCap = hasActive and (maxLines - (opts.reserve or 0)) or maxLines
@@ -144,7 +246,7 @@ function RG.Strokes(trip, c, opts)
         if not (it and it.legs) then return end
         local legPolys = (k == idx and trip.polys) or (trip.polysByStop and trip.polysByStop[k])
         for i, l in ipairs(it.legs) do
-            if drawable(l, cont) then addStroke(out, c, l, legPolys and legPolys[i], role, cap, sx, sy, minStepSq) end
+            addLeg(out, c, l, i, legPolys, role, cap, sx, sy, minStepSq)
             if l.from.map == cont then addMark(out, c, l, role, sx, sy) end
         end
     end
@@ -178,3 +280,103 @@ local PIN_STYLE = {
     next = { ring = "teal", ringA = 0.9, fill = "panel", fillA = 0.95, text = "teal", alpha = 0.78, glow = false },
 }
 function RG.PinStyle(state) return PIN_STYLE[state] or PIN_STYLE.next end
+
+-- PointEntry: the transient destination for a map click at world (wx north, wy west) on
+-- continent cont; u, v (0..1 on the shown uiMap, optional) feed the readable coordinates.
+-- Named after the nearest faction-usable hub within 85 yd, else the dungeon entrance within
+-- 100 yd, else "<zone> (52.4, 28.1)"; every name keeps the "Map point" lead the planner and
+-- the pill show, and a click with no zone metadata is plain "Map point".
+local HUB_NEAR, DUNGEON_NEAR = 85, 100
+function RG.PointEntry(cont, wx, wy, u, v)
+    local Cat = WS.Catalog
+    local name = "Map point"
+    local zone
+    if Cat and Cat.ZoneName then
+        local okZ, z = pcall(Cat.ZoneName, cont, wx, wy)
+        if okZ and type(z) == "string" then zone = z end
+    end
+    local bestD, bestName = HUB_NEAR * HUB_NEAR, nil
+    if Cat and Cat.Entries then
+        local okE, list = pcall(Cat.Entries)
+        if okE and type(list) == "table" then
+            for _, e in ipairs(list) do
+                if e.map == cont and type(e.x) == "number" and type(e.y) == "number" then
+                    local d = (e.x - wx) ^ 2 + (e.y - wy) ^ 2
+                    if d <= bestD then bestD, bestName = d, e.name end
+                end
+            end
+        end
+    end
+    if not bestName and type(TransitGraph) == "table" and type(TransitGraph.dungeons) == "table" then
+        bestD = DUNGEON_NEAR * DUNGEON_NEAR
+        for _, dg in ipairs(TransitGraph.dungeons) do
+            if dg.map == cont and type(dg.x) == "number" and type(dg.y) == "number" then
+                local d = (dg.x - wx) ^ 2 + (dg.y - wy) ^ 2
+                if d <= bestD then bestD, bestName = d, dg.name end
+            end
+        end
+    end
+    if bestName and bestName ~= "" then
+        name = "Map point near " .. bestName
+    elseif zone and zone ~= "" and zone ~= "Unknown" and u and v and WS.Ground and WS.Ground.ZoneAt and WS.Ground.ZoneAt(cont, wx, wy) then
+        name = string.format("Map point \194\183 %s (%.1f, %.1f)", zone, u * 100, v * 100)
+    end
+    return { key = string.format("pt:%d:%d:%d", cont, floor(wx), floor(wy)), name = name, zone = zone,
+        kind = "Map point", icon = "pin", map = cont, x = wx, y = wy, transient = true }
+end
+
+-------------------------------------------------------------------------------
+--  Shared by the world map and the standalone / phone map
+-------------------------------------------------------------------------------
+-- the modifier keys held now (each false when the API is absent or errors)
+function RG.Mods()
+    local function down(fn)
+        if type(fn) ~= "function" then return false end
+        local ok, v = pcall(fn)
+        return ok and v == true
+    end
+    return down(IsAltKeyDown), down(IsShiftKeyDown), down(IsControlKeyDown)
+end
+
+-- what a map click does with the point entry: Shift adds it as a stop (when the sheet can),
+-- Ctrl (without Shift) plans and starts following at once, else the route sheet opens
+function RG.RouteTo(entry, shift, ctrl)
+    local RS, Nav = WS.RouteSheet, WS.Nav
+    if shift and RS and type(RS.AddStop) == "function" then
+        RS.AddStop(entry, nil)
+    elseif ctrl and not shift and Nav and type(Nav.Plan) == "function" and type(Nav.Follow) == "function" then
+        Nav.Plan(entry, function(res, ctx, why)
+            if not res then
+                if WS.Print then WS.Print("no route there: " .. tostring(ctx or why or "no way found")) end
+                return
+            end
+            Nav.Follow(entry, res, 1, ctx, {})
+        end)
+    elseif RS and type(RS.PlanTo) == "function" then
+        RS.PlanTo(entry, nil)
+    end
+end
+
+-- Itinerary preview: preview = { dest, res, which, polys, stops, multi } -> a frame-free
+-- stand-in for a trip (cached on the preview) that Strokes / Pins draw like the followed one.
+-- which = 1-based index into { res.best, res.alternatives... } (or an itinerary table).
+function RG.PreviewTrip(p)
+    if type(p) ~= "table" then return nil end
+    local it
+    local which, res = p.which, p.res
+    if type(which) == "table" and which.legs then it = which
+    elseif type(res) == "table" then
+        if type(which) == "number" and which > 1 and res.alternatives and res.alternatives[which - 1] then it = res.alternatives[which - 1]
+        else it = res.best end
+    end
+    if not (it and it.legs) then p._trip = nil; return nil end
+    local t = p._trip
+    if t and t._it == it and t._polys == p.polys and t._dest == p.dest and t._stops == p.stops and t._multi == p.multi then return t end
+    t = { res = { best = it, alternatives = {} }, dest = p.dest, polys = p.polys, preview = true, _rev = 1, stopIdx = 1,
+        _it = it, _polys = p.polys, _dest = p.dest, _stops = p.stops, _multi = p.multi }
+    if type(p.stops) == "table" and #p.stops >= 2 and type(p.multi) == "table" and p.multi.legs then
+        t.stops, t.multi, t.polysByStop = p.stops, p.multi, {}
+    end
+    p._trip = t
+    return t
+end
