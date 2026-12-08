@@ -17,7 +17,7 @@ local IsSecret = WS.IsSecret or function(v) return issecretvalue ~= nil and isse
 local R, G, B = 0.365, 0.792, 0.647      -- the kit's teal
 local THICK = 3
 local MAX_LINES = 60
-local overlay, lines, endDot, glow
+local overlay, lines, endDot, rimDot
 local shownLines = 0
 
 local function build()
@@ -31,6 +31,12 @@ local function build()
     endDot:SetVertexColor(R, G, B, 1)
     endDot:SetSize(9, 9)
     endDot:Hide()
+    -- where the route goes when there is no path to draw (unmeshed ground): a dot on the rim
+    rimDot = overlay:CreateTexture(nil, "OVERLAY")
+    rimDot:SetTexture("Interface\\AddOns\\iZeroth_Transit\\Media\\circle")
+    rimDot:SetVertexColor(R, G, B, 0.85)
+    rimDot:SetSize(7, 7)
+    rimDot:Hide()
 end
 
 local function line(i)
@@ -63,6 +69,7 @@ local function hideAll()
     last.poly = nil
     hideFrom(1)
     endDot:Hide()
+    rimDot:Hide()
 end
 
 -- the part of segment (x1,y1)-(x2,y2) inside the minimap: a circle of radius r,
@@ -118,12 +125,62 @@ local function px(a, b)
     return east * scale, north * scale
 end
 
+local RIM_MIN = 25      -- yards: nearer than this the destination needs no pointer
+local GROUND = { walk = true, ride = true }
+
+-- the leg being travelled now (nil when none, or while paused at a stop)
+local function currentLeg()
+    local trip = WS.Nav and WS.Nav.Trip and WS.Nav.Trip()
+    if not (trip and not trip.pausedAtStop and trip.res and trip.res.best) then return nil, trip end
+    return WS.Nav.CurrentLeg(trip.res.best, State.Now()), trip
+end
+
+-- a trip asleep needs no per-frame work: on a flight, a boat or zeppelin ride, or paused at a stop,
+-- with no ground path being followed (woken by the Nav events and PLAYER_CONTROL_GAINED)
+local function asleep(trip)
+    if not trip or Path.Path() then return false end
+    if trip.pausedAtStop then return true end
+    local leg = currentLeg()
+    return leg ~= nil and (leg.mode == "fly" or leg.mode == "boat" or leg.mode == "zeppelin")
+end
+
 local function update()
     if not overlay then build() end
     if not overlay then return end
-    local ui = WS.Nav and WS.Nav.Settings and WS.Nav.Settings()
+    local ui = State.UI()
+    if (ui and ui.minimapRoute == false) or not Minimap:IsVisible() then hideAll(); return end
     local poly, polyMap, cum = Path.Path()
-    if not poly or (ui and ui.minimapRoute == false) or not Minimap:IsVisible() then hideAll(); return end
+    if not poly then
+        -- no path to draw: on a ground leg of unmeshed terrain a dot on the rim points the way
+        local leg = currentLeg()
+        if not (leg and GROUND[leg.mode] and leg.to) then hideAll(); return end
+        local map
+        map, pa, pb = State.PlayerPos()
+        local view = viewRadius()
+        local ta, tb = leg.to.px or leg.to.x, leg.to.py or leg.to.y
+        if not (map and view and map == leg.to.map and type(ta) == "number" and type(tb) == "number") then hideAll(); return end
+        local dn, dw = ta - pa, tb - pb
+        if dn * dn + dw * dw <= RIM_MIN * RIM_MIN then hideAll(); return end
+        local half = Minimap:GetWidth() / 2
+        scale = half / view
+        rotate = false
+        cf, sf = 1, 0
+        if GetCVar and GetCVar("rotateMinimap") == "1" then
+            local f = GetPlayerFacing and GetPlayerFacing()
+            if type(f) == "number" and not IsSecret(f) then rotate = true; cf, sf = cos(f), sin(f) end
+        end
+        local x, y = px(ta, tb)
+        local len = sqrt(x * x + y * y)
+        if len < 1e-6 then hideAll(); return end
+        local r = half - 6
+        if len > r then x, y = x / len * r, y / len * r end
+        hideFrom(1)
+        endDot:Hide()
+        last.poly = nil
+        rimDot:ClearAllPoints(); rimDot:SetPoint("CENTER", overlay, "CENTER", x, y); rimDot:Show()
+        return
+    end
+    rimDot:Hide()
     local map
     map, pa, pb = State.PlayerPos()
     local view = viewRadius()
@@ -204,14 +261,24 @@ driver:SetScript("OnUpdate", safeUpdate)
 driver:Hide()
 MR.Driver = driver
 
+local sleepCheck
 local function gate()
     local trip = WS.Nav and WS.Nav.Trip and WS.Nav.Trip()
-    if trip then
+    if trip and not asleep(trip) then
         driver:Show()
     else
         driver:Hide()
         pcall(hideAll)
+        -- a sleeping trip re-checks every 10 s in case no wake event comes (a landing, a docking)
+        if trip and C_Timer and C_Timer.After and not sleepCheck then
+            sleepCheck = true
+            C_Timer.After(10, function() sleepCheck = nil; pcall(gate) end)
+        end
     end
 end
 MR.Gate = gate
 if WS.Nav and WS.Nav.On then WS.Nav.On(function() gate() end) end
+local wake = CreateFrame("Frame")
+wake:RegisterEvent("PLAYER_CONTROL_GAINED")
+wake:RegisterEvent("PLAYER_ENTERING_WORLD")
+wake:SetScript("OnEvent", function() pcall(gate) end)
