@@ -2230,3 +2230,106 @@ describe('Tier 5 — White-Box Adversarial Regression & Coverage', () => {
     sHosted.assertNoLuaErrors();
   });
 });
+
+// Wave 2C: live vessel boarding (Nav.IsAboardVessel), voyage survival across the continent change, missed-boat recovery, /transit commands.
+describe('Tier 5 — Wave 2C: boarding detection, voyage survival, slash commands', () => {
+  // Horde at the Orgrimmar zeppelin tower with OG_UC calibrated to leave `leaveIn` s from now; the trip to Undercity is followed.
+  // Spirit is stopped, so only the boarding logic (not a path deviation) can re-plan.
+  function zeppelinTrip(leaveIn = 20) {
+    const s = hordeOG();
+    const t0 = s.now();
+    s.setEpochs({ OG_UC: { e: t0 - (60 - leaveIn), acc: 0.3 } });
+    s.setPos(1, 1320, -4647);
+    s.exec(`__w2 = nil; Transit.MultiRoute.PlanAsync(${luaVal([H.UC, H.BB])}, { mode = "ordered", fixedEnd = false }, function(p) __w2 = p end)`);
+    s.drainJobs();
+    s.exec('Transit.Nav.FollowMulti(__w2); __w2replans = 0; Transit.Nav.On(function(ev) if ev == "replan" then __w2replans = __w2replans + 1 end end)');
+    s.drainJobs();                                    // (the "follow" job starts the spirit; it is stopped after it)
+    s.exec('Transit.Spirit.Stop(); __w2replans = 0');
+    assert.equal(s.json('(function() for _, l in ipairs(Transit.Nav.Trip().res.best.legs) do if l.mode == "zeppelin" then return l.route end end end)()'), 'OG_UC', 'the trip rides the OG_UC zeppelin');
+    // the DB2 voyage polylines are kept apart from the ground ones (polys[li] is walk / ride / fly only)
+    const tp = s.json('(function() local p = Transit.Nav.Trip().polys; local t = p and p.transport and p.transport[2]; local o = {}; for m, subs in pairs(t or {}) do o[#o + 1] = tostring(m) .. ":" .. #subs end; table.sort(o); return { maps = o, zep = p and p[2] ~= nil } end)()');
+    assert.ok(tp.maps.length >= 1, 'polys.transport[2] has the zeppelin voyage per map: ' + JSON.stringify(tp));
+    assert.equal(tp.zep, false, 'polys[2] (the zeppelin leg) stays unset');
+    return s;
+  }
+  const zepLeg = 'local zl; for _, l in ipairs(Transit.Nav.Trip().res.best.legs) do if l.mode == "zeppelin" then zl = l end end';
+  // the player rides the live vessel for `sec` seconds (position follows it each second)
+  function ride(s, sec) {
+    s.exec(`for i = 1, ${sec} do
+      for _, v in ipairs(Transit.Clock.LiveVessels(Transit.State.Now(), __mock.inst)) do
+        if v.key == "OG_UC" then __mock.px, __mock.py = v.x, v.y end
+      end
+      __mock.speed = 0
+      __tick(1)
+    end`);
+  }
+
+  test('T5-2C-01: a zeppelin that left while the player stood on land 400 yd away is re-planned at once (once per departure)', () => {
+    const s = zeppelinTrip(20);
+    s.advance(4);                                     // the short walk to the tower is over: the zeppelin leg is current
+    s.exec('__w2replans = 0; __mock.px, __mock.py = 1720, -4647');    // walked off (no world change, so no PLAYER_ENTERING_WORLD)
+    s.advance(18);                                    // before departure + 8 s: nothing yet
+    assert.equal(s.json('Transit.Nav.Trip().missedReplanFor'), null);
+    s.advance(14);
+    const key = s.json('Transit.Nav.Trip().missedReplanFor');
+    assert.match(String(key), /^OG_UC@/, 'a missed vessel triggers the re-plan');
+    assert.ok(s.json('__w2replans') >= 1, 'the itinerary was re-planned');
+    assert.equal(s.json(`(function() ${zepLeg}; return zl and Transit.Nav.IsAboardVessel(zl, { map = 1, x = 1720, y = -4647 }, Transit.State.Now()) or false end)()`), false);
+    s.assertNoLuaErrors();
+  });
+
+  test('T5-2C-02: riding the zeppelin latches aboard; the re-plan stays frozen and PLAYER_ENTERING_WORLD on the arrival continent keeps the voyage', () => {
+    const s = zeppelinTrip(20);
+    ride(s, 70);                                      // boarded, departed, ~50 s in
+    assert.equal(s.json('Transit.Nav.Trip().aboardRoute'), 'OG_UC', 'the boarding latch is set');
+    assert.equal(s.json('Transit.Nav.Trip().missedReplanFor'), null, 'a rider is never "missed"');
+    assert.equal(s.json('__w2replans'), 0, 'no re-plan while aboard');
+    // the world changes to the arrival continent well before the dock
+    s.exec(`
+      Transit.Nav.Trip().boarding = nil
+      __w2res = Transit.Nav.Trip().res
+      local t = Transit.State.Now()
+      local dep = ${s.now()} -- placeholder, replaced below
+      for c = 0, 350, 2 do
+        local m, x, y = Transit.Clock.PosAt("OG_UC", c)
+        if m == 0 and math.sqrt((x - 2062.4) ^ 2 + (y - 293) ^ 2) > 300 then __mock.inst, __mock.px, __mock.py = m, x, y; break end
+      end
+      __fire("PLAYER_ENTERING_WORLD")
+    `);
+    s.advance(4);
+    assert.equal(s.json('__mock.inst'), 0, 'the player is on the arrival continent');
+    assert.equal(s.json('Transit.Nav.Trip().res == __w2res'), true, 'the voyage plan was not replaced mid-ocean');
+    assert.equal(s.json('__w2replans'), 0);
+    s.assertNoLuaErrors();
+  });
+
+  test('T5-2C-03: landed at the dock (PLAYER_ENTERING_WORLD, not mid-voyage) re-plans as before', () => {
+    const s = zeppelinTrip(20);
+    ride(s, 160);                                     // the whole voyage: the zeppelin leg is over
+    s.exec(`__w2replans = 0; __mock.inst, __mock.px, __mock.py = 0, 2062.4, 293; __fire("PLAYER_ENTERING_WORLD")`);
+    s.advance(3);
+    assert.ok(s.json('__w2replans') >= 1, 'a re-plan from the arrival dock');
+    s.assertNoLuaErrors();
+  });
+
+  test('T5-2C-04: /transit commands: status counts form samples, home / bank / ah / map route through the shared helpers', () => {
+    const s = hordeOG();
+    s.exec(`local c = Transit.State.CharDB(); c.speeds.form = { [1] = { 7, 7, 7 }, [3] = { 9 } }; __mock.log = {}; SlashCmdList.TRANSIT("status")`);
+    assert.ok(s.json('__mock.log').some(l => /form [-\d.]+ \(4 samples\)/.test(l)), 'form samples are totalled over the form buckets');
+    s.exec(`
+      __k = {}
+      Transit.UI.PlanNearest = function(k) __k[#__k + 1] = k end
+      Transit.POI.HasCategory = function() return true end
+      Transit.UI.ToggleMap = function() __k[#__k + 1] = "map" end
+      SlashCmdList.TRANSIT("bank"); SlashCmdList.TRANSIT("ah"); SlashCmdList.TRANSIT("auction"); SlashCmdList.TRANSIT("repair"); SlashCmdList.TRANSIT("trainer"); SlashCmdList.TRANSIT("map")
+    `);
+    assert.deepEqual(s.json('__k'), ['bank', 'auction', 'auction', 'repair', 'trainer', 'map']);
+    s.exec('SlashCmdList.TRANSIT("home")');
+    s.drainJobs();
+    assert.match(s.json('Transit.Nav.Trip() and Transit.Nav.Trip().dest.name') || '', /Orgrimmar/, '/transit home follows the hearthstone bind');
+    s.exec('Transit.Nav.Stop(); __mock.log = {}; SlashCmdList.TRANSIT("inn:orgrimmar")');
+    s.drainJobs();
+    assert.match(s.json('Transit.Nav.Trip() and Transit.Nav.Trip().dest.key') || '', /^inn:/, 'inn:<name> still picks an inn');
+    s.assertNoLuaErrors();
+  });
+});

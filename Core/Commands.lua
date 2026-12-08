@@ -68,6 +68,37 @@ local function findPlaces(text, side)
     return hits
 end
 
+-- The search palette's matcher (UI/Catalog.lua) when it is loaded, as hits shaped like findPlaces':
+-- { name, map, x, y, score (0 exact town / 1 prefix / 2 other), rank, key }. inn:<name> keeps to inns.
+local function catalogPlaces(text)
+    local q = string.lower((string.gsub(tostring(text or ""), "^%s*(.-)%s*$", "%1")))
+    local onlyInn = false
+    local im = string.match(q, "^inn:%s*(.*)$")
+    if im then q, onlyInn = im, true end
+    if q == "" then return {} end
+    local Cat = WS.Catalog
+    local hits = {}
+    for _, e in ipairs(Cat.Search(q, onlyInn and 32 or 8)) do
+        if not onlyInn or e.kind == "Inn" then
+            local lname = e.lname or string.lower(e.name)
+            local score = (lname == q or string.lower(Cat.Town and Cat.Town(e.name) or e.name) == q) and 0
+                or (string.sub(lname, 1, #q) == q and 1) or 2
+            hits[#hits + 1] = { name = e.name, key = e.key, map = e.map, x = e.x, y = e.y, score = score, rank = e.rank or 0, lname = lname }
+            if #hits >= 8 then break end
+        end
+    end
+    return hits
+end
+
+-- several different places match equally well (the same name as a flight master and an inn is one place)
+local function ambiguous(hits)
+    local a = hits[1]
+    for i = 2, #hits do
+        if hits[i].score == a.score and hits[i].rank == a.rank and hits[i].lname ~= a.lname then return true end
+    end
+    return false
+end
+
 -------------------------------------------------------------------------------
 --  Chat itinerary (/transit <name> only)
 -------------------------------------------------------------------------------
@@ -133,12 +164,19 @@ end
 -------------------------------------------------------------------------------
 --  Status
 -------------------------------------------------------------------------------
+-- speeds.form is { [formIndex] = samples }: the samples of every form bucket
+local function formSamples(c)
+    local n = 0
+    for _, list in pairs(State.FormBuckets(c)) do n = n + #list end
+    return n
+end
+
 local function status()
     local c = State.CharDB()
     local sp = State.Speeds()
     Print(string.format("speeds: run %.2f (%d samples), mounted %s (%d samples%s), form %s (%d samples)",
         sp.run, #c.speeds.run, sp.mounted and string.format("%.2f", sp.mounted) or "-", #c.speeds.mounted,
-        c.seenMounted and ", seen mounted" or ", never seen mounted", sp.form and string.format("%.2f", sp.form) or "-", #c.speeds.form))
+        c.seenMounted and ", seen mounted" or ", never seen mounted", sp.form and string.format("%.2f", sp.form) or "-", formSamples(c)))
     local _, _, taxiNote = State.KnownTaxi()
     Print("flight masters: " .. taxiNote)
     if WS.Terrain then Print("ground paths: " .. WS.Terrain.Status()) end
@@ -174,7 +212,8 @@ local HELP = {
     "/transit  - open the search (also: the minimap button, the key binding, Directions on the world map)",
     "/transit <place>  - lead me there now and print the itinerary (debugging; inn:<name> for inns)",
     "/transit #<n>  - pick from the last list;  /transit pin  - go to my map pin",
-    "/transit rest  |  /transit mail  - route to the nearest faction-safe rest area or mailbox",
+    "/transit rest  |  /transit mail  |  /transit bank  |  /transit auction  |  /transit repair  |  /transit trainer  - route to the nearest one",
+    "/transit home  - go to my hearthstone bind inn;  /transit map  - show or hide the world map",
     "/transit friend [name]  - find a friend (opens picker, or requests location from <name>)",
     "/transit departures  - the live board of boats, zeppelins and trams (Esc closes it)",
     "/transit minimap  - show or hide the minimap button",
@@ -187,6 +226,12 @@ local function ui(name, ...)
     if type(fn) == "function" then return fn(...) end
     Print("the interface is not loaded")
 end
+
+-- /transit <word>: the nearest of a POI category (the same provider layer as rest and mail)
+local SERVICE = {
+    bank = { "bank", "bank" }, auction = { "auction", "auction house" }, ah = { "auction", "auction house" },
+    repair = { "repair", "repair vendor" }, trainer = { "trainer", "class trainer" },
+}
 
 local function command(msg)
     msg = string.gsub(msg or "", "^%s*(.-)%s*$", "%1")
@@ -207,6 +252,22 @@ local function command(msg)
     elseif cmd == "mail" or cmd == "mailbox" then
         if WS.POI and WS.POI.HasCategory and WS.POI.HasCategory("mail", State.Class()) then ui("PlanNearest", "mail")
         else Print("nearest mailbox is unavailable: no POI provider is loaded") end
+    elseif SERVICE[cmd] then
+        local key, label = SERVICE[cmd][1], SERVICE[cmd][2]
+        if WS.POI and WS.POI.HasCategory and WS.POI.HasCategory(key, State.Class()) then ui("PlanNearest", key)
+        else Print("nearest " .. label .. " is unavailable: no POI provider is loaded") end
+    elseif cmd == "map" then
+        if WS.UI and type(WS.UI.ToggleMap) == "function" then WS.UI.ToggleMap()
+        elseif type(ToggleWorldMap) == "function" then ToggleWorldMap()
+        else Print("the map is not available here") end
+    elseif cmd == "home" or cmd == "hearth" then
+        local h, why
+        if WS.Catalog and WS.Catalog.Home then h = WS.Catalog.Home()
+        else
+            local bind, note = State.Hearth(State.Now())
+            h, why = bind, note
+        end
+        if h then go({ name = h.name, map = h.map, x = h.x, y = h.y }) else Print("no hearthstone bind point known" .. (why and (": " .. tostring(why)) or "")) end
     elseif cmd == "friend" then ui("OpenFriends", arg)
     elseif cmd == "departures" or cmd == "board" then ui("ToggleDepartures")
     elseif cmd == "minimap" then ui("ToggleMinimapButton")
@@ -215,17 +276,26 @@ local function command(msg)
         if not c then Print("no such choice"); return end
         go({ name = c.name, map = c.map, x = c.x, y = c.y })
     else
-        local side = Router.SideOf(State.Faction())
-        local hits = findPlaces(msg, side)
+        local hits, tied
+        if WS.Catalog and WS.Catalog.Search then
+            hits = catalogPlaces(msg)
+            tied = ambiguous(hits)
+        end
+        if not hits or #hits == 0 then
+            -- the raw hub / inn names (what the Catalog does not index, e.g. "dock")
+            hits = findPlaces(msg, Router.SideOf(State.Faction()))
+            local a, b = hits[1], hits[2]
+            tied = a and b and a.score == b.score and a.ok == b.ok and a.rank == b.rank
+        end
         if #hits == 0 then Print("no place matches \"" .. msg .. "\""); return end
-        local a, b = hits[1], hits[2]
-        if b and a.score == b.score and a.ok == b.ok and a.rank == b.rank then
+        local a = hits[1]
+        if tied then
             lastCands = {}
             Print("\"" .. msg .. "\" matches several places; /transit #<n> picks one:")
             for i = 1, math.min(#hits, 8) do lastCands[i] = hits[i]; Print(string.format("  #%d %s", i, hits[i].name)) end
             return
         end
-        go({ name = a.name, map = a.map, x = a.x, y = a.y })
+        go({ name = a.name, key = a.key, map = a.map, x = a.x, y = a.y })
     end
 end
 SLASH_TRANSIT1 = "/transit"
