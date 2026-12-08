@@ -578,6 +578,10 @@ end
 -------------------------------------------------------------------------------
 --  Single-destination planning and the commands
 -------------------------------------------------------------------------------
+local function cloneDest(e)
+    return { key = e.key, name = e.name, zone = e.zone, kind = e.kind, icon = e.icon, map = e.map, x = e.x, y = e.y, transient = e.transient }
+end
+
 local function receive(v, rev)
     return function(res, ctx, info, entry)
         if view ~= v or v.multi or v.rev ~= rev then return end
@@ -586,7 +590,7 @@ local function receive(v, rev)
         if not res then v.err = (ctx == "no way found") and "No way found" or ("Cannot plan: " .. tostring(ctx))
         else
             v.res, v.ctx, v.info, v.sel, v.err = res, ctx, info, 1, nil
-            if entry then v.entry, v.title = entry, entry.name; v.dest = { name = entry.name, map = entry.map, x = entry.x, y = entry.y }; Cat.PushRecent(entry) end
+            if entry then v.entry, v.title, v.dest = entry, entry.name, cloneDest(entry); Cat.PushRecent(entry) end
         end
         changed()
     end
@@ -614,7 +618,7 @@ function M.Clear()
 end
 
 function M.PlanTo(entry, at)
-    local v = { title = entry.name, entry = entry, dest = { name = entry.name, map = entry.map, x = entry.x, y = entry.y }, loading = true, multi = false, rev = nextRev() }
+    local v = { title = entry.name, entry = entry, dest = cloneDest(entry), loading = true, multi = false, rev = nextRev() }
     startPlan(v, at, function(cb) return Nav.Plan(v.dest, cb) end)
 end
 
@@ -813,7 +817,9 @@ local preview            -- the preview table this model handed to WS.PhoneMap (
 
 -- the preview of the view as it stands (nil while planning, failed, demo or already followed)
 local function previewOf(v)
-    if not v or v.demo or v.loading or v.suggestLoading or v.err or activeTrip() then return nil end
+    local trip = activeTrip()
+    local following = trip ~= nil and (v and v.multi and (trip.stops ~= nil) or (v and not v.multi and (trip.sel or 1) == (v.sel or 1)))
+    if not v or v.demo or v.loading or v.suggestLoading or v.err or following then return nil end
     if v.multi then
         local mp = v.multiPlan
         if not (v.stops and #v.stops >= 2 and mp and mp.complete and mp.legs and #mp.legs == #v.stops) then return nil end

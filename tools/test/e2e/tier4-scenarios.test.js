@@ -18,7 +18,7 @@ function approx(actual, expected, tol = 4.0, label = 'value') {
 }
 
 describe('Tier 4 — Real-World Azeroth Journeys', () => {
-  test('T4-01: Alliance Cross-Continent Grand Tour (Floating W=360, Mode 1 + Suggest Order Apply/Revert)', () => {
+  test('T4-01: Alliance Cross-Continent Grand Tour (Floating W=440, Mode 1 + Suggest Order Apply/Revert)', () => {
     const s = createSession({
       mode: 'floating',
       faction: 'Alliance',
@@ -74,7 +74,7 @@ describe('Tier 4 — Real-World Azeroth Journeys', () => {
     assert.equal(st4.stopCount, 4);
     assert.deepEqual(st4.stopKeys, ['fp39', 'fp6', 'fp32', 'fp7']);
     assert.equal(s.json('Transit.RouteSheet.Hosted()'), false);
-    assert.equal(s.json('TransitRouteSheet:GetWidth()'), 360);
+    assert.equal(s.json('TransitRouteSheet:GetWidth()'), 440);
     assert.equal(s.json('Transit.RouteSheet.ContentHeight() > TransitRouteSheet:GetHeight()'), true);
     approx(st4.seconds, S.A4.orderedSeconds, 6.0, 'FIX-A4 ordered total');
 

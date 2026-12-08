@@ -62,13 +62,33 @@ end
 Proto.ApplyScale = applyScale
 
 function Surface.SetScale(s)
+    local oldS = Surface.Scale()
     s = clampScale(s)
     local ui = uiTable()
-    if ui then ui.scale = s end
+    if ui then
+        if type(ui.pos) == "table" and oldS > 0 and s > 0 and math.abs(oldS - s) > 1e-6 then
+            local ratio = oldS / s
+            for _, p in pairs(ui.pos) do
+                if type(p) == "table" and type(p.x) == "number" and type(p.y) == "number" then
+                    p.x, p.y = p.x * ratio, p.y * ratio
+                end
+            end
+        end
+        ui.scale = s
+    end
     for _, surf in ipairs(all) do applyScale(surf, s) end
     local K = WS.Kit
     if K and K.ScaledFrames then
-        for f in pairs(K.ScaledFrames) do K.Scale(f, s) end
+        for f in pairs(K.ScaledFrames) do
+            K.Scale(f, s)
+            local key = f.__posKey
+            if key and f:IsShown() and ui and type(ui.pos) == "table" and ui.pos[key] then
+                K.Place(f, key, f.__defaultAnchor or f.__anchor)
+            end
+        end
+    end
+    if WS.RouteSheet and WS.RouteSheet.IsShown and WS.RouteSheet.IsShown() and not WS.RouteSheet.Hosted() then
+        WS.RouteSheet.Render()
     end
     return s
 end

@@ -383,6 +383,10 @@ local function frameScale(frame)
 end
 -- default = { point, relativeFrame, relativePoint, x, y }
 function K.Place(frame, key, default)
+    if key then
+        frame.__posKey = key
+        frame.__defaultAnchor = default
+    end
     local p = key and uidb().pos and uidb().pos[key]
     local a = default
     if p and WS.Num(p.x) and WS.Num(p.y) then
@@ -413,6 +417,7 @@ function K.SavePos(frame, key)
 end
 function K.Draggable(frame, key, handle)
     handle = handle or frame
+    if key then frame.__posKey = key end
     frame:SetMovable(true)
     Quiet("SetClampedToScreen", frame.SetClampedToScreen, frame, true)
     handle:EnableMouse(true)

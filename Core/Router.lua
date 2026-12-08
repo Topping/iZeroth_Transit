@@ -150,18 +150,20 @@ local function chainSeconds(hops, params, flightTimes)
         if i > 1 then db2 = db2 + params.flightStop end
     end
     -- no learned times at all (the common case): the DB2 sum, no key strings built
-    if not flightTimes or next(flightTimes) == nil then return db2 end
+    if not flightTimes or next(flightTimes) == nil then return db2, false end
     local parts = { hops[1].from }
     for i = 1, n do parts[#parts + 1] = hops[i].to end
     local learned = flightTimes[table.concat(parts, ">")]
-    if believable(learned, db2) then return learned end
-    local s = 0
+    if believable(learned, db2) then return learned, true end
+    local s, any = 0, false
     for i = 1, n do
         local v = flightTimes[hops[i].from .. ">" .. hops[i].to]
-        s = s + (believable(v, hops[i].seconds) and v or hops[i].seconds)
+        local ok = believable(v, hops[i].seconds)
+        if ok then any = true end
+        s = s + (ok and v or hops[i].seconds)
         if i > 1 then s = s + params.flightStop end
     end
-    return s
+    return s, any
 end
 local function betterKey(w, c, n, b)
     if w < b.w - 1e-9 then return true end
@@ -251,7 +253,8 @@ local function makeClicks(P, side, cls, known, fpOk, params, flightTimes)
         if out then return out end
         out = {}
         for i, c in ipairs(topo(src)) do
-            out[i] = { to = c.to, hops = c.hops, seconds = chainSeconds(c.hops, params, flightTimes) }
+            local sec, lrn = chainSeconds(c.hops, params, flightTimes)
+            out[i] = { to = c.to, hops = c.hops, seconds = sec, learned = lrn }
         end
         cache[src] = out
         return out
@@ -332,10 +335,10 @@ local function search(graph, ctx, params, bans)
     end
     -- destination attachments: hub id -> yards.
     -- g.yards weighs the search (time-equivalent over terrain); g.physical is what legs show.
-    local toDest, toDestPhys = {}, {}
+    local toDest, toDestPhys, toDestHow = {}, {}, {}
     for _, h in ipairs(nearestHubs(dest, active)) do
-        local gy, gp = yardsFast(side, h, dest)
-        if gy then toDest[h.id] = gy; toDestPhys[h.id] = gp end
+        local gy, gp, gh = yardsFast(side, h, dest)
+        if gy then toDest[h.id] = gy; toDestPhys[h.id] = gp; toDestHow[h.id] = gh end
     end
     -- start, hearth and teleport landings
     local attachCache = {}
@@ -345,11 +348,11 @@ local function search(graph, ctx, params, bans)
         local p = pos[st]
         a = {}
         for _, h in ipairs(nearestHubs(p, active)) do
-            local gy, gp = yardsFast(side, p, h)
-            if gy then a[#a + 1] = { to = h.id, yards = gy, phys = gp } end
+            local gy, gp, gh = yardsFast(side, p, h)
+            if gy then a[#a + 1] = { to = h.id, yards = gy, phys = gp, how = gh } end
         end
-        local dy, dp = yardsFast(side, p, dest)
-        if dy then a[#a + 1] = { to = "D", yards = dy, phys = dp } end
+        local dy, dp, dh = yardsFast(side, p, dest)
+        if dy then a[#a + 1] = { to = "D", yards = dy, phys = dp, how = dh } end
         attachCache[st] = a
         return a
     end
@@ -361,8 +364,8 @@ local function search(graph, ctx, params, bans)
             l = {}
             for _, o in ipairs(P.hubsByMap[h.map] or {}) do
                 if o ~= h and usable(o) then
-                    local gy, gp = yardsFast(side, h, o)
-                    if gy then l[#l + 1] = { to = o.id, yards = gy, phys = gp } end
+                    local gy, gp, gh = yardsFast(side, h, o)
+                    if gy then l[#l + 1] = { to = o.id, yards = gy, phys = gp, how = gh } end
                 end
             end
             noNetCache[h.id] = l
@@ -403,7 +406,7 @@ local function search(graph, ctx, params, bans)
     end
 
     -- yards weighs the leg (time-equivalent over terrain); phys (physical yards) is shown on the leg
-    local function groundLeg(from, fromPos, mountedNow, to, toPos, yards, t, phys)
+    local function groundLeg(from, fromPos, mountedNow, to, toPos, yards, t, phys, how)
         local useMount = mountSpeed ~= nil and (mountedNow or yards > params.mountUpMinYards)
         local extra = (useMount and not mountedNow) and params.mountUp or 0
         local arr = t + extra + yards / (useMount and mountSpeed or run)
@@ -414,7 +417,7 @@ local function search(graph, ctx, params, bans)
         if closed[target] then return end
         local cur = dist[target]
         if cur ~= nil and cur <= arr + 1e-9 then return end
-        relax(from, target, arr, { mode = useMount and "ride" or "walk", from = fromPos, to = toPos, depart = t, arrive = arr, yards = phys or yards })
+        relax(from, target, arr, { mode = useMount and "ride" or "walk", from = fromPos, to = toPos, depart = t, arrive = arr, yards = phys or yards, how = how })
     end
 
     local pops = 0
@@ -434,16 +437,16 @@ local function search(graph, ctx, params, bans)
                 local mountedNow = kind == "w" or kind == "v"
                 if kind == "O" or kind == "X" then
                     for _, a in ipairs(attach(st)) do
-                        groundLeg(st, p, mountedNow, a.to, a.to == "D" and dest or hubById[a.to], a.yards, t, a.phys)
+                        groundLeg(st, p, mountedNow, a.to, a.to == "D" and dest or hubById[a.to], a.yards, t, a.phys, a.how)
                     end
                 else
                     local hid = string.sub(st, 3)
                     local h = hubById[hid]
                     for _, w in ipairs(hubWalks(h)) do
                         local o = hubById[w.to]
-                        if usable(o) then groundLeg(st, h, mountedNow, w.to, o, w.yards, t, w.phys) end
+                        if usable(o) then groundLeg(st, h, mountedNow, w.to, o, w.yards, t, w.phys, w.how) end
                     end
-                    if toDest[hid] then groundLeg(st, h, mountedNow, "D", dest, toDest[hid], t, toDestPhys[hid]) end
+                    if toDest[hid] then groundLeg(st, h, mountedNow, "D", dest, toDest[hid], t, toDestPhys[hid], toDestHow[hid]) end
                     -- flights: one click = Blizzard's route to any known destination; landing ends the flight
                     if kind ~= "f" and kind ~= "v" and fpOk(h) and not banMode.fly and not banKey["fly@" .. hid] then
                         for _, c in ipairs(clicks(hid)) do
@@ -566,10 +569,12 @@ function R.FinishLegs(raw, hubName)
             last.via = last.via or {}
             last.via[#last.via + 1] = last.to.name
             last.to = placeOf(l.to); last.arrive = l.arrive; last.yards = last.yards + l.yards
+            if last.how ~= l.how then last.how = nil end
             last.parts[#last.parts + 1] = { from = l.from, to = l.to }
         else
             local o = { mode = l.mode, from = placeOf(l.from), to = placeOf(l.to), depart = l.depart, arrive = l.arrive }
             if l.yards ~= nil then o.yards = l.yards end
+            if l.how ~= nil then o.how = l.how end
             if l.wait ~= nil then o.wait = l.wait end
             if l.tight then o.tight = true; o.margin = l.margin end
             if l.estimatedWait then o.estimatedWait = true end
@@ -579,12 +584,15 @@ function R.FinishLegs(raw, hubName)
             if l.mode == "fly" then
                 local hops = l.click.hops
                 o.via = {}
-                local ok, est = true, false
+                local ok, est, cost = true, false, 0
                 for k, f in ipairs(hops) do
                     if k < #hops then o.via[#o.via + 1] = hubName and hubName(f.to) or f.to end
                     if type(f.pathId) ~= "number" then ok = false end
                     if f.src == "estimated" then est = true end
+                    cost = cost + (tonumber(f.cost) or 0)
                 end
+                if cost > 0 then o.cost = cost end
+                if l.click.learned then o.learned = true end
                 if ok then o.hops = {}; for k, f in ipairs(hops) do o.hops[k] = f.pathId end end
                 if est then o.estimatedTime = true end
             end

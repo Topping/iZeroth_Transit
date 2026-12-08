@@ -67,7 +67,16 @@ function PL.Describe(it, t, trip)
             return M .. " to " .. town, "Board at the " .. word .. " · " .. s, dep - t, math.max(1, l.wait or 1), l.tight and C.amber or C.teal
         end
         -- a live trip whose vessel left without the player: say so instead of "On board"
-        if Nav.Trip and Nav.Trip() ~= nil and Nav.IsAboardVessel and not (trip and trip.demo) and not Nav.IsAboardVessel(l, nil, t) then
+        if trip and Nav.Trip and trip == Nav.Trip() and Nav.IsAboardVessel and not Nav.IsAboardVessel(l, nil, t) then
+            if l.estimatedWait then
+                return M .. " to " .. town, "Board at the " .. word .. " · schedule estimate", 0, 1, C.teal
+            end
+            local map, px, py = State.PlayerPos()
+            local fx, fy = l.from and (l.from.px or l.from.x), l.from and (l.from.py or l.from.y)
+            local nearDock = l.from and map == l.from.map and px and fx and ((px - fx) ^ 2 + (py - fy) ^ 2 <= 75 * 75)
+            if nearDock and t < dep + 8 then
+                return M .. " to " .. town, "Board at the " .. word .. " · departing", 0, 1, C.teal
+            end
             return M .. " to " .. town, "Missed departure · replanning", 0, 1, C.amber
         end
         return M .. " to " .. town, "On board · " .. K.Dur(l.arrive - t) .. " to go", l.arrive - t, math.max(1, l.arrive - dep), C.teal
@@ -179,7 +188,7 @@ local LOOKAHEAD, ARROW_MIN_YARDS, DOCK_CUE_SECONDS, DOCK_CUE_YARDS = 28, 3, 20, 
 local TWO_PI = 2 * math.pi
 local aimOK, aimMap, aimX, aimY = false, nil, 0, 0        -- the fallback target (set by sense)
 local sLegIdx, sAboard, sFlight = 0, 0, 0                 -- sensed: leg index, 0/1 aboard/2 not aboard, flight seconds left
-local dockCueKey                                          -- the vessel run the dock cue already fired for
+local dockCueRoute, dockCueDep = nil, -1e9                -- the vessel run the dock cue already fired for
 local badge, arrow                                        -- the compass badge and its arrow texture
 local arrowShown, lastAngle, usedLookahead, arrowTx, arrowTy = false, 0, false, nil, nil
 local arrowTone                                           -- 0 aligned (teal) / 1 turning (text) / 2 facing away (amber)
@@ -199,11 +208,11 @@ end
 
 -- 10 Hz: the leg in play, whether the player rides it, and the point the arrow falls back to
 local function sense(t)
-    aimOK, sLegIdx, sAboard, sFlight = false, 0, 0, 0
+    aimOK, sLegIdx, sAboard, sFlight = false, 0, 0, -2
     if not src or arrivedAt then return end
     if src.adHocFlight then
         local fl = liveFlight(t)
-        sFlight = fl and floor(fl.remaining or 0) or 0
+        sFlight = fl and (fl.remaining and floor(fl.remaining + 0.5) or -1) or -2
         return
     end
     if src.demo or (src.pausedAtStop and (src.stopIdx or 1) < (src.stops and #src.stops or 0)) then return end
@@ -223,7 +232,7 @@ local function sense(t)
         else
             if m == "fly" then
                 local fl = liveFlight(t)
-                sFlight = fl and floor(fl.remaining or 0) or 0
+                sFlight = fl and (fl.remaining and floor(fl.remaining + 0.5) or -1) or -2
             end
             return
         end
@@ -238,13 +247,12 @@ local function sense(t)
     -- a calibrated vessel about to leave and the player close to the dock: one gentle cue per run
     if sAboard == 2 and not l.estimatedWait then
         local dep = l.depart + (l.wait or 0)
-        local key = tostring(l.route) .. "@" .. floor(dep + 0.5)
-        if dockCueKey ~= key and t < dep and dep - t < DOCK_CUE_SECONDS then
+        if t < dep and dep - t < DOCK_CUE_SECONDS and not (dockCueRoute == l.route and math.abs(dep - dockCueDep) <= 45) then
             local map, px, py = State.PlayerPos()
             if map == aimMap then
                 local dx, dy = px - tx, py - ty
                 if dx * dx + dy * dy <= DOCK_CUE_YARDS * DOCK_CUE_YARDS then
-                    dockCueKey = key
+                    dockCueRoute, dockCueDep = l.route, dep
                     cue(dockSound())
                 end
             end
@@ -275,9 +283,8 @@ local function aim()
     if not aimOK or not arrow then return hideArrow() end
     local map, px, py = State.PlayerPos()
     if map ~= aimMap then return hideArrow() end
-    layoutText(true)
     local tx, ty, look = aimX, aimY, false
-    if Spirit and Spirit.IsActive() and Spirit.Lookahead and Spirit.Map() == map then
+    if (sLegIdx == 1 or (sLegIdx == 2 and sAboard == 2)) and Spirit and Spirit.IsActive() and Spirit.Lookahead and Spirit.Map() == map then
         local lx, ly, lm = Spirit.Lookahead(LOOKAHEAD)
         if lx and lm == map then tx, ty, look = lx, ly, true end
     end
@@ -285,13 +292,13 @@ local function aim()
     local dx, dy = tx - px, ty - py
     local facing = playerFacing()
     if not facing or dx * dx + dy * dy < ARROW_MIN_YARDS * ARROW_MIN_YARDS then
+        layoutText(false)
         if arrowShown then arrowShown = false; arrow:Hide() end
         return
     end
+    layoutText(true)
     -- x = north, y = west; facing 0 = north, counter-clockwise: the same frame as SetRotation
-    local rel = math.atan2(dy, dx) - facing
-    while rel > math.pi do rel = rel - TWO_PI end
-    while rel < -math.pi do rel = rel + TWO_PI end
+    local rel = (math.atan2(dy, dx) - facing + math.pi) % TWO_PI - math.pi
     if rel ~= lastAngle then lastAngle = rel; arrow:SetRotation(rel) end
     local a = rel < 0 and -rel or rel
     local tone = (a <= 0.45) and 0 or ((a > 2.2) and 2 or 1)
@@ -315,33 +322,35 @@ end
 local function clearView() setView(nil, nil, nil, nil, nil, nil, nil) end
 
 -- the last painted inputs (quantized): equal -> nothing visible would change
-local kSrc, kRes, kLeg, kT, kYards, kPaused, kFlight, kHint, kAboard, kStop, kReplan, kArrived, kDirty
+local kSrc, kRes, kLeg, kT, kYards, kPaused, kFlight, kHint, kAboard, kStop, kStops, kRev, kReplan, kArrived, kDirty
 local function unchanged(t)
     local spiritOn = Spirit and Spirit.IsActive()
     local yards = (spiritOn and Spirit.remaining) and floor(Spirit.remaining + 0.5) or 0
     local hint = spiritOn and Spirit.hint or nil
     local res = src and src.res
-    local ft = floor(t)
+    local ft = floor(t * 2)
     local paused = src and src.pausedAtStop or false
     local stop = src and src.stopIdx or 0
+    local nStops = src and src.stops and #src.stops or 0
+    local rev = src and src._rev or 0
     local replan = src and src._needsReplan or false
     local arrived = arrivedAt ~= nil
     local same = not kDirty and kSrc == src and kRes == res and kLeg == sLegIdx and kT == ft and kYards == yards
         and kPaused == paused and kFlight == sFlight and kHint == hint and kAboard == sAboard and kStop == stop
-        and kReplan == replan and kArrived == arrived
+        and kStops == nStops and kRev == rev and kReplan == replan and kArrived == arrived
     kDirty = false
-    kSrc, kRes, kLeg, kT, kYards, kPaused, kFlight, kHint, kAboard, kStop, kReplan, kArrived =
-        src, res, sLegIdx, ft, yards, paused, sFlight, hint, sAboard, stop, replan, arrived
+    kSrc, kRes, kLeg, kT, kYards, kPaused, kFlight, kHint, kAboard, kStop, kStops, kRev, kReplan, kArrived =
+        src, res, sLegIdx, ft, yards, paused, sFlight, hint, sAboard, stop, nStops, rev, replan, arrived
     return same
 end
 
 local function paint(force)
     if not frame then return end
+    updateChevron()
     local t = State.Now()
     sense(t)
     if force then kDirty = true end
     if unchanged(t) then return end
-    updateChevron()
     if arrivedAt then
         if nextBtn then nextBtn:Hide() end
         arriveTime:Show(); arriveLabel:Show()

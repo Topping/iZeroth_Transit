@@ -52,7 +52,10 @@ function Copy.LegText(l)
     elseif TRANSPORT[m] then return MODE[m] .. " to " .. town(l.to)
     elseif m == "portal" then return "Portal to " .. town(l.to)
     elseif m == "hearth" then return "Hearthstone to " .. town(l.to)
-    elseif m == "teleport" then return string.match(l.to.name or "", "^(.*): ") or string.gsub(l.to.name or "Teleport", "%s*%(.-%)", "") end
+    elseif m == "teleport" then
+        local tn = l.to and l.to.name
+        return string.match(tn or "", "^(.*): ") or string.gsub(tn or "Teleport", "%s*%(.-%)", "")
+    end
     return m
 end
 
@@ -112,7 +115,7 @@ function Copy.ChipLabels(its)
             for j, o in ipairs(its) do local g = j ~= i and firstVehicle(o); if g and g.mode == f.mode then unique = false end end
             if unique then label = MODE[f.mode] or f.mode else label = uniqueTown(its, i) end
             local cd = cooldownLeg(it)
-            if cd and cd ~= f then label = label .. " + " .. (MODE[cd.mode] or cd.mode) end
+            if cd and cd ~= f then label = (label or MODE[f.mode] or f.mode) .. " + " .. (MODE[cd.mode] or cd.mode) end
         end
         out[i] = (label or ("Option " .. i)) .. " · " .. K.Dur(it.seconds)
     end
@@ -121,10 +124,11 @@ end
 
 -- copper -> "4s 50c" (the client's coin string when it has one)
 function Copy.Money(copper)
-    copper = floor((tonumber(copper) or 0) + 0.5)
+    local n = WS.Num and WS.Num(copper) or ((not (WS.IsSecret and WS.IsSecret(copper))) and tonumber(copper)) or 0
+    copper = math.max(0, floor(n + 0.5))
     if type(GetCoinTextureString) == "function" then
         local ok, s = pcall(GetCoinTextureString, copper)
-        if ok and type(s) == "string" and s ~= "" then return s end
+        if ok and type(s) == "string" and not (WS.IsSecret and WS.IsSecret(s)) and s ~= "" then return s end
     end
     local g, sv, c = floor(copper / 10000), floor(copper / 100) % 100, copper % 100
     local parts = {}
@@ -135,25 +139,47 @@ function Copy.Money(copper)
 end
 
 local function spellName(l)
-    local id = tonumber(l.spell)
+    local raw = l and l.spell
+    local id = (not (WS.IsSecret and WS.IsSecret(raw))) and tonumber(raw) or nil
     if id and C_Spell and C_Spell.GetSpellName then
         local ok, n = pcall(C_Spell.GetSpellName, id)
-        if ok and type(n) == "string" and n ~= "" then return n end
+        if ok and type(n) == "string" and not (WS.IsSecret and WS.IsSecret(n)) and n ~= "" then return n end
     end
     return nil
 end
 
+local costByPath, costGraph
+local function flightCost(l)
+    local c = (not (WS.IsSecret and WS.IsSecret(l.cost))) and tonumber(l.cost) or nil
+    if c and c > 0 then return c end
+    if type(l.hops) ~= "table" or type(TransitGraph) ~= "table" or type(TransitGraph.flights) ~= "table" then return 0 end
+    if costGraph ~= TransitGraph.flights then
+        costByPath, costGraph = {}, TransitGraph.flights
+        for _, f in ipairs(costGraph) do
+            if type(f.pathId) == "number" and type(f.cost) == "number" then costByPath[f.pathId] = f.cost end
+        end
+    end
+    local sum = 0
+    for _, pid in ipairs(l.hops) do sum = sum + (costByPath[pid] or 0) end
+    return sum
+end
+
 -- the numbers behind alternative i of its (chip tooltips) -> { seconds, slower, walk, dockWait, cost, uses }
 function Copy.AltStats(its, i)
+    if type(its) ~= "table" then return nil end
     local it = its[i]
-    if not it then return nil end
-    local fastest = it.seconds or 0
-    for _, o in ipairs(its) do if (o.seconds or 0) < fastest then fastest = o.seconds end end
-    local st = { seconds = it.seconds or 0, slower = math.max(0, (it.seconds or 0) - fastest), walk = 0, dockWait = 0, cost = 0 }
+    if not (it and type(it.legs) == "table") then return nil end
+    local secs = tonumber(it.seconds) or 0
+    local fastest = secs
+    for _, o in ipairs(its) do
+        local os = type(o) == "table" and tonumber(o.seconds) or nil
+        if os and os < fastest then fastest = os end
+    end
+    local st = { seconds = secs, slower = math.max(0, secs - fastest), walk = 0, dockWait = 0, cost = 0 }
     for _, l in ipairs(it.legs) do
-        if GROUND[l.mode] then st.walk = st.walk + (l.yards or 0)
-        elseif TRANSPORT[l.mode] then st.dockWait = st.dockWait + (l.wait or 0)
-        elseif l.mode == "fly" then st.cost = st.cost + (tonumber(l.cost) or 0) end
+        if GROUND[l.mode] then st.walk = st.walk + (tonumber(l.yards) or 0)
+        elseif TRANSPORT[l.mode] then st.dockWait = st.dockWait + (tonumber(l.wait) or 0)
+        elseif l.mode == "fly" then st.cost = st.cost + flightCost(l) end
     end
     local cd = cooldownLeg(it)
     if cd then st.uses = (cd.mode == "hearth") and "Hearthstone" or (spellName(cd) or Copy.LegText(cd)) end
@@ -174,24 +200,26 @@ end
 
 -- timeline leg tooltip lines (frame-free): title first, then what the one-line row leaves out
 function Copy.LegTip(l, t)
-    if not l then return nil end
+    if type(l) ~= "table" then return nil end
     local lines = { Copy.LegText(l) }
     local m = l.mode
     if m == "fly" then
-        if l.via and #l.via > 0 then lines[#lines + 1] = "Via " .. table.concat(l.via, ", ") end
-        local hops = (l.via and #l.via or 0) + 1
+        local via = type(l.via) == "table" and l.via or nil
+        if via and #via > 0 then lines[#lines + 1] = "Via " .. table.concat(via, ", ") end
+        local hops = (via and #via or 0) + 1
         lines[#lines + 1] = hops .. (hops == 1 and " hop" or " hops")
-        if (tonumber(l.cost) or 0) > 0 then lines[#lines + 1] = "Cost " .. Copy.Money(l.cost) end
+        local cost = flightCost(l)
+        if cost > 0 then lines[#lines + 1] = "Cost " .. Copy.Money(cost) end
         lines[#lines + 1] = l.learned and "Duration learned from your flights" or (l.estimatedTime and "Duration estimated" or "Duration from game data")
-        if l.splitFlight and l.splitRebookAt then
+        if l.splitFlight and type(l.splitRebookAt) == "string" then
             lines[#lines + 1] = "Land & re-book at " .. (string.match(l.splitRebookAt, "^[^,]+") or l.splitRebookAt) .. " to save " .. K.Dur(l.savedSeconds or 0)
         end
     elseif TRANSPORT[m] then
-        if l.vessel then lines[#lines + 1] = tostring(l.vessel) end
+        if type(l.vessel) == "string" and l.vessel ~= "" then lines[#lines + 1] = l.vessel end
         lines[#lines + 1] = town(l.from) .. " to " .. town(l.to)
-        local w = l.wait or 0
+        local w = tonumber(l.wait) or 0
         if w >= 1 then lines[#lines + 1] = "Wait " .. K.Dur(w) .. (l.estimatedWait and " estimated" or " live synced") end
-        if l.tight then lines[#lines + 1] = "Tight boarding" .. (l.margin and (" · " .. floor(l.margin + 0.5) .. "s to spare") or "") end
+        if l.tight then lines[#lines + 1] = "Tight boarding" .. (type(l.margin) == "number" and (" · " .. floor(l.margin + 0.5) .. "s to spare") or "") end
     elseif GROUND[m] then
         lines[#lines + 1] = yd(l.yards) .. " yd on foot" .. ((m == "ride") and " (mounted)" or "")
         if l.how == "terrain" then lines[#lines + 1] = "Terrain-true path"
@@ -199,11 +227,14 @@ function Copy.LegTip(l, t)
         local st = Nav and Nav.Settings and Nav.Settings() or {}
         lines[#lines + 1] = (st.preferRoads ~= false and "Roads preferred" or "Roads not preferred") .. " · " .. (st.allowDropShortcuts ~= false and "safe drops on" or "safe drops off")
     elseif m == "hearth" or m == "teleport" then
-        if (l.wait or 0) > 0.5 and t then
-            local left = l.depart + l.wait - t
+        local w = tonumber(l.wait) or 0
+        if w > 0.5 and type(l.depart) == "number" and type(t) == "number" then
+            local left = l.depart + w - t
             if left > 0 then lines[#lines + 1] = "Ready in " .. K.Dur(left) end
         end
         lines[#lines + 1] = "Uses " .. ((m == "hearth") and "Hearthstone" or (spellName(l) or Copy.LegText(l)))
+    elseif m == "portal" then
+        if l.from then lines[#lines + 1] = town(l.from) .. " to " .. town(l.to) end
     end
     return lines
 end

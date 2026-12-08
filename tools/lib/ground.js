@@ -42,11 +42,11 @@ function makeGround(regions, params) {
     }
     return { yards: straight * detour, how: 'nonet', straight };
   }
-  // Same rules as yards(), as [yards, physical] (null when there is no ground way): mirrors Core/Ground.lua
-  // yardsFast, which returns the two numbers without a table (physical = yards where no terrain cost is known).
+  // Same rules as yards(), as [yards, physical, how] (null when there is no ground way): mirrors Core/Ground.lua
+  // yardsFast, which returns the scalars without a table (physical = yards where no terrain cost is known).
   function yardsFast(side, a, b) {
     const g = yards(side, a, b);
-    return g ? [g.yards, g.physical !== undefined ? g.physical : g.yards] : null;
+    return g ? [g.yards, g.physical !== undefined ? g.physical : g.yards, g.how] : null;
   }
   return { region: regionKey, regionOf, yards, yardsFast };
 }

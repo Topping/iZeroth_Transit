@@ -88,6 +88,9 @@ local function showTip(owner, lines, anchor)
 end
 local function navOptEnter(self) showTip(self, { self.navTip }) end
 local function tipHide() if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end end
+local function tipHideOwner(self)
+    if GameTooltip and GameTooltip.Hide and (not GameTooltip.IsOwned or GameTooltip:IsOwned(self)) then GameTooltip:Hide() end
+end
 
 function View:navOptChips()
     if self.navOpt then return self.navOpt end
@@ -99,6 +102,7 @@ function View:navOptChips()
             c:SetScript("OnClick", navOptClick)
             c:SetScript("OnEnter", navOptEnter)
             c:SetScript("OnLeave", tipHide)
+            c:HookScript("OnHide", tipHideOwner)
             c:Hide()
             list[#list + 1] = c
         end
@@ -153,9 +157,11 @@ function View:stopRow(i)
     if not self.host then            -- the desktop sheet explains each leg on hover
         s.hit = CreateFrame("Frame", nil, parent)
         s.hit:EnableMouse(true)
+        WS.Quiet("SetMouseClickEnabled", s.hit.SetMouseClickEnabled, s.hit, false)
         s.hit.row = s
         s.hit:SetScript("OnEnter", legEnter)
         s.hit:SetScript("OnLeave", tipHide)
+        s.hit:HookScript("OnHide", tipHideOwner)
         s.hit:Hide()
     end
     self.stops[i] = s
@@ -610,6 +616,7 @@ function View:renderChips(mv, its, y)
                 if lines then table.insert(lines, 1, self.text:GetText() or ""); showTip(self, lines) end
             end)
             c:HookScript("OnLeave", tipHide)
+            c:HookScript("OnHide", tipHideOwner)
             chips[i] = c
         end
         c:SetLabel(lab)
@@ -627,8 +634,8 @@ function View:renderSingle(mv, y)
     local its = itineraries(mv)
     local it = its[mv.sel or 1] or its[1]
     self.subtitle:SetText("to " .. (mv.title or "?"))
-    if not mv.demo and not mv.loading and not mv.err and (mv.entry or mv.dest) then
-        self:placeAddStop(y, self.host and 104 or 116, true)
+    if not mv.demo and (mv.entry or mv.dest) then
+        self:placeAddStop(y, self.host and 104 or 116, not mv.loading)
         y = self:placeNavOpts(y - 30)
     end
     if mv.loading or mv.err or not it then
@@ -696,6 +703,9 @@ function View:render()
     local following = trip ~= nil and (isMulti and (trip.stops ~= nil) or (not isMulti and trip.sel == mv.sel))
     self:renderFooter(mv, y, bodyTop, following)
     if not self.host then self:paintHeader(mv) end
+    local leftX = (self.host and 20 or 44) + K.TextWidth(self.headline, SIZE.headline) + 8
+    local rightPad = self.host and 44 or ((self.starBtn and self.starBtn:IsShown()) and 102 or 74)
+    self.subtitle:SetWidth(math.max(40, self.W - leftX - rightPad))
 end
 
 -------------------------------------------------------------------------------
@@ -712,23 +722,33 @@ local function stepScale(dir)
     S.RefreshPopover()
 end
 
+local function hidePopover()
+    if not popover then return end
+    popover:Hide()
+    if popover.catcher then popover.catcher:Hide() end
+end
+
 local function buildPopover()
     local pw = 252
     local p = CreateFrame("Frame", "TransitRouteSettings", UIParent)
     popover = p
     p:SetFrameStrata("FULLSCREEN_DIALOG")
+    p:SetFrameLevel(90)
     p:SetSize(pw, 300)
     p:EnableMouse(true)
+    WS.Quiet("SetClampedToScreen", p.SetClampedToScreen, p, true)
     p:Hide()
     K.Panel(p)
     K.Scale(p)
     K.SpecialFrame("TransitRouteSettings")
     -- an invisible full-screen catcher right under the popover: a click anywhere else dismisses it
     local catcher = CreateFrame("Button", nil, UIParent)
-    catcher:SetFrameStrata("FULLSCREEN")
+    catcher:SetFrameStrata("FULLSCREEN_DIALOG")
+    catcher:SetFrameLevel(80)
     catcher:SetAllPoints(UIParent)
     catcher:EnableMouse(true)
-    catcher:SetScript("OnClick", function() p:Hide() end)
+    WS.Quiet("RegisterForClicks", catcher.RegisterForClicks, catcher, "AnyDown")
+    catcher:SetScript("OnClick", hidePopover)
     catcher:Hide()
     p.catcher = catcher
     p:HookScript("OnShow", function() catcher:Show() end)
@@ -746,13 +766,13 @@ local function buildPopover()
         p.toggles[#p.toggles].settingKey = key
     end
     p.toggles[#p.toggles + 1] = K.Toggle(p, "Phone (iZeroth)", function() return WS.Phone ~= nil and WS.Phone.ModeOn() end, function(v)
-        p:Hide()
+        hidePopover()
         if WS.Phone then WS.Phone.SetMode(v) end
     end, pw - 32)
     p.toggles[#p.toggles].settingKey = "phone"
     for _, t in ipairs(p.toggles) do t:SetPoint("TOPLEFT", p, "TOPLEFT", 16, y); y = y - 32 end
     y = y - 8
-    p.stop = K.Button(p, "Stop navigation", "ghost", { height = 32, onClick = function() Nav.Stop(); p:Hide() end })
+    p.stop = K.Button(p, "Stop navigation", "ghost", { height = 32, onClick = function() Nav.Stop(); hidePopover() end })
     p.stop:SetPoint("TOPLEFT", p, "TOPLEFT", 16, y)
     p.stop:SetWidth(pw - 32)
     p.baseY = y
@@ -789,7 +809,7 @@ function S.SettingToggle(key)
 end
 function S.ToggleSettings()
     if not popover then buildPopover() end
-    if popover:IsShown() then popover:Hide(); return end
+    if popover:IsShown() then hidePopover(); return end
     popover:ClearAllPoints()
     popover:SetPoint("BOTTOMRIGHT", surf:View().settingsBtn, "TOPRIGHT", 0, 8)
     S.RefreshPopover()
@@ -874,6 +894,7 @@ local function headerButton(frame, icon, onClick, tip)
         if t then showTip(self, { t }) end
     end)
     b:HookScript("OnLeave", tipHide)
+    b:HookScript("OnHide", tipHideOwner)
     return b
 end
 
@@ -892,7 +913,7 @@ end
 -- the entry the star pins: a single catalog place with a key (not a map click or a stop list)
 local function favoriteEntry(mv)
     local e = mv and not mv.multi and not mv.demo and (mv.entry or mv.dest)
-    if type(e) == "table" and type(e.key) == "string" and not e.transient and not e.action then return e end
+    if type(e) == "table" and type(e.key) == "string" and not e.transient and not e.action and string.sub(e.key, 1, 4) ~= "pin:" then return e end
     return nil
 end
 
@@ -906,9 +927,34 @@ function View:buildDesktopHeader(close)
     back:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, -14)
     local map = headerButton(frame, "map", function()
         local PM = WS.PhoneMap
-        if PM and PM.Toggle then PM.Toggle({ floating = true }) end
-        self:paintHeader(M.View())
+        if not (PM and PM.Toggle) then return end
         M.SyncPreview(surf:IsShown())
+        if PM.IsShown and PM.IsShown() then
+            PM.Close()
+        else
+            local mv = M.View()
+            local d = mv and (mv.dest or (mv.stops and mv.stops[#mv.stops]))
+            local pMap = State.PlayerPos()
+            local contMap = WS.RouteGeometry and WS.RouteGeometry.CONTINENT_OF_INSTANCE
+            local mapID = contMap and (contMap[pMap] or (d and contMap[d.map])) or nil
+            local pos = K.DB().pos
+            local okS, fs = pcall(frame.GetScale, frame)
+            fs = okS and WS.Num(fs) or 1
+            if fs <= 0 then fs = 1 end
+            local okUW, uw = pcall(UIParent.GetWidth, UIParent)
+            local sw = ((okUW and WS.Num(uw)) or 1024) / fs
+            local defaultPos
+            if not (pos and pos.map) then
+                if not (pos and pos.sheet) then
+                    local sx = -math.min(388, math.max(0, floor(sw / 2 - self.W / 2 - 8)))
+                    K.Place(frame, nil, { "TOP", UIParent, "TOP", sx, -floor(((UIParent:GetHeight() or 768) / fs) * 0.16) })
+                end
+                local mx = math.min(228, math.max(0, floor(sw / 2 - 380 - 8)))
+                defaultPos = { "CENTER", UIParent, "CENTER", mx, 0 }
+            end
+            PM.Open({ floating = true, mapID = mapID, defaultPos = defaultPos })
+        end
+        self:paintHeader(M.View())
     end, "Preview route on Map")
     map:SetPoint("RIGHT", close, "LEFT", -4, 0)
     local star = headerButton(frame, "star", function()
@@ -1050,7 +1096,8 @@ end
 function View:watch()
     local acc = 0
     self.frame:SetScript("OnHide", function()
-        if popover then popover:Hide() end
+        tipHide()
+        hidePopover()
         if not self.host then M.SyncPreview(false) end      -- the closed sheet leaves nothing on the maps
     end)
     self.frame:SetScript("OnUpdate", function(frame, dt)
@@ -1105,6 +1152,7 @@ end
 function S.IsShown() return surf:IsShown() end
 function S.Close()
     local v = surf:View()
+    hidePopover()
     if v.frame then K.FadeOut(v.frame) end
     if not v.host then M.SyncPreview(false) end      -- (the frame's OnHide does the same once the fade ends)
 end

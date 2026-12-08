@@ -61,6 +61,7 @@ Nav.SETTINGS = {
     { key = "allowDropShortcuts", label = "Safe ledge shortcuts",           default = true, replan = true,  group = "smart" },   -- ground paths may take safe ledge drops
     { key = "allowSplitFlights",  label = "Suggest land & re-book flights", default = true, replan = true,  group = "smart" },   -- highlight faster land-and-rebook flights
     { key = "adHocFlightPill",    label = "Flight pill outside a trip",     default = true, replan = false, group = "display" }, -- pill on flights that are not part of a trip
+    { key = "sounds",             label = "Sound cues",                     default = true, replan = false, group = "display" }, -- subtle audio cues on arrival and dock departure
 }
 function Nav.Settings()
     local db = State.DB()

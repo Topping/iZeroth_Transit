@@ -133,17 +133,19 @@ const believable = (v, db2) => Number.isFinite(v) && (!(db2 > 0) || (v >= LEARN_
 function chainSeconds(hops, params, flightTimes) {
   let db2 = 0;
   for (let i = 0; i < hops.length; i++) { db2 += hops[i].seconds; if (i) db2 += params.flightStop; }
-  if (!flightTimes || Object.keys(flightTimes).length === 0) return db2;   // no learned times: the DB2 sum
+  if (!flightTimes || Object.keys(flightTimes).length === 0) return [db2, false];   // no learned times: the DB2 sum
   const key = hops.map((f, i) => (i ? '' : f.from + '>') + f.to).join('>');
   const learned = flightTimes[key];
-  if (believable(learned, db2)) return learned;
-  let s = 0;
+  if (believable(learned, db2)) return [learned, true];
+  let s = 0, any = false;
   for (let i = 0; i < hops.length; i++) {
     const v = flightTimes[hops[i].from + '>' + hops[i].to];
-    s += believable(v, hops[i].seconds) ? v : hops[i].seconds;
+    const ok = believable(v, hops[i].seconds);
+    if (ok) any = true;
+    s += ok ? v : hops[i].seconds;
     if (i) s += params.flightStop;
   }
-  return s;
+  return [s, any];
 }
 function makeClicks(P, side, cls, fpOk, params, flightTimes) {
   const cache = new Map();
@@ -174,7 +176,8 @@ function makeClicks(P, side, cls, fpOk, params, flightTimes) {
       const hops = [];
       for (let x = b; x.prev !== null; x = best.get(x.prev)) hops.push(x.hop);
       hops.reverse();
-      out.push({ to: id, hops, seconds: chainSeconds(hops, params, flightTimes) });
+      const [seconds, learned] = chainSeconds(hops, params, flightTimes);
+      out.push({ to: id, hops, seconds, learned });
     }
     out.sort((a, b) => (a.to < b.to ? -1 : 1));
     cache.set(src, out);
@@ -221,8 +224,8 @@ function search(graph, ctx, params, bans) {
   }
   // destination attachments: hub id -> yards. g.yards weighs the search (time-equivalent over terrain);
   // g.physical is what legs show.
-  const toDest = new Map(), toDestPhys = new Map();
-  for (const h of nearestHubs(dest, active)) { const g = ground.yards(side, h, dest); if (g) { toDest.set(h.id, g.yards); toDestPhys.set(h.id, g.physical); } }
+  const toDest = new Map(), toDestPhys = new Map(), toDestHow = new Map();
+  for (const h of nearestHubs(dest, active)) { const g = ground.yards(side, h, dest); if (g) { toDest.set(h.id, g.yards); toDestPhys.set(h.id, g.physical); toDestHow.set(h.id, g.how); } }
   // dynamic points: start, hearth and teleport landings -> [{to state, yards}]
   const attachCache = new Map();
   function attach(st) {
@@ -230,9 +233,9 @@ function search(graph, ctx, params, bans) {
     if (a) return a;
     const p = pos.get(st);
     a = [];
-    for (const h of nearestHubs(p, active)) { const g = ground.yards(side, p, h); if (g) a.push({ to: h.id, yards: g.yards, phys: g.physical }); }
+    for (const h of nearestHubs(p, active)) { const g = ground.yards(side, p, h); if (g) a.push({ to: h.id, yards: g.yards, phys: g.physical, how: g.how }); }
     const gd = ground.yards(side, p, dest);
-    if (gd) a.push({ to: 'D', yards: gd.yards, phys: gd.physical });
+    if (gd) a.push({ to: 'D', yards: gd.yards, phys: gd.physical, how: gd.how });
     attachCache.set(st, a);
     return a;
   }
@@ -243,7 +246,7 @@ function search(graph, ctx, params, bans) {
     let l = noNetCache.get(h.id);
     if (!l) {
       l = [];
-      for (const o of P.hubsByMap.get(h.map) || []) if (o !== h && usable(o)) { const g = ground.yards(side, h, o); if (g) l.push({ to: o.id, yards: g.yards, phys: g.physical }); }
+      for (const o of P.hubsByMap.get(h.map) || []) if (o !== h && usable(o)) { const g = ground.yards(side, h, o); if (g) l.push({ to: o.id, yards: g.yards, phys: g.physical, how: g.how }); }
       noNetCache.set(h.id, l);
     }
     return l;
@@ -279,13 +282,13 @@ function search(graph, ctx, params, bans) {
   }
 
   // yards weighs the leg (time-equivalent over terrain); phys (physical yards) is shown on the leg
-  function groundLeg(from, fromPos, mountedNow, to, toPos, yards, t, phys) {
+  function groundLeg(from, fromPos, mountedNow, to, toPos, yards, t, phys, how) {
     const useMount = !!mountSpeed && (mountedNow || yards > params.mountUpMinYards);
     const extra = useMount && !mountedNow ? params.mountUp : 0;
     const arr = t + extra + yards / (useMount ? mountSpeed : run);
     const nofly = noSplit && (from[0] === 'f' || from[0] === 'v') && yards <= params.rebookWalkYards;
     const target = to === 'D' ? 'D' : (nofly ? (useMount ? 'v:' : 'f:') : (useMount ? 'w:' : 'g:')) + to;
-    relax(from, target, arr, { mode: useMount ? 'ride' : 'walk', from: fromPos, to: toPos, depart: t, arrive: arr, yards: phys !== undefined ? phys : yards });
+    relax(from, target, arr, { mode: useMount ? 'ride' : 'walk', from: fromPos, to: toPos, depart: t, arrive: arr, yards: phys !== undefined ? phys : yards, how });
   }
 
   while (heap.size) {
@@ -300,11 +303,11 @@ function search(graph, ctx, params, bans) {
     // every other state is on the ground
     const mountedNow = kind === 'w' || kind === 'v';
     if (kind === 'O' || kind === 'X') {
-      for (const a of attach(st)) groundLeg(st, p, mountedNow, a.to, a.to === 'D' ? dest : P.hubById.get(a.to), a.yards, t, a.phys);
+      for (const a of attach(st)) groundLeg(st, p, mountedNow, a.to, a.to === 'D' ? dest : P.hubById.get(a.to), a.yards, t, a.phys, a.how);
     } else {
       const hid = st.slice(2), h = P.hubById.get(hid);
-      for (const w of hubWalks(h)) { const o = P.hubById.get(w.to); if (usable(o)) groundLeg(st, h, mountedNow, w.to, o, w.yards, t, w.phys); }
-      if (toDest.has(hid)) groundLeg(st, h, mountedNow, 'D', dest, toDest.get(hid), t, toDestPhys.get(hid));
+      for (const w of hubWalks(h)) { const o = P.hubById.get(w.to); if (usable(o)) groundLeg(st, h, mountedNow, w.to, o, w.yards, t, w.phys, w.how); }
+      if (toDest.has(hid)) groundLeg(st, h, mountedNow, 'D', dest, toDest.get(hid), t, toDestPhys.get(hid), toDestHow.get(hid));
       // flights: one click = Blizzard's route to any known destination; landing ends the flight
       if (kind !== 'f' && kind !== 'v' && fpOk(h) && !banMode.has('fly') && !banKey.has('fly@' + hid)) {
         for (const c of clicks(hid)) {
@@ -381,10 +384,12 @@ function finishLegs(raw, hubName) {
     if ((l.mode === 'walk' || l.mode === 'ride') && last && last.mode === l.mode) {
       (last.via || (last.via = [])).push(last.to.name);
       last.to = placeOf(l.to); last.arrive = l.arrive; last.yards += l.yards;
+      if (last.how !== l.how) delete last.how;
       continue;
     }
     const o = { mode: l.mode, from: placeOf(l.from), to: placeOf(l.to), depart: l.depart, arrive: l.arrive };
     if (l.yards !== undefined) o.yards = l.yards;
+    if (l.how !== undefined) o.how = l.how;
     if (l.wait !== undefined) o.wait = l.wait;
     if (l.tight) { o.tight = true; o.margin = l.margin; }
     if (l.estimatedWait) o.estimatedWait = true;
@@ -394,6 +399,10 @@ function finishLegs(raw, hubName) {
     if (l.mode === 'fly') {
       const hops = l.click.hops;
       o.via = hops.slice(0, -1).map(f => hubName(f.to));
+      let cost = 0;
+      for (const f of hops) cost += Number(f.cost) || 0;
+      if (cost > 0) o.cost = cost;
+      if (l.click.learned) o.learned = true;
       if (hops.every(f => Number.isFinite(f.pathId))) o.hops = hops.map(f => f.pathId);
       if (hops.some(f => f.src === 'estimated')) o.estimatedTime = true;
       Object.defineProperty(o, '_click', { value: l.click, enumerable: false, writable: true });

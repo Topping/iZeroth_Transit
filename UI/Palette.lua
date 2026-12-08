@@ -787,7 +787,9 @@ function P.Anchor()
     local okT, t = pcall(frame.GetTop, frame)
     local okS, fs = pcall(frame.GetScale, frame)
     fs = okS and WS.Num(fs) or 1
-    if okL and okT and WS.Num(l) and WS.Num(t) then return { x = l + (v.W - 360) / 2, y = t - (UIParent:GetHeight() or 768) / fs } end
+    if fs <= 0 then fs = 1 end
+    local sw = (WS.RouteSheet and WS.RouteSheet.Surface and WS.RouteSheet.Surface.spec and WS.RouteSheet.Surface.spec.W) or 440
+    if okL and okT and WS.Num(l) and WS.Num(t) then return { x = l + (v.W - sw) / 2, y = t - (UIParent:GetHeight() or 768) / fs } end
     return nil
 end
 

@@ -82,7 +82,7 @@ local function makeGround(graph, params)
         end
         return { yards = straight * detour, how = "nonet", straight = straight }
     end
-    -- Allocation-free yards: -> yards, physical (two numbers), or nil when there is no ground way.
+    -- Allocation-free yards: -> yards, physical, how (two numbers + literal), or nil when there is no ground way.
     -- Same rules as G.yards (the router's hot loops use this; G.yards keeps the table for other callers).
     function G.yardsFast(side, a, b)
         if a.map ~= b.map then return nil end
@@ -91,10 +91,10 @@ local function makeGround(graph, params)
         if params.terrain then
             local ty, phys = params.terrain(a, b)
             if ty == false then return nil end
-            if type(ty) == "number" then return ty, type(phys) == "number" and phys or ty end
+            if type(ty) == "number" then return ty, type(phys) == "number" and phys or ty, "terrain" end
         end
         local y = hyp(a.x, a.y, b.x, b.y) * detour
-        return y, y
+        return y, y, "nonet"
     end
     return G
 end
