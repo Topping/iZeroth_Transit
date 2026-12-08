@@ -1,10 +1,12 @@
 -------------------------------------------------------------------------------
---  Transit UI/Palette.lua - the search palette (centre of the screen).
+--  Transit UI/Palette.lua - the search palette (top centre of the screen, draggable).
 --  Search field, then "Places" (fuzzy results with live travel times),
---  "Quick" (chips: home, map pin, the Departures board) and "Recent". Up/Down move the selection, Enter plans and
---  opens the route sheet, Esc closes; hover selects, click plans. Travel times
---  come from background planner jobs (Core/Jobs.lua) that are cancelled when
---  the rows they were for are no longer shown.
+--  "Quick" (chips: home, map pin, the Departures board), "Nearby" tiles and, with an empty
+--  field, Favorites / Recent / Capitals. Keys: Up/Down, Tab/Shift+Tab and Alt+1..9 select;
+--  Enter plans and opens the route sheet, Ctrl+Enter plans and starts, Shift+Enter adds a
+--  stop; Esc closes. Hover selects, click plans, right-click (or the star) favourites a
+--  place. Travel times come from background planner jobs (Core/Jobs.lua) that are
+--  cancelled when the rows they were for are no longer shown.
 -------------------------------------------------------------------------------
 local WS = Transit or {}
 Transit = WS
@@ -15,8 +17,16 @@ local C, A, SIZE = K.C, K.A, K.SIZE
 
 BINDING_HEADER_TRANSIT = "Transit"
 BINDING_NAME_TRANSIT_OPEN = "Open Transit"
+-- the other key bindings (Bindings.xml); written through _G so the globals allow-list stays two names long
+for name, label in pairs({
+    TRANSIT_MAP = "Toggle Transit Map", TRANSIT_DEPARTURES = "Toggle Departures Board", TRANSIT_SHEET = "Toggle Current Route",
+    TRANSIT_PIN = "Route to Map Pin", TRANSIT_NEXT_STOP = "Continue to Next Stop", TRANSIT_STOP = "Stop Navigation",
+}) do _G["BINDING_NAME_" .. name] = label end
 
-local ROW_H, MAX_ROWS = 44, 6
+local ROW_H = 44
+local HOSTED_ROWS, FLOAT_ROWS, EMPTY_ROWS = 6, 9, 6     -- result rows hosted / floating; rows shown for an empty field
+local HINT_H = 28
+local HINT = "Enter Plan · Ctrl+Enter Go · Shift+Enter +Stop · Right-click ★"
 local EST_TTL, EST_MOVE, DEBOUNCE = 30, 30, 0.15
 local st = { query = "", items = {}, sel = 1, demo = false, guard = 0, estimateAt = nil, pick = nil }
 local est = {}       -- [key] = { s = seconds | false, at, map, x, y }
@@ -31,7 +41,7 @@ View.__index = View
 local function newView(host, spec)
     return setmetatable({ W = host and host.width or spec.W, rows = {}, chips = {}, tiles = {}, labels = {} }, View)
 end
-local surf = WS.Surface.New("palette", { newView = newView, floating = { W = 420 } })
+local surf = WS.Surface.New("palette", { newView = newView, floating = { W = 500 } })
 P.Surface = surf
 
 -- host = { parent, width, onShow(), onEscape(), onToggle(), active() -> bool } or nil
@@ -39,6 +49,16 @@ function P.Host(host) surf:Host(host) end
 function P.Hosted() return surf:View().host ~= nil end
 function P.Sync() surf:Sync() end
 function P.ContentHeight() local f = surf:View().frame; return f and f.__contentH or 0 end
+
+-- Keyboard focus for a search field, never in combat: an EditBox that holds focus swallows movement keys and keybinds.
+local function focusEdit(v)
+    if type(InCombatLockdown) == "function" and InCombatLockdown() then return false end
+    if not (v and v.edit) then return false end
+    v.edit:SetFocus()
+    return true
+end
+
+local function modKey(fn) return type(fn) == "function" and fn() and true or false end
 
 local function setPlaceholder(text)
     local ph = surf:View().placeholder
@@ -56,13 +76,33 @@ local function cached(e)
     if now() - c.at > EST_TTL or not map or map ~= c.map or math.sqrt((x - c.x) ^ 2 + (y - c.y) ^ 2) > EST_MOVE then return nil end
     return c
 end
-local function timeText(e)
+-- "~1,420 yd" / "~2.7 km": the straight line to a place on this continent (shown while the real estimate computes)
+local function commas(n)
+    local s = tostring(math.floor(n + 0.5))
+    while true do
+        local t, k = string.gsub(s, "^(-?%d+)(%d%d%d)", "%1,%2")
+        s = t
+        if k == 0 then break end
+    end
+    return s
+end
+local function nearText(e)
+    local map, x, y = State.PlayerPos()
+    local ex, ey = WS.Num(e.x), WS.Num(e.y)
+    if not map or map ~= e.map or not ex or not ey then return nil end
+    local yd = math.sqrt((x - ex) ^ 2 + (y - ey) ^ 2)
+    if yd < 2000 then return "~" .. commas(yd) .. " yd" end
+    return string.format("~%.1f km", yd * 0.9144 / 1000)
+end
+local function timeText(e, hosted)
+    if e.action then return "" end
     local c = cached(e)
-    if not c then return "…" end
+    if not c then return (not hosted and nearText(e)) or "…" end
     return c.s and K.Dur(c.s) or "–"
 end
 local function paintTimes()
-    for _, r in ipairs(surf:View().rows) do if r:IsShown() and r.entry then r.right:SetText(timeText(r.entry)) end end
+    local v = surf:View()
+    for _, r in ipairs(v.rows) do if r:IsShown() and r.entry then r.right:SetText(timeText(r.entry, v.host ~= nil)) end end
 end
 local function queueEstimates()
     st.estimateAt = nil
@@ -71,7 +111,7 @@ local function queueEstimates()
     Jobs.CancelBackground("estimate", function(j) return want[j.key] ~= nil end)
     if st.demo then return end
     for _, e in ipairs(st.items) do
-        if not cached(e) then
+        if not e.action and not cached(e) then
             local key = e.key
             Nav.Estimate(e, key, function(s)
                 local map, x, y = State.PlayerPos()
@@ -146,13 +186,14 @@ end
 
 local function nearbyActions()
     local out = {
-        { label = "Flight", full = "Nearest flight master", icon = "feather", fastest = function() return Cat.NearestFlightMasters(3) end },
+        { id = "flight", label = "Flight", full = "Nearest flight master", icon = "feather", fastest = function() return Cat.NearestFlightMasters(3) end },
     }
     local cats = (WS.POI and WS.POI.Categories) and WS.POI.Categories(State.Class()) or Cat.Services()
     for _, s in ipairs(cats) do
         local key = s.key
         local limit = (key == "rest" or key == "mail") and 5 or 3
         out[#out + 1] = {
+            id = key,
             label = s.short or s.label,
             full = "Nearest " .. string.lower(s.label),
             icon = s.icon,
@@ -162,10 +203,32 @@ local function nearbyActions()
     return out
 end
 
-local function chooseAction(q)
+-- "Ctrl+Enter": once the plan is ready, start following it (the route sheet's Start button, pressed for the user)
+local goWatch = CreateFrame("Frame")
+goWatch:Hide()
+local function armGo()
+    st.go = { t0 = now(), at = now() }
+    goWatch:Show()
+end
+goWatch:SetScript("OnUpdate", function()
+    local g = st.go
+    if not g then goWatch:Hide(); return end
+    if now() - g.at < 0.1 then return end
+    g.at = now()
+    local RS = WS.RouteSheet
+    local sheet = RS and RS.State and RS.State()
+    if not sheet or sheet.err or now() - g.t0 > 30 then st.go = nil; goWatch:Hide(); return end
+    if sheet.shown and not sheet.loading then
+        st.go = nil
+        goWatch:Hide()
+        RS.Follow()
+    end
+end)
+
+local function chooseAction(q, mode)
     if st.demo or not q then return end
     if q.action then q.action()
-    elseif q.entry then activate(q.entry)
+    elseif q.entry then activate(q.entry, mode)
     else
         local at = P.Anchor()
         local pick = st.pick
@@ -179,7 +242,17 @@ local function chooseAction(q)
             end)
         else
             WS.RouteSheet.PlanFastest(q.full or q.label, q.fastest, at)
+            if mode == "go" then armGo() end
         end
+    end
+end
+
+-- a "Nearest Bank" row: run the matching Nearby action
+local function runServiceRow(e, mode)
+    local id = type(e.action) == "string" and string.match(e.action, "^fastest:(.+)$")
+    if not id then return end
+    for _, a in ipairs(nearbyActions()) do
+        if a.id == id then chooseAction(a, mode); return end
     end
 end
 
@@ -221,26 +294,90 @@ local function makeTile(parent, tw)
     return b
 end
 
--- place rows at y -> the y below them
-function View:placeRows(list, timeFn, y)
-    local rows, frame = self.rows, self.frame
+-- the subtitle: "zone · kind" (or the entry's own `sub`), plus "· undiscovered" on a flight master not yet learnt
+local function subText(e)
+    local t = e.sub or ((e.zone and e.zone ~= "" and (e.zone .. " · ") or "") .. (e.kind or ""))
+    if Cat.IsUndiscovered(e) then t = t .. " · undiscovered" end
+    return t
+end
+
+local function paintStar(r)
+    local star, e = r.star, r.entry
+    if not star then return end
+    local can = e and not e.action and e.key and true or false
+    star:SetShown(can)
+    if not can then return end
+    local fav = Cat.IsFavorite(e.key)
+    K.SetIcon(star.icon, fav and "star-fill" or "star")
+    if fav then K.Tint(star.icon, C.amber, 1) else K.Tint(star.icon, C.text2, 0.55) end
+end
+
+local function toggleFavorite(r)
+    local e = r.entry
+    if st.demo or not e or e.action then return end
+    Cat.ToggleFavorite(e)
+    if st.query == "" then P.Refresh() else for _, row in ipairs(surf:View().rows) do paintStar(row) end end
+end
+
+local function starEnter(self)
+    if GameTooltip and GameTooltip.SetOwner then
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine(Cat.IsFavorite(self.row.entry and self.row.entry.key) and "Remove from favorites" or "Add to favorites")
+        GameTooltip:Show()
+    end
+end
+
+local function newRow(self, idx)
+    local r = K.Row(self.frame, self.W - 12)
+    r.onHover = function() selectRow(idx, true) end
+    if self.host then
+        r:SetScript("OnClick", function() selectRow(idx, false); activate(st.items[idx]) end)
+    else
+        -- floating: right-click stars a place, the star button does the same; a click with Ctrl / Shift is Ctrl+Enter / Shift+Enter
+        r:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+        r:SetScript("OnClick", function(_, btn)
+            if btn == "RightButton" then toggleFavorite(r); return end
+            selectRow(idx, false)
+            local mode = modKey(IsControlKeyDown) and "go" or modKey(IsShiftKeyDown) and "stop" or nil
+            activate(st.items[idx], mode)
+        end)
+        r.name:ClearAllPoints()
+        r.name:SetPoint("TOPLEFT", r.tile, "TOPRIGHT", 10, 1)
+        r.name:SetPoint("RIGHT", r, "RIGHT", -112, 0)
+        r.sub:ClearAllPoints()
+        r.sub:SetPoint("BOTTOMLEFT", r.tile, "BOTTOMRIGHT", 10, -1)
+        r.sub:SetPoint("RIGHT", r, "RIGHT", -112, 0)
+        local star = CreateFrame("Button", nil, r)
+        star:SetSize(24, 24)
+        star:SetPoint("RIGHT", r, "RIGHT", -86, 0)
+        star.icon = K.Icon(star, "star", 14, C.text2, 0.55)
+        star.icon:SetPoint("CENTER", star, "CENTER")
+        star.row = r
+        star:SetScript("OnClick", function() toggleFavorite(r) end)
+        star:SetScript("OnEnter", starEnter)
+        star:SetScript("OnLeave", function() if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end end)
+        r.star = star
+    end
+    return r
+end
+
+-- place rows at y -> the y below them; `base` rows were placed before these (st.items[base + i] is list[i])
+function View:placeRows(list, timeFn, y, base)
+    base = base or 0
+    local rows, frame, hosted = self.rows, self.frame, self.host ~= nil
     for i, e in ipairs(list) do
-        local r = rows[i]
-        if not r then
-            r = K.Row(frame, self.W - 12)
-            local idx = i
-            r.onHover = function() selectRow(idx, true) end
-            r:SetScript("OnClick", function() selectRow(idx, false); activate(st.items[idx]) end)
-            rows[i] = r
-        end
+        local idx = base + i
+        local r = rows[idx]
+        if not r then r = newRow(self, idx); rows[idx] = r end
         r.entry = e
         r.__y = y
         r:ClearAllPoints()
         r:SetPoint("TOPLEFT", frame, "TOPLEFT", 6, y)
         K.SetIcon(r.icon, e.icon or "pin")
         r.name:SetText(e.name)
-        r.sub:SetText((e.zone and e.zone ~= "" and (e.zone .. " · ") or "") .. (e.kind or ""))
-        r.right:SetText(timeFn(e))
+        r.sub:SetText(subText(e))
+        r.right:SetText(timeFn(e, hosted))
+        paintStar(r)
         r:Show()
         y = y - ROW_H
     end
@@ -302,8 +439,27 @@ function View:placeTiles(y)
     return y - math.max(1, math.ceil(#near / cols)) * 68 - 4
 end
 
+-- with an empty field the floating palette lists Favorites, Recent and the faction's Capitals
+-- (one row each place, up to EMPTY_ROWS) -> items, sections { label, from, to }
+local function emptyItems()
+    local items, sections, seen = {}, {}, {}
+    local function add(label, list)
+        local from = #items + 1
+        for _, e in ipairs(list) do
+            if #items >= EMPTY_ROWS then break end
+            if not seen[e.key] then seen[e.key] = true; items[#items + 1] = e end
+        end
+        if #items >= from then sections[#sections + 1] = { label = label, from = from, to = #items } end
+    end
+    add("Favorites", Cat.Favorites())
+    add("Recent", Cat.Recent())
+    add("Capitals", Cat.Capitals())
+    return items, sections
+end
+
 function View:layout()
     local y, nl = -58, 0
+    local hosted = self.host ~= nil
     for _, l in ipairs(self.labels) do l:Hide() end
     for _, r in ipairs(self.rows) do r:Hide() end
     for _, c in ipairs(self.chips) do c:Hide() end
@@ -323,12 +479,26 @@ function View:layout()
     y = self:placeShortcuts(y)
     nl = nl + 1; y = self:label(nl, "Nearby", y)
     y = self:placeTiles(y)
-    if st.query == "" and #Cat.Recent() > 0 then
-        nl = nl + 1; y = self:label(nl, "Recent", y)
-        y = self:placeRows(st.items, timeText, y)
+    if st.query == "" then
+        if hosted then
+            if #Cat.Recent() > 0 then
+                nl = nl + 1; y = self:label(nl, "Recent", y)
+                y = self:placeRows(st.items, timeText, y)
+            end
+        else
+            for _, sec in ipairs(st.sections or {}) do
+                nl = nl + 1; y = self:label(nl, sec.label, y)
+                local part = {}
+                for i = sec.from, sec.to do part[#part + 1] = st.items[i] end
+                y = self:placeRows(part, timeText, y, sec.from - 1)
+            end
+        end
     end
-    self.frame:SetHeight(-y + 6)
-    self.frame.__contentH = -y + 6
+    local hint = self.hint
+    if hint then hint:Show(); self.hintDiv:Show() end
+    local h = -y + 6 + (hint and HINT_H or 0)
+    self.frame:SetHeight(h)
+    self.frame.__contentH = h
     if st.sel > #st.items then st.sel = 1 end
     self:moveHighlight(false)
 end
@@ -336,10 +506,13 @@ end
 function P.Refresh()
     local v = surf:View()
     st.query = v.edit:GetText() or ""
-    if st.query ~= "" then st.items = Cat.Search(st.query, MAX_ROWS)
-    else
+    st.sections = nil
+    if st.query ~= "" then st.items = Cat.Search(st.query, v.host and HOSTED_ROWS or FLOAT_ROWS)
+    elseif v.host then
         st.items = {}
-        for i, e in ipairs(Cat.Recent()) do if i <= MAX_ROWS then st.items[i] = e end end
+        for i, e in ipairs(Cat.Recent()) do if i <= HOSTED_ROWS then st.items[i] = e end end
+    else
+        st.items, st.sections = emptyItems()
     end
     st.sel = 1
     v.placeholder:SetShown(st.query == "")
@@ -363,6 +536,7 @@ end
 local function build()
     local v = surf:Sync()
     v:build()
+    if not v.host and v.frame then K.Scale(v.frame) end      -- the floating window's UI scale, before it is placed
     return v
 end
 
@@ -385,7 +559,7 @@ function View:buildHostedTop()
     well:SetPoint("TOPLEFT", frame, "TOPLEFT", 8, -8)
     well:SetPoint("BOTTOMRIGHT", frame, "TOPRIGHT", -52, -46)
     well:EnableMouse(true)
-    well:SetScript("OnMouseDown", function() if self.edit then self.edit:SetFocus() end end)
+    well:SetScript("OnMouseDown", function() focusEdit(self) end)
     local wb = K.Slice(well, "rr8", "BACKGROUND", 0)
     wb:SetVertexColor(1, 1, 1, A.soft + 0.02)
 
@@ -403,7 +577,8 @@ function View:buildFloatingTop()
     frame:EnableMouse(true)
     frame:Hide()
     K.Panel(frame)
-    if type(UISpecialFrames) == "table" then table.insert(UISpecialFrames, "TransitPaletteFrame") end
+    K.SpecialFrame("TransitPaletteFrame")
+    K.Draggable(frame, "palette")
     self.frame = frame
 
     local fb = K.Button(frame, nil, "ghost", { icon = "locate", height = 26, onClick = openFriends })
@@ -452,6 +627,14 @@ function View:buildEscape()
     local div = K.Divider(frame)
     div:SetPoint("TOPLEFT", frame, "TOPLEFT", 1, -52)
     div:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -1, -52)
+
+    -- the keyboard hint bar along the bottom edge
+    self.hintDiv = K.Divider(frame)
+    self.hintDiv:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 1, HINT_H)
+    self.hintDiv:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -1, HINT_H)
+    self.hint = K.Text(frame, SIZE.label, C.text2, "regular", { justify = "CENTER", width = self.W - 24, alpha = 0.8 })
+    self.hint:SetPoint("BOTTOM", frame, "BOTTOM", 0, (HINT_H - 12) / 2)
+    self.hint:SetText(HINT)
 end
 
 function View:buildSearch()
@@ -485,6 +668,14 @@ function View:buildKeys()
     local edit = self.edit
     edit:SetScript("OnTextChanged", function(eb, user)
         if st.guard > 0 and user then st.guard = 0; eb:SetText(""); return end   -- the key that opened us
+        if user and st.altEat == now() then                                        -- Alt+<digit> picked a row: not text
+            st.altEat = nil
+            local keep = st.sel
+            eb:SetText(st.lastText or "")
+            P.Select(keep, false)
+            return
+        end
+        st.lastText = eb:GetText() or ""
         P.Refresh()
     end)
     edit:SetScript("OnEscapePressed", function(eb)
@@ -493,7 +684,12 @@ function View:buildKeys()
         eb:ClearFocus()
         if P.IsPickMode() then P.CancelPick() elseif h.onEscape then h.onEscape() end
     end)
-    edit:SetScript("OnEnterPressed", function() if st.items[st.sel] then activate(st.items[st.sel]) end end)
+    -- Enter plans; Ctrl+Enter plans and starts; Shift+Enter adds the place as a stop
+    edit:SetScript("OnEnterPressed", function()
+        local e = st.items[st.sel]
+        if not e then return end
+        activate(e, modKey(IsControlKeyDown) and "go" or modKey(IsShiftKeyDown) and "stop" or nil)
+    end)
     local lastKeyAt, lastKey
     local function arrow(key)
         local t = now()
@@ -502,8 +698,14 @@ function View:buildKeys()
         if key == "UP" then selectRow(st.sel - 1, true) elseif key == "DOWN" or key == "TAB" then selectRow(st.sel + 1, true) end
     end
     edit:SetScript("OnArrowPressed", function(_, key) arrow(key) end)
-    edit:SetScript("OnKeyDown", function(_, key) if key == "UP" or key == "DOWN" then arrow(key) end end)
-    edit:SetScript("OnTabPressed", function() arrow("TAB") end)
+    edit:SetScript("OnKeyDown", function(_, key)
+        if key == "UP" or key == "DOWN" then arrow(key)
+        elseif type(key) == "string" and string.match(key, "^[1-9]$") and modKey(IsAltKeyDown) then
+            local n = tonumber(key)
+            if n <= #st.items then st.altEat = now(); selectRow(n, true) end
+        end
+    end)
+    edit:SetScript("OnTabPressed", function() arrow(modKey(IsShiftKeyDown) and "UP" or "TAB") end)
 end
 
 function View:buildScripts()
@@ -567,7 +769,9 @@ function P.Anchor()
     if not frame or v.host then return nil end
     local okL, l = pcall(frame.GetLeft, frame)
     local okT, t = pcall(frame.GetTop, frame)
-    if okL and okT and WS.Num(l) and WS.Num(t) then return { x = l + (v.W - 360) / 2, y = t - (UIParent:GetHeight() or 768) } end
+    local okS, fs = pcall(frame.GetScale, frame)
+    fs = okS and WS.Num(fs) or 1
+    if okL and okT and WS.Num(l) and WS.Num(t) then return { x = l + (v.W - 360) / 2, y = t - (UIParent:GetHeight() or 768) / fs } end
     return nil
 end
 
@@ -584,14 +788,15 @@ function P.Open(text, opts)
     st.demo = false
     local host = v.host
     if host then K.Place(v.frame, nil, { "TOPLEFT", host.parent, "TOPLEFT", 0, 0 })
-    else K.Place(v.frame, nil, { "TOP", UIParent, "TOP", 0, -math.floor((UIParent:GetHeight() or 768) * 0.2) }) end
+    else K.Place(v.frame, "palette", { "TOP", UIParent, "TOP", 0, -110 }) end
     v.edit:SetText(text or "")
+    st.lastText = text or ""
     P.Refresh()
     K.FadeIn(v.frame)
     if host and host.onShow then host.onShow() end
     if not host or (text and text ~= "") then
         st.guard = 2
-        v.edit:SetFocus()
+        if not focusEdit(v) then st.guard = 0 end
     else
         st.guard = 0
         v.edit:ClearFocus()
@@ -641,8 +846,11 @@ WS.UI.PlanNearest = function(kind)
     WS.RouteSheet.PlanFastest("Nearest " .. string.lower(cat.label), function() return Cat.NearestPOI(kind, limit) end, at)
 end
 
-activate = function(e)
+-- mode: nil = plan; "go" = plan and start (Ctrl+Enter); "stop" = add as a stop (Shift+Enter).
+-- A pick (choosing a stop for the route sheet) always just picks.
+activate = function(e, mode)
     if not e or st.demo then return end
+    if e.action then runServiceRow(e, not st.pick and mode or nil); return end
     local at = P.Anchor()
     local pick = st.pick
     st.pick = nil
@@ -651,6 +859,11 @@ activate = function(e)
     P.Close(true)
     if pick and pick.onPick then
         pick.onPick(e, at)
+    elseif mode == "stop" and WS.RouteSheet.AddStop then
+        WS.RouteSheet.AddStop(e, at)
+    elseif mode == "go" then
+        WS.RouteSheet.PlanTo(e, at)
+        armGo()
     else
         WS.RouteSheet.PlanTo(e, at)
     end
@@ -674,7 +887,12 @@ end
 function P.State()
     local v = surf:View()
     local items = {}
-    for i, e in ipairs(st.items) do items[i] = { name = e.name, key = e.key, zone = e.zone, kind = e.kind, time = v.rows[i] and v.rows[i].right:GetText() } end
+    for i, e in ipairs(st.items) do
+        items[i] = { name = e.name, key = e.key, zone = e.zone, kind = e.kind, action = e.action, sub = v.rows[i] and v.rows[i].sub:GetText(),
+            fav = (not e.action) and Cat.IsFavorite(e.key) or false, time = v.rows[i] and v.rows[i].right:GetText() }
+    end
+    local favorites = {}
+    for i, f in ipairs(Cat.Favorites()) do favorites[i] = f.name end
     local shortcuts, nearby, q = {}, {}, {}
     for _, c in ipairs(v.chips) do
         if c:IsShown() then
@@ -692,7 +910,8 @@ function P.State()
     end
     return {
         shown = P.IsShown(), query = st.query, sel = st.sel, items = items,
-        chips = q, shortcuts = shortcuts, nearby = nearby,
+        chips = q, shortcuts = shortcuts, nearby = nearby, favorites = favorites,
+        hint = v.hint and v.hint:GetText() or nil,
         friendBadge = v.friendBadge and v.friendBadge:IsShown() or false,
         focus = v.edit and v.edit.__focus,
         picking = st.pick ~= nil,

@@ -42,7 +42,7 @@ K.SLICE = { rr14 = { 64, 16 }, rr14b = { 64, 16 }, rr8 = { 32, 10 }, rr8b = { 32
 K.SHADOW_OUTSET = 40
 K.ICONS = { "search", "pin", "inn", "home", "walk", "mount", "flight", "boat", "zeppelin", "tram", "portal", "hearth", "teleport",
     "clock", "chevron-down", "chevron-up", "close", "settings", "feather", "spirit", "coins", "gavel", "book", "anvil", "castle", "check",
-    "route", "board", "map", "locate", "plus", "minus", "stop", "mail" }   -- exactly the i-*.tga in Media (tools/build-media.js)
+    "route", "board", "map", "locate", "plus", "minus", "stop", "mail", "arrow", "star", "star-fill", "chevron-left" }   -- exactly the i-*.tga in Media (tools/build-media.js)
 K.used = {}       -- every media name requested (the tests check each exists)
 
 local function db() return (type(TransitDB) == "table") and TransitDB or {} end
@@ -372,6 +372,11 @@ local function anchorTo(frame, a, dy)
     frame:ClearAllPoints()
     frame:SetPoint(a[1], a[2] or UIParent, a[3] or a[1], a[4] or 0, (a[5] or 0) + (dy or 0))
 end
+local function frameScale(frame)
+    local ok, s = pcall(frame.GetScale, frame)
+    s = ok and WS.Num(s) or 1
+    return s > 0 and s or 1
+end
 -- default = { point, relativeFrame, relativePoint, x, y }
 function K.Place(frame, key, default)
     local p = key and uidb().pos and uidb().pos[key]
@@ -381,7 +386,8 @@ function K.Place(frame, key, default)
         local okUH, uh = pcall(UIParent.GetHeight, UIParent)
         local okFW, fw = pcall(frame.GetWidth, frame)
         local okFH, fh = pcall(frame.GetHeight, frame)
-        local W, H = (okUW and WS.Num(uw)) or 1024, (okUH and WS.Num(uh)) or 768
+        local fs = frameScale(frame)
+        local W, H = ((okUW and WS.Num(uw)) or 1024) / fs, ((okUH and WS.Num(uh)) or 768) / fs
         local w, h = (okFW and WS.Num(fw)) or 0, (okFH and WS.Num(fh)) or 0
         local x = min(max(p.x, 0), max(0, W - w))
         local y = max(min(p.y, 0), -max(0, H - h))
@@ -395,7 +401,7 @@ function K.SavePos(frame, key)
     local okT, t = pcall(frame.GetTop, frame)
     if not (okL and okT and WS.Num(l) and WS.Num(t)) then return end
     local okUH, uh = pcall(UIParent.GetHeight, UIParent)
-    local H = (okUH and WS.Num(uh)) or 768
+    local H = ((okUH and WS.Num(uh)) or 768) / frameScale(frame)
     local s = uidb()
     s.pos = s.pos or {}
     s.pos[key] = { x = l, y = t - H }
@@ -413,6 +419,25 @@ function K.Draggable(frame, key, handle)
         frame.__dragging = nil
         K.SavePos(frame, key)
     end)
+end
+
+-- Register a frame name with the client's Escape handling: once, and never an error when the table is missing.
+function K.SpecialFrame(name)
+    if type(UISpecialFrames) ~= "table" or type(name) ~= "string" then return false end
+    for _, n in ipairs(UISpecialFrames) do if n == name then return true end end
+    table.insert(UISpecialFrames, name)
+    return true
+end
+
+-- Apply the floating-window scale (Surface.Scale, TransitDB.ui.scale) to a standalone frame (e.g. TransitPill).
+-- Never use it on a hosted view: the phone owns its own scale.
+function K.Scale(frame)
+    if type(frame) ~= "table" or type(frame.SetScale) ~= "function" then return end
+    local S = WS.Surface
+    local s = (S and S.Scale and S.Scale()) or 1
+    if frame.__uiScale ~= s then
+        if pcall(frame.SetScale, frame, s) then frame.__uiScale = s end
+    end
 end
 
 -- Fade in and rise 8 px (180 ms); fade out (120 ms) then hide.

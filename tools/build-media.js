@@ -10,7 +10,7 @@
 // Everything is white on transparent (the Lua side tints with SetVertexColor). Edges are anti-aliased with
 // signed distances: coverage = clamp(0.5 - d) for fills, clamp(halfWidth - d + 0.5) for strokes (d in pixels).
 // 9-slice textures: 1 texel = 1 UI unit, so the slice margins in UI/Kit.lua (K.SLICE) are the numbers below.
-// Icons: 2-unit round-capped strokes on a 24-unit grid, rendered at 64x64.
+// Icons: 2-unit round-capped strokes (plus filled polygons: arrow, star-fill) on a 24-unit grid, rendered at 64x64.
 
 const fs = require('fs');
 const path = require('path');
@@ -114,6 +114,24 @@ function rrect(x0, y0, x1, y1, r) {
     [[x0 + r, y1]], arc(x0 + r, y1 - r, r, 90, 180), [[x0, y0 + r]], arc(x0 + r, y0 + r, r, 180, 270));
 }
 const at = (cx, cy, r, a) => [cx + r * Math.cos(rad(a)), cy + r * Math.sin(rad(a))];
+// n-point star outline (closed), first tip pointing up: outer radius ro, inner radius ri
+function star(cx, cy, n, ro, ri) {
+  const pts = [];
+  for (let i = 0; i < n * 2; i++) pts.push(at(cx, cy, i % 2 ? ri : ro, -90 + (i * 180) / n));
+  pts.push(pts[0]);
+  return pts;
+}
+// signed distance (grid units, negative inside) to a closed polygon: nearest edge, even-odd inside test
+function sdPoly(px, py, pts) {
+  let d = Infinity, inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [ax, ay] = pts[j], [bx, by] = pts[i];
+    const v = sdSeg(px, py, ax, ay, bx, by);
+    if (v < d) d = v;
+    if ((ay > py) !== (by > py) && px < ((bx - ax) * (py - ay)) / (by - ay) + ax) inside = !inside;
+  }
+  return inside ? -d : d;
+}
 
 const ICONS = {
   search: { strokes: [arc(10.5, 10.5, 6.5, 0, 360), [[15.4, 15.4], [20.5, 20.5]]] },
@@ -154,6 +172,13 @@ const ICONS = {
   })(),
   'chevron-down': { strokes: [[[6.5, 9.5], [12, 15], [17.5, 9.5]]] },
   'chevron-up': { strokes: [[[6.5, 14.5], [12, 9], [17.5, 14.5]]] },
+  'chevron-left': { strokes: [[[14.5, 6.5], [9, 12], [14.5, 17.5]]] },
+  // navigation pointer: a filled arrowhead with a notched tail, pointing up (SetRotation turns it into a compass arrow);
+  // the 2-unit outline stroke rounds the corners and puts the tip at y = 3
+  arrow: (() => { const poly = [[12, 4], [18, 19], [12, 15.4], [6, 19], [12, 4]]; return { fills: [poly], strokes: [poly] }; })(),
+  // favourite star: outline, and the same star filled (identical outer size)
+  star: { strokes: [star(12, 12.6, 5, 9, 4.1)] },
+  'star-fill': (() => { const poly = star(12, 12.6, 5, 9, 4.1); return { fills: [poly], strokes: [poly] }; })(),
   close: { strokes: [[[6.5, 6.5], [17.5, 17.5]], [[17.5, 6.5], [6.5, 17.5]]] },
   settings: { strokes: [[[4, 6], [20, 6]], [[15, 3.4], [15, 8.6]], [[4, 12], [20, 12]], [[8.5, 9.4], [8.5, 14.6]], [[4, 18], [20, 18]], [[13, 15.4], [13, 20.6]]] },
   feather: { strokes: [cubic([20.5, 3.5], [12, 3.5], [7, 8.5], [7, 17]), [[7, 17], [13.5, 17]], cubic([13.5, 17], [17.5, 15], [20.5, 10.5], [20.5, 3.5]), [[3.5, 20.5], [16.2, 7.8]]] },
@@ -188,11 +213,13 @@ function renderIcon(name, def) {
   const segs = [];
   for (const pl of def.strokes || []) for (let i = 0; i + 1 < pl.length; i++) segs.push([pl[i][0], pl[i][1], pl[i + 1][0], pl[i + 1][1]]);
   const dots = (def.dots || []).filter(d => d[2] > 0);
+  const fills = def.fills || [];
   image('i-' + name, 64, 64, 'icon', name, (px, py) => {
     const gx = px / U, gy = py / U;
     let d = Infinity;
     for (const s of segs) { const v = sdSeg(gx, gy, s[0], s[1], s[2], s[3]); if (v < d) d = v; }
     let c = clamp01(HW * U - d * U + 0.5);
+    for (const poly of fills) c = Math.max(c, fill(sdPoly(gx, gy, poly) * U));
     for (const [cx, cy, r] of dots) c = Math.max(c, fill((Math.hypot(gx - cx, gy - cy) - r) * U));
     return c;
   });
