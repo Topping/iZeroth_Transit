@@ -38,7 +38,7 @@ local function newView(host, spec)
     else v.W, v.RAIL_X, v.PLACE_X = spec.W, spec.RAIL_X, spec.PLACE_X end
     return v
 end
-local surf = WS.Surface.New("sheet", { newView = newView, floating = { W = 360, RAIL_X = 70, PLACE_X = 88 } })
+local surf = WS.Surface.New("sheet", { newView = newView, floating = { W = 440, RAIL_X = 70, PLACE_X = 88 } })
 S.Surface = surf
 
 -- host = { parent, width, active, onShow, onBack, onLayout } or nil (UI/Surface.lua)
@@ -69,6 +69,8 @@ S.Itineraries = itineraries
 local NAV_OPTS = {
     { key = "roads", label = "Roads", setting = "preferRoads", tip = "Prefer Azeroth's roads to avoid mobs" },
     { key = "drops", label = "Safe drops", setting = "allowDropShortcuts", tip = "Allow safe one-way ledge shortcuts" },
+    -- a one-click "save my Hearthstone" on the desktop sheet (the phone keeps its two chips)
+    { key = "hearth", label = "Hearthstone", setting = "useHearth", tip = "Use your Hearthstone in routes (off saves it)", floatingOnly = true },
 }
 local function navOptClick(self)
     local st = Nav.Settings()
@@ -76,24 +78,30 @@ local function navOptClick(self)
     self:SetSelected(st[self.navSetting] ~= false)
     Nav.SettingsChanged()
 end
-local function navOptEnter(self)
-    if GameTooltip and GameTooltip.SetOwner then
-        GameTooltip:SetOwner(self, "ANCHOR_TOP"); GameTooltip:SetText(self.navTip); GameTooltip:Show()
-    end
+-- a tooltip of lines (title first) on owner
+local function showTip(owner, lines, anchor)
+    if not (GameTooltip and GameTooltip.SetOwner and lines and lines[1]) then return end
+    GameTooltip:SetOwner(owner, anchor or "ANCHOR_TOP")
+    GameTooltip:SetText(lines[1])
+    for i = 2, #lines do GameTooltip:AddLine(lines[i], 0.75, 0.78, 0.82) end
+    GameTooltip:Show()
 end
+local function navOptEnter(self) showTip(self, { self.navTip }) end
 local function tipHide() if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end end
 
 function View:navOptChips()
     if self.navOpt then return self.navOpt end
     local list = {}
     for _, o in ipairs(NAV_OPTS) do
-        local c = K.Chip(self.body, o.label, { height = 22 })
-        c.navKey, c.navSetting, c.navTip = o.key, o.setting, o.tip
-        c:SetScript("OnClick", navOptClick)
-        c:SetScript("OnEnter", navOptEnter)
-        c:SetScript("OnLeave", tipHide)
-        c:Hide()
-        list[#list + 1] = c
+        if not (o.floatingOnly and self.host) then
+            local c = K.Chip(self.body, o.label, { height = 22 })
+            c.navKey, c.navSetting, c.navTip = o.key, o.setting, o.tip
+            c:SetScript("OnClick", navOptClick)
+            c:SetScript("OnEnter", navOptEnter)
+            c:SetScript("OnLeave", tipHide)
+            c:Hide()
+            list[#list + 1] = c
+        end
     end
     self.navOpt = list
     return list
@@ -116,6 +124,10 @@ end
 -------------------------------------------------------------------------------
 --  Timeline pieces
 -------------------------------------------------------------------------------
+local function legEnter(self)
+    local l = self.row and self.row.__leg
+    if l then showTip(self, Copy.LegTip(l, State.Now()), "ANCHOR_RIGHT") end
+end
 function View:stopRow(i)
     local s = self.stops[i]
     if s then return s end
@@ -138,13 +150,21 @@ function View:stopRow(i)
     s.dash:SetTexture(K.Media("dash"), "REPEAT", "REPEAT")
     s.dash:SetWidth(8)
     K.Tint(s.dash, C.teal, 1)
+    if not self.host then            -- the desktop sheet explains each leg on hover
+        s.hit = CreateFrame("Frame", nil, parent)
+        s.hit:EnableMouse(true)
+        s.hit.row = s
+        s.hit:SetScript("OnEnter", legEnter)
+        s.hit:SetScript("OnLeave", tipHide)
+        s.hit:Hide()
+    end
     self.stops[i] = s
     return s
 end
-local STOP_PARTS = { "clock", "dot", "place", "badgeFrame", "icon", "line", "solid", "dash" }
+local STOP_PARTS = { "clock", "dot", "place", "badgeFrame", "icon", "line", "solid", "dash", "hit" }
 local function hideStop(s)
     s.__leg = nil
-    for _, k in ipairs(STOP_PARTS) do s[k]:Hide() end
+    for _, k in ipairs(STOP_PARTS) do if s[k] then s[k]:Hide() end end
 end
 
 function View:stopHeader(i)
@@ -229,12 +249,16 @@ end
 local function paintBadge(s, l, t)
     local text, col = nil, nil
     if l then text, col = S.Badge(l, t) end
-    if not text then s.badgeFrame:Hide(); s.badgeText = nil; return end
-    s.badge:SetText(text)
-    K.Color(s.badge, col)
-    s.badgeBg:SetVertexColor(col[1], col[2], col[3], col == C.text2 and 0.10 or 0.16)
-    s.badgeFrame:SetWidth(floor(K.TextWidth(s.badge, SIZE.label) + 16 + 0.5))
-    s.badgeFrame:Show()
+    if not text then s.badgeFrame:Hide(); s.badgeText, s.lastBadgeText, s.lastBadgeTone = nil, nil, nil; return end
+    -- the 4 Hz repaint: text, colour and width are only touched when the badge changed
+    if s.lastBadgeText ~= text or s.lastBadgeTone ~= col then
+        s.badge:SetText(text)
+        K.Color(s.badge, col)
+        s.badgeBg:SetVertexColor(col[1], col[2], col[3], col == C.text2 and 0.10 or 0.16)
+        s.badgeFrame:SetWidth(floor(K.TextWidth(s.badge, SIZE.label) + 16 + 0.5))
+        s.lastBadgeText, s.lastBadgeTone = text, col
+    end
+    if not s.badgeFrame:IsShown() then s.badgeFrame:Show() end
     s.badgeText = text
 end
 
@@ -283,6 +307,11 @@ function View:timelineRow(rowIdx, y, l, clockText, placeText, t, alpha)
     s.line:SetText(S.LegText(l) .. " · " .. K.Dur(l.arrive - l.depart))
     K.Color(s.line, C.text2, alpha or 1)
     s.icon:Show(); s.line:Show()
+    if s.hit then
+        s.hit:ClearAllPoints(); s.hit:SetPoint("TOPLEFT", parent, "TOPLEFT", PLACE_X, y + 2)
+        s.hit:SetSize(W - PLACE_X - 20, STOP_H - 4)
+        s.hit:Show()
+    end
     local seg = GROUND[l.mode] and s.dash or s.solid
     local top, h = y - 8 - 8, STOP_H - 16
     seg:ClearAllPoints()
@@ -569,12 +598,18 @@ end
 function View:renderChips(mv, its, y)
     local chips, parent, W = self.chips, self.body, self.W
     local x = 20
+    self.altIts = its
     for i, lab in ipairs(S.ChipLabels(its)) do
         local c = chips[i]
         if not c then
             c = K.Chip(parent, "", {})
-            local idx = i
+            local idx, view = i, self
             c:SetScript("OnClick", function() S.Select(idx) end)
+            c:HookScript("OnEnter", function(self)
+                local lines = view.altIts and Copy.AltTip(view.altIts, idx)
+                if lines then table.insert(lines, 1, self.text:GetText() or ""); showTip(self, lines) end
+            end)
+            c:HookScript("OnLeave", tipHide)
             chips[i] = c
         end
         c:SetLabel(lab)
@@ -624,7 +659,10 @@ function View:renderFooter(mv, y, bodyTop, following)
     if not host then
         local bodyH = bodyTop - y
         local idealH = HEADER_H + bodyH + FOOTER_H
-        local winH = math.min(idealH, floor((UIParent:GetHeight() or 768) * 0.85))
+        local okS, fs = pcall(frame.GetScale, frame)
+        fs = okS and WS.Num(fs) or 1
+        if fs <= 0 then fs = 1 end
+        local winH = math.min(idealH, floor((UIParent:GetHeight() or 768) / fs * 0.85))
         frame:SetHeight(winH)
         frame.__contentH = idealH
         self:updateScrollBounds(bodyH, winH)
@@ -657,22 +695,44 @@ function View:render()
     mv.renderedTripRev = trip and trip._rev or nil
     local following = trip ~= nil and (isMulti and (trip.stops ~= nil) or (not isMulti and trip.sel == mv.sel))
     self:renderFooter(mv, y, bodyTop, following)
+    if not self.host then self:paintHeader(mv) end
 end
 
 -------------------------------------------------------------------------------
 --  Settings popover (one, shared; opened from the floating sheet)
 -------------------------------------------------------------------------------
 local popover
+local SCALE_STEP = 0.05
+
+-- the "UI scale  -  100%  +" row: one step through Surface.SetScale (clamped 0.80 .. 1.40)
+local function stepScale(dir)
+    local Sf = WS.Surface
+    if not (Sf and Sf.Scale and Sf.SetScale) then return end
+    Sf.SetScale(floor((Sf.Scale() + dir * SCALE_STEP) * 100 + 0.5) / 100)
+    S.RefreshPopover()
+end
 
 local function buildPopover()
     local pw = 252
-    local p = CreateFrame("Frame", nil, UIParent)
+    local p = CreateFrame("Frame", "TransitRouteSettings", UIParent)
     popover = p
     p:SetFrameStrata("FULLSCREEN_DIALOG")
     p:SetSize(pw, 300)
     p:EnableMouse(true)
     p:Hide()
     K.Panel(p)
+    K.Scale(p)
+    K.SpecialFrame("TransitRouteSettings")
+    -- an invisible full-screen catcher right under the popover: a click anywhere else dismisses it
+    local catcher = CreateFrame("Button", nil, UIParent)
+    catcher:SetFrameStrata("FULLSCREEN")
+    catcher:SetAllPoints(UIParent)
+    catcher:EnableMouse(true)
+    catcher:SetScript("OnClick", function() p:Hide() end)
+    catcher:Hide()
+    p.catcher = catcher
+    p:HookScript("OnShow", function() catcher:Show() end)
+    p:HookScript("OnHide", function() catcher:Hide() end)
     local y = -16
     local l = K.Text(p, SIZE.label, C.text2, "medium")
     l:SetPoint("TOPLEFT", p, "TOPLEFT", 16, y); l:SetText("Route")
@@ -696,13 +756,30 @@ local function buildPopover()
     p.stop:SetPoint("TOPLEFT", p, "TOPLEFT", 16, y)
     p.stop:SetWidth(pw - 32)
     p.baseY = y
+    -- UI scale stepper along the bottom (not a Nav.SETTINGS switch, so not in p.toggles)
+    local row = CreateFrame("Frame", nil, p)
+    row:SetSize(pw - 32, 24)
+    row:SetPoint("BOTTOMLEFT", p, "BOTTOMLEFT", 16, 14)
+    local lab = K.Text(row, SIZE.body, C.text, "regular")
+    lab:SetPoint("LEFT", row, "LEFT", 0, 0); lab:SetText("UI scale")
+    local plus = K.Button(row, nil, "ghost", { icon = "plus", height = 24, onClick = function() stepScale(1) end })
+    plus:SetWidth(24); plus:SetPoint("RIGHT", row, "RIGHT", 0, 0)
+    local val = K.Text(row, SIZE.small, C.text2, "medium", { justify = "CENTER", width = 44 })
+    val:SetPoint("RIGHT", plus, "LEFT", -2, 0)
+    local minus = K.Button(row, nil, "ghost", { icon = "minus", height = 24, onClick = function() stepScale(-1) end })
+    minus:SetWidth(24); minus:SetPoint("RIGHT", val, "LEFT", -2, 0)
+    p.scaleRow, p.scaleVal, p.scaleMinus, p.scalePlus = row, val, minus, plus
 end
 function S.RefreshPopover()
     if not popover then return end
     for _, t in ipairs(popover.toggles) do t.Refresh() end
     local active = Nav.Trip() ~= nil
     popover.stop:SetShown(active)
-    popover:SetHeight(-(popover.baseY - (active and 32 + 16 or 0)) + 8)
+    popover:SetHeight(-popover.baseY + (active and 80 or 40))
+    local sc = WS.Surface and WS.Surface.Scale and WS.Surface.Scale() or 1
+    popover.scaleVal:SetText(floor(sc * 100 + 0.5) .. "%")
+    showEnabled(popover.scaleMinus, sc > 0.80 + 1e-6, 0.35)
+    showEnabled(popover.scalePlus, sc < 1.40 - 1e-6, 0.35)
 end
 function S.Popover() return popover end      -- the settings popover (tests)
 -- the popover switch for a Nav.SETTINGS key (or "phone"); builds the popover if needed (tests)
@@ -717,6 +794,7 @@ function S.ToggleSettings()
     popover:SetPoint("BOTTOMRIGHT", surf:View().settingsBtn, "TOPRIGHT", 0, 8)
     S.RefreshPopover()
     K.FadeIn(popover)
+    if popover.catcher then popover.catcher:Show() end
 end
 
 -------------------------------------------------------------------------------
@@ -731,7 +809,10 @@ local function floatingAnchor()
     if not frame or v.host then return nil end
     local okL, l = pcall(frame.GetLeft, frame)
     local okT, t = pcall(frame.GetTop, frame)
-    if okL and okT and WS.Num(l) and WS.Num(t) then return { x = l, y = t - (UIParent:GetHeight() or 768) } end
+    local okS, fs = pcall(frame.GetScale, frame)      -- GetLeft / GetTop are in the frame's own (scaled) units
+    fs = okS and WS.Num(fs) or 1
+    if fs <= 0 then fs = 1 end
+    if okL and okT and WS.Num(l) and WS.Num(t) then return { x = l, y = t - (UIParent:GetHeight() or 768) / fs } end
     return nil
 end
 
@@ -762,6 +843,7 @@ function View:buildFloating()
     frame:SetSize(W, 300)
     frame:EnableMouse(true)
     frame:Hide()
+    K.Scale(frame)            -- TransitDB.ui.scale, before K.Place so saved offsets clamp in scaled units
     K.Panel(frame)
     if type(UISpecialFrames) == "table" then table.insert(UISpecialFrames, "TransitRouteSheet") end
     K.Draggable(frame, "sheet")
@@ -782,13 +864,90 @@ function View:buildFloating()
     self.frame, self.scrollFrame, self.scrollChild, self.body = frame, sf, child, child
 end
 
+-- a borderless icon button of the desktop header (tooltip tip, or tip() for a live one)
+local function headerButton(frame, icon, onClick, tip)
+    local b = K.Button(frame, nil, "ghost", { icon = icon, height = 24, onClick = onClick })
+    b:SetWidth(24)
+    b.fill:SetAlpha(0)
+    b:HookScript("OnEnter", function(self)
+        local t = type(tip) == "function" and tip() or tip
+        if t then showTip(self, { t }) end
+    end)
+    b:HookScript("OnLeave", tipHide)
+    return b
+end
+
+-- tone a header button: teal while "on" (a soft teal fill), else the quiet ghost look
+local function toneHeaderButton(b, on, color)
+    if on then
+        b.fill:SetAlpha(1); b.fill:SetVertexColor(C.teal[1], C.teal[2], C.teal[3], 0.18)
+        K.Tint(b.icon, C.teal, 1)
+    else
+        b.fill:SetAlpha(0)
+        local c = color or C.text2
+        K.Tint(b.icon, c, color and 1 or 0.85)
+    end
+end
+
+-- the entry the star pins: a single catalog place with a key (not a map click or a stop list)
+local function favoriteEntry(mv)
+    local e = mv and not mv.multi and not mv.demo and (mv.entry or mv.dest)
+    if type(e) == "table" and type(e.key) == "string" and not e.transient and not e.action then return e end
+    return nil
+end
+
+-- desktop header: < Search, ★ Favorite, Map preview (the phone has its own back / map chrome)
+function View:buildDesktopHeader(close)
+    local frame = self.frame
+    local back = headerButton(frame, "chevron-left", function()
+        if WS.Palette and WS.Palette.Open then WS.Palette.Open("") else S.Close() end
+    end, "Back to search")
+    back.fill:SetAlpha(0)
+    back:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, -14)
+    local map = headerButton(frame, "map", function()
+        local PM = WS.PhoneMap
+        if PM and PM.Toggle then PM.Toggle({ floating = true }) end
+        self:paintHeader(M.View())
+        M.SyncPreview(surf:IsShown())
+    end, "Preview route on Map")
+    map:SetPoint("RIGHT", close, "LEFT", -4, 0)
+    local star = headerButton(frame, "star", function()
+        local e = favoriteEntry(M.View())
+        if e then Cat.ToggleFavorite(e); self:paintHeader(M.View()) end
+    end, function()
+        local e = favoriteEntry(M.View())
+        return (e and Cat.IsFavorite(e.key)) and "Remove from Favorites" or "Pin to Favorites"
+    end)
+    star:SetPoint("RIGHT", map, "LEFT", -4, 0)
+    self.backBtn, self.mapBtn, self.starBtn = back, map, star
+end
+
+-- the star (filled amber when pinned; hidden without a pinnable place) and the Map button (teal while the map is up)
+function View:paintHeader(mv)
+    if not self.starBtn then return end
+    local e = favoriteEntry(mv)
+    local fav = e and Cat.IsFavorite(e.key) or false
+    self.starBtn:SetShown(e ~= nil)
+    if fav ~= self.starFav then
+        self.starFav = fav
+        K.SetIcon(self.starBtn.icon, fav and "star-fill" or "star")
+        toneHeaderButton(self.starBtn, false, fav and C.amber or nil)
+    end
+    local PM = WS.PhoneMap
+    local up = (PM and PM.IsShown and PM.IsShown()) and true or false
+    if up ~= self.mapUp then
+        self.mapUp = up
+        toneHeaderButton(self.mapBtn, up)
+    end
+end
+
 function View:buildHeader()
     local frame, host = self.frame, self.host
     self.headline = K.Text(frame, SIZE.headline, C.text, "medium")
-    self.headline:SetPoint("TOPLEFT", frame, "TOPLEFT", 20, -18)
+    self.headline:SetPoint("TOPLEFT", frame, "TOPLEFT", host and 20 or 44, -18)
     self.subtitle = K.Text(frame, SIZE.small, C.text2, "regular")
     self.subtitle:SetPoint("BOTTOMLEFT", self.headline, "BOTTOMRIGHT", 8, 3)
-    self.subtitle:SetWidth(self.W - (host and 130 or 150))
+    self.subtitle:SetWidth(host and (self.W - 130) or (self.W - 236))
     local close = K.Button(frame, nil, "ghost", { icon = host and "chevron-down" or "close", height = 24, onClick = function()
         local h = self.host
         if not h then S.Close() elseif h.onBack then h.onBack() end
@@ -796,6 +955,7 @@ function View:buildHeader()
     close:SetWidth(24)
     close.fill:SetAlpha(0)
     close:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -14, -14)
+    if not host then self:buildDesktopHeader(close) end
     self.status = K.Text(self.body, SIZE.body, C.text2, "regular", { width = self.W - 40, wrap = true })
 end
 
@@ -878,17 +1038,30 @@ function View:buildFooter()
 end
 
 -- a quarter-second poll while shown: keep up with the trip, repaint the live badges
+local function tick(self)
+    if M.Poll() then return end
+    local t = State.Now()
+    for _, s in ipairs(self.stops) do
+        if s.place:IsShown() and s.__leg then paintBadge(s, s.__leg, t) end
+    end
+    if not self.host then self:paintHeader(M.View()) end
+end
+
 function View:watch()
     local acc = 0
-    self.frame:SetScript("OnHide", function() if popover then popover:Hide() end end)
-    self.frame:SetScript("OnUpdate", function(_, dt)
+    self.frame:SetScript("OnHide", function()
+        if popover then popover:Hide() end
+        if not self.host then M.SyncPreview(false) end      -- the closed sheet leaves nothing on the maps
+    end)
+    self.frame:SetScript("OnUpdate", function(frame, dt)
+        if not frame:IsShown() then return end
         acc = acc + (dt or 0)
         if acc < 0.25 or not M.View() or surf.cur ~= self then return end
         acc = 0
-        if M.Poll() then return end
-        local t = State.Now()
-        for _, s in ipairs(self.stops) do
-            if s.place:IsShown() and s.__leg then paintBadge(s, s.__leg, t) end
+        local ok, err = pcall(tick, self)
+        if not ok then
+            WS.failures = WS.failures or {}
+            if not WS.failures["RouteSheet OnUpdate"] then WS.failures["RouteSheet OnUpdate"] = tostring(err) end
         end
     end)
 end
@@ -925,13 +1098,15 @@ show = function(at)
         v:render()
     end
     if host and host.onShow then host.onShow() end
+    if not host then M.SyncPreview(true) end
     M.RecoverDroppedJob()
 end
 
 function S.IsShown() return surf:IsShown() end
 function S.Close()
-    local f = surf:View().frame
-    if f then K.FadeOut(f) end
+    local v = surf:View()
+    if v.frame then K.FadeOut(v.frame) end
+    if not v.host then M.SyncPreview(false) end      -- (the frame's OnHide does the same once the fade ends)
 end
 
 M.Bind({
@@ -944,7 +1119,9 @@ M.OnChanged(function(reason)
         if popover and popover:IsShown() then S.RefreshPopover() end
         return
     end
-    surf:View():render()
+    local v = surf:View()
+    v:render()
+    M.SyncPreview(not v.host and surf:IsShown())      -- the selected itinerary, live on the maps before Start
 end)
 
 S.PlanTo = M.PlanTo

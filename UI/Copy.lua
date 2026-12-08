@@ -87,7 +87,14 @@ local function uniqueTown(its, i)
         end
     end
 end
--- chip labels: the distinguishing leg + total ("Zeppelin · 10:56", "Via Grom'gol · 14:27")
+-- the first hearthstone / teleport leg of an itinerary, wherever it stands (not only the first vehicle)
+local function cooldownLeg(it)
+    for _, l in ipairs(it.legs) do if l.mode == "hearth" or l.mode == "teleport" then return l end end
+end
+Copy.CooldownLeg = cooldownLeg
+
+-- chip labels: the distinguishing leg + total ("Zeppelin · 10:56", "Via Grom'gol · 14:27");
+-- a hearthstone / teleport after another vehicle is named too ("Boat + Hearthstone · 12:01")
 function Copy.ChipLabels(its)
     local out = {}
     for i, it in ipairs(its) do
@@ -104,10 +111,101 @@ function Copy.ChipLabels(its)
             local unique = true
             for j, o in ipairs(its) do local g = j ~= i and firstVehicle(o); if g and g.mode == f.mode then unique = false end end
             if unique then label = MODE[f.mode] or f.mode else label = uniqueTown(its, i) end
+            local cd = cooldownLeg(it)
+            if cd and cd ~= f then label = label .. " + " .. (MODE[cd.mode] or cd.mode) end
         end
         out[i] = (label or ("Option " .. i)) .. " · " .. K.Dur(it.seconds)
     end
     return out
+end
+
+-- copper -> "4s 50c" (the client's coin string when it has one)
+function Copy.Money(copper)
+    copper = floor((tonumber(copper) or 0) + 0.5)
+    if type(GetCoinTextureString) == "function" then
+        local ok, s = pcall(GetCoinTextureString, copper)
+        if ok and type(s) == "string" and s ~= "" then return s end
+    end
+    local g, sv, c = floor(copper / 10000), floor(copper / 100) % 100, copper % 100
+    local parts = {}
+    if g > 0 then parts[#parts + 1] = g .. "g" end
+    if sv > 0 then parts[#parts + 1] = sv .. "s" end
+    if c > 0 or #parts == 0 then parts[#parts + 1] = c .. "c" end
+    return table.concat(parts, " ")
+end
+
+local function spellName(l)
+    local id = tonumber(l.spell)
+    if id and C_Spell and C_Spell.GetSpellName then
+        local ok, n = pcall(C_Spell.GetSpellName, id)
+        if ok and type(n) == "string" and n ~= "" then return n end
+    end
+    return nil
+end
+
+-- the numbers behind alternative i of its (chip tooltips) -> { seconds, slower, walk, dockWait, cost, uses }
+function Copy.AltStats(its, i)
+    local it = its[i]
+    if not it then return nil end
+    local fastest = it.seconds or 0
+    for _, o in ipairs(its) do if (o.seconds or 0) < fastest then fastest = o.seconds end end
+    local st = { seconds = it.seconds or 0, slower = math.max(0, (it.seconds or 0) - fastest), walk = 0, dockWait = 0, cost = 0 }
+    for _, l in ipairs(it.legs) do
+        if GROUND[l.mode] then st.walk = st.walk + (l.yards or 0)
+        elseif TRANSPORT[l.mode] then st.dockWait = st.dockWait + (l.wait or 0)
+        elseif l.mode == "fly" then st.cost = st.cost + (tonumber(l.cost) or 0) end
+    end
+    local cd = cooldownLeg(it)
+    if cd then st.uses = (cd.mode == "hearth") and "Hearthstone" or (spellName(cd) or Copy.LegText(cd)) end
+    return st
+end
+
+-- alternative chip tooltip lines (frame-free; the sheet adds them to GameTooltip)
+function Copy.AltTip(its, i)
+    local st = Copy.AltStats(its, i)
+    if not st then return nil end
+    local lines = { "Total " .. K.Dur(st.seconds), (st.slower < 1) and "Fastest" or ("+" .. K.Dur(st.slower) .. " slower") }
+    if st.walk >= 1 then lines[#lines + 1] = yd(st.walk) .. " yd walk" end
+    if st.dockWait >= 1 then lines[#lines + 1] = K.Dur(st.dockWait) .. " dock wait" end
+    if st.cost > 0 then lines[#lines + 1] = Copy.Money(st.cost) .. " flight cost" end
+    if st.uses then lines[#lines + 1] = "Uses " .. st.uses end
+    return lines
+end
+
+-- timeline leg tooltip lines (frame-free): title first, then what the one-line row leaves out
+function Copy.LegTip(l, t)
+    if not l then return nil end
+    local lines = { Copy.LegText(l) }
+    local m = l.mode
+    if m == "fly" then
+        if l.via and #l.via > 0 then lines[#lines + 1] = "Via " .. table.concat(l.via, ", ") end
+        local hops = (l.via and #l.via or 0) + 1
+        lines[#lines + 1] = hops .. (hops == 1 and " hop" or " hops")
+        if (tonumber(l.cost) or 0) > 0 then lines[#lines + 1] = "Cost " .. Copy.Money(l.cost) end
+        lines[#lines + 1] = l.learned and "Duration learned from your flights" or (l.estimatedTime and "Duration estimated" or "Duration from game data")
+        if l.splitFlight and l.splitRebookAt then
+            lines[#lines + 1] = "Land & re-book at " .. (string.match(l.splitRebookAt, "^[^,]+") or l.splitRebookAt) .. " to save " .. K.Dur(l.savedSeconds or 0)
+        end
+    elseif TRANSPORT[m] then
+        if l.vessel then lines[#lines + 1] = tostring(l.vessel) end
+        lines[#lines + 1] = town(l.from) .. " to " .. town(l.to)
+        local w = l.wait or 0
+        if w >= 1 then lines[#lines + 1] = "Wait " .. K.Dur(w) .. (l.estimatedWait and " estimated" or " live synced") end
+        if l.tight then lines[#lines + 1] = "Tight boarding" .. (l.margin and (" · " .. floor(l.margin + 0.5) .. "s to spare") or "") end
+    elseif GROUND[m] then
+        lines[#lines + 1] = yd(l.yards) .. " yd on foot" .. ((m == "ride") and " (mounted)" or "")
+        if l.how == "terrain" then lines[#lines + 1] = "Terrain-true path"
+        elseif l.how == "nonet" then lines[#lines + 1] = "Straight-line estimate" end
+        local st = Nav and Nav.Settings and Nav.Settings() or {}
+        lines[#lines + 1] = (st.preferRoads ~= false and "Roads preferred" or "Roads not preferred") .. " · " .. (st.allowDropShortcuts ~= false and "safe drops on" or "safe drops off")
+    elseif m == "hearth" or m == "teleport" then
+        if (l.wait or 0) > 0.5 and t then
+            local left = l.depart + l.wait - t
+            if left > 0 then lines[#lines + 1] = "Ready in " .. K.Dur(left) end
+        end
+        lines[#lines + 1] = "Uses " .. ((m == "hearth") and "Hearthstone" or (spellName(l) or Copy.LegText(l)))
+    end
+    return lines
 end
 
 -- the trip at time t in three lines -> { label, title, text } (phone widget, alerts), or nil without a plan

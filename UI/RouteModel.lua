@@ -807,6 +807,42 @@ function M.Follow()
 end
 
 -------------------------------------------------------------------------------
+--  Map preview: the itinerary on screen, drawn on the maps before Start
+-------------------------------------------------------------------------------
+local preview            -- the preview table this model handed to WS.PhoneMap (nil: none of ours)
+
+-- the preview of the view as it stands (nil while planning, failed, demo or already followed)
+local function previewOf(v)
+    if not v or v.demo or v.loading or v.suggestLoading or v.err or activeTrip() then return nil end
+    if v.multi then
+        local mp = v.multiPlan
+        if not (v.stops and #v.stops >= 2 and mp and mp.complete and mp.legs and #mp.legs == #v.stops) then return nil end
+        return { dest = v.stops[#v.stops], stops = v.stops, multi = mp, which = 1 }
+    end
+    if not (v.res and v.res.best) then return nil end
+    return { dest = v.dest or v.entry, res = v.res, which = v.sel or 1 }
+end
+
+local function samePreview(a, b)
+    return a and b and a.res == b.res and a.which == b.which and a.multi == b.multi and a.stops == b.stops and a.dest == b.dest
+end
+
+-- show (true) or clear (false) the shown itinerary on the maps; only ever clears what it drew
+function M.SyncPreview(on)
+    local PM = WS.PhoneMap
+    if not (PM and PM.Preview) then preview = nil; return end
+    local want = on and previewOf(view) or nil
+    if want then
+        if samePreview(preview, want) then return end
+        preview = want
+        PM.Preview(want)
+    elseif preview then
+        preview = nil
+        PM.Preview(nil)
+    end
+end
+
+-------------------------------------------------------------------------------
 --  Keeping up with the trip
 -------------------------------------------------------------------------------
 local function wantsReplan(v)
@@ -985,7 +1021,10 @@ local function onNav(ev, trip)
         recoverDroppedJob()
     end
     syncClaim()
-    if ev == "start" then changed("start") end
+    if ev == "start" then
+        preview = nil           -- the maps drop their preview on Start: nothing of ours left to clear
+        changed("start")
+    end
 end
 
 -- listen to the trip (once; the sheet calls this when it is first built)
