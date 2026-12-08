@@ -24,6 +24,7 @@ local makeGround = WS.Ground.Make
 
 local floor, sqrt, fmod, huge = math.floor, math.sqrt, math.fmod, math.huge
 
+R.LONG_WAIT = 45             -- s: a transport wait longer than this earns an alternative without that route
 R.DEFAULT_PARAMS = {
     fmInteract = 8, flightStop = 0, mountUp = 3, mountUpMinYards = 60, loading = 8,
     hearthCast = 10, teleportCast = 10, detour = 1.3, attachHubs = 15, flightSplitMinSave = 20, rebookWalkYards = 1200,
@@ -97,18 +98,26 @@ end
 --  Transports
 -------------------------------------------------------------------------------
 -- Next departure of `route` from its dock i (1-based) at time t.
-function R.NextDeparture(route, i, t, epochs)
+--   epochs[key] = { e, acc, buffer? }: calibrated loop start, its uncertainty and the gangplank buffer (s) -
+--   the boat is only caught when it leaves at least acc + buffer seconds after you arrive. `buffer` also comes
+--   as the 5th argument (ctx.boardingBuffer for the search); the epoch's own value wins; absent = 0.
+--   -> { dep, docked?, tight?, margin?, missed?, estimatedWait? }
+--     missed: the departure inside the margin is given up and the NEXT cycle is taken (margin = the seconds it left after you)
+--     tight:  a calibrated departure is caught, but with little to spare (wait < max(15, acc + 10))
+function R.NextDeparture(route, i, t, epochs, buffer)
     local P, d = route.period, route.docks[i]
     local ep = epochs and (epochs[route.key] or (route.twin and epochs[route.twin]))
     local e = ep and ep.e
     if type(e) ~= "number" or e ~= e or e == huge or e == -huge then return { dep = t + P / 2, estimatedWait = true } end
     local acc = ep.acc or 0
+    local buf = ep.buffer or buffer or 0
     local c = mod(t - e, P)
     local dep0 = t + mod(d.depart - c, P)
     local docked
     if d.depart >= d.arrive then docked = (c >= d.arrive and c <= d.depart) else docked = (c >= d.arrive or c <= d.depart) end
     local margin = dep0 - t
-    if margin < acc then return { dep = dep0 + P, tight = true, margin = margin } end
+    if margin < acc + buf then return { dep = dep0 + P, missed = true, margin = margin } end
+    if margin < math.max(15, acc + 10) then return { dep = dep0, docked = docked or nil, tight = true, margin = margin } end
     return { dep = dep0, docked = docked or nil }
 end
 function R.RideSeconds(route, i, j)
@@ -127,15 +136,29 @@ local function hopWeight(f, P)
     if a and b then return hyp(a.x, a.y, b.x, b.y) end
     return 0
 end
+-- A learned time (flightTimes) replaces the DB2 one only when it is believable: a corrupted outlier
+-- (< 0.35 x or > 3 x the DB2 seconds) is ignored.
+local LEARN_LO, LEARN_HI = 0.35, 3.0
+local function believable(v, db2)
+    return type(v) == "number" and (not (db2 > 0) or (v >= LEARN_LO * db2 and v <= LEARN_HI * db2))
+end
 local function chainSeconds(hops, params, flightTimes)
+    local n = #hops
+    local db2 = 0
+    for i = 1, n do
+        db2 = db2 + hops[i].seconds
+        if i > 1 then db2 = db2 + params.flightStop end
+    end
+    -- no learned times at all (the common case): the DB2 sum, no key strings built
+    if not flightTimes or next(flightTimes) == nil then return db2 end
     local parts = { hops[1].from }
-    for i = 1, #hops do parts[#parts + 1] = hops[i].to end
+    for i = 1, n do parts[#parts + 1] = hops[i].to end
     local learned = flightTimes[table.concat(parts, ">")]
-    if type(learned) == "number" then return learned end
+    if believable(learned, db2) then return learned end
     local s = 0
-    for i = 1, #hops do
+    for i = 1, n do
         local v = flightTimes[hops[i].from .. ">" .. hops[i].to]
-        s = s + (type(v) == "number" and v or hops[i].seconds)
+        s = s + (believable(v, hops[i].seconds) and v or hops[i].seconds)
         if i > 1 then s = s + params.flightStop end
     end
     return s
@@ -253,6 +276,7 @@ local function search(graph, ctx, params, bans)
     if not side then error("faction must be Alliance or Horde, got " .. tostring(ctx.faction)) end
     local cls = ctx.class and string.upper(tostring(ctx.class)) or nil
     local ground = makeGround(graph, params)
+    local yardsFast = ground.yardsFast
     local sp = ctx.speeds or {}
     local run = truthy(sp.form) or truthy(sp.run) or 7.0
     local mountSpeed = truthy(sp.mounted)
@@ -267,6 +291,12 @@ local function search(graph, ctx, params, bans)
     local banMode = (bans and bans.modes) or {}
     local banKey = (bans and bans.keys) or {}
     local epochs = ctx.epochs or {}
+    -- gangplank buffer (s): a number for every transport, or { boat = 5, zeppelin = 5, tram = 2 }; absent = 0
+    local bb = ctx.boardingBuffer
+    local function boardBuf(kind)
+        if type(bb) == "table" then return tonumber(bb[kind]) or 0 end
+        return tonumber(bb) or 0
+    end
     local hubById = P.hubById
 
     local function usable(h) return h ~= nil and fac(h.faction, side) and (not h.class or h.class == cls) end
@@ -304,8 +334,8 @@ local function search(graph, ctx, params, bans)
     -- g.yards weighs the search (time-equivalent over terrain); g.physical is what legs show.
     local toDest, toDestPhys = {}, {}
     for _, h in ipairs(nearestHubs(dest, active)) do
-        local g = ground.yards(side, h, dest)
-        if g then toDest[h.id] = g.yards; toDestPhys[h.id] = g.physical end
+        local gy, gp = yardsFast(side, h, dest)
+        if gy then toDest[h.id] = gy; toDestPhys[h.id] = gp end
     end
     -- start, hearth and teleport landings
     local attachCache = {}
@@ -315,11 +345,11 @@ local function search(graph, ctx, params, bans)
         local p = pos[st]
         a = {}
         for _, h in ipairs(nearestHubs(p, active)) do
-            local g = ground.yards(side, p, h)
-            if g then a[#a + 1] = { to = h.id, yards = g.yards, phys = g.physical } end
+            local gy, gp = yardsFast(side, p, h)
+            if gy then a[#a + 1] = { to = h.id, yards = gy, phys = gp } end
         end
-        local gd = ground.yards(side, p, dest)
-        if gd then a[#a + 1] = { to = "D", yards = gd.yards, phys = gd.physical } end
+        local dy, dp = yardsFast(side, p, dest)
+        if dy then a[#a + 1] = { to = "D", yards = dy, phys = dp } end
         attachCache[st] = a
         return a
     end
@@ -331,8 +361,8 @@ local function search(graph, ctx, params, bans)
             l = {}
             for _, o in ipairs(P.hubsByMap[h.map] or {}) do
                 if o ~= h and usable(o) then
-                    local g = ground.yards(side, h, o)
-                    if g then l[#l + 1] = { to = o.id, yards = g.yards, phys = g.physical } end
+                    local gy, gp = yardsFast(side, h, o)
+                    if gy then l[#l + 1] = { to = o.id, yards = gy, phys = gp } end
                 end
             end
             noNetCache[h.id] = l
@@ -380,6 +410,10 @@ local function search(graph, ctx, params, bans)
         local k = string.sub(from, 1, 1)
         local nofly = noSplit and (k == "f" or k == "v") and yards <= params.rebookWalkYards
         local target = (to == "D") and "D" or ((nofly and (useMount and "v:" or "f:") or (useMount and "w:" or "g:")) .. to)
+        -- the leg table is built only for an edge that improves its target (most do not)
+        if closed[target] then return end
+        local cur = dist[target]
+        if cur ~= nil and cur <= arr + 1e-9 then return end
         relax(from, target, arr, { mode = useMount and "ride" or "walk", from = fromPos, to = toPos, depart = t, arrive = arr, yards = phys or yards })
     end
 
@@ -413,9 +447,14 @@ local function search(graph, ctx, params, bans)
                     -- flights: one click = Blizzard's route to any known destination; landing ends the flight
                     if kind ~= "f" and kind ~= "v" and fpOk(h) and not banMode.fly and not banKey["fly@" .. hid] then
                         for _, c in ipairs(clicks(hid)) do
-                            local to = hubById[c.to]
                             local arr = t + params.fmInteract + c.seconds
-                            relax(st, (noSplit and "f:" or "g:") .. c.to, arr, { mode = "fly", from = h, to = to, depart = t, arrive = arr, click = c, key = "fly@" .. hid })
+                            local target = (noSplit and "f:" or "g:") .. c.to
+                            if not closed[target] then
+                                local cur = dist[target]
+                                if cur == nil or cur > arr + 1e-9 then
+                                    relax(st, target, arr, { mode = "fly", from = h, to = hubById[c.to], depart = t, arrive = arr, click = c, key = "fly@" .. hid })
+                                end
+                            end
                         end
                     end
                     -- boats, zeppelins, trams
@@ -423,16 +462,22 @@ local function search(graph, ctx, params, bans)
                         local r = P.routeByKey[h.route]
                         if routeOk(r) then
                             local i = h.dock
-                            local nd = R.NextDeparture(r, i, t, epochs)
+                            local nd = R.NextDeparture(r, i, t, epochs, boardBuf(r.kind))
                             for j = 1, #r.docks do
                                 if j ~= i then
                                     local to = hubById[r.docks[j].hub]
                                     local arr = nd.dep + R.RideSeconds(r, i, j)
-                                    local leg = { mode = r.kind, from = h, to = to, depart = t, arrive = arr, wait = nd.dep - t, route = r.key, vessel = r.vessel, key = "route@" .. r.key }
-                                    if nd.tight then leg.tight = true; leg.margin = nd.margin end
-                                    if nd.estimatedWait then leg.estimatedWait = true end
-                                    if nd.docked then leg.docked = true end
-                                    relax(st, "g:" .. to.id, arr, leg)
+                                    local target = "g:" .. to.id
+                                    if not closed[target] then
+                                        local cur = dist[target]
+                                        if cur == nil or cur > arr + 1e-9 then
+                                            local leg = { mode = r.kind, from = h, to = to, depart = t, arrive = arr, wait = nd.dep - t, route = r.key, vessel = r.vessel, key = "route@" .. r.key }
+                                            if nd.tight then leg.tight = true; leg.margin = nd.margin end
+                                            if nd.estimatedWait then leg.estimatedWait = true end
+                                            if nd.docked then leg.docked = true end
+                                            relax(st, target, arr, leg)
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -444,7 +489,13 @@ local function search(graph, ctx, params, bans)
                                 local to = hubById[pt.to]
                                 if usable(to) then
                                     local arr = t + pt.seconds + ((to.map ~= h.map) and params.loading or 0)
-                                    relax(st, "g:" .. to.id, arr, { mode = "portal", from = h, to = to, depart = t, arrive = arr, key = "portal@" .. pt.from })
+                                    local target = "g:" .. to.id
+                                    if not closed[target] then
+                                        local cur = dist[target]
+                                        if cur == nil or cur > arr + 1e-9 then
+                                            relax(st, target, arr, { mode = "portal", from = h, to = to, depart = t, arrive = arr, key = "portal@" .. pt.from })
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -455,7 +506,12 @@ local function search(graph, ctx, params, bans)
                     local hp = pos["X:H"]
                     local leave = math.max(t, hearth.readyAt or 0)
                     local arr = leave + params.hearthCast + ((hp.map ~= p.map) and params.loading or 0)
-                    relax(st, "X:H", arr, { mode = "hearth", from = p, to = hp, depart = t, arrive = arr, wait = leave - t, key = "hearth" })
+                    if not closed["X:H"] then
+                        local cur = dist["X:H"]
+                        if cur == nil or cur > arr + 1e-9 then
+                            relax(st, "X:H", arr, { mode = "hearth", from = p, to = hp, depart = t, arrive = arr, wait = leave - t, key = "hearth" })
+                        end
+                    end
                 end
                 for _, e in ipairs(tps) do
                     local tpos = pos[e.st]
@@ -463,7 +519,12 @@ local function search(graph, ctx, params, bans)
                     local cast = params.teleportCast
                     if cast == nil then cast = e.tp.cast end
                     local arr = leave + cast + ((tpos.map ~= p.map) and params.loading or 0)
-                    relax(st, e.st, arr, { mode = "teleport", from = p, to = tpos, depart = t, arrive = arr, wait = leave - t, spell = e.tp.spell, key = "teleport@" .. e.tp.spell })
+                    if not closed[e.st] then
+                        local cur = dist[e.st]
+                        if cur == nil or cur > arr + 1e-9 then
+                            relax(st, e.st, arr, { mode = "teleport", from = p, to = tpos, depart = t, arrive = arr, wait = leave - t, spell = e.tp.spell, key = "teleport@" .. e.tp.spell })
+                        end
+                    end
                 end
             end
         end
@@ -546,6 +607,18 @@ function R.ModeSeq(legs)
     end
     return table.concat(s, ">")
 end
+-- What makes an alternative a different itinerary: the mode sequence plus the transport routes ridden
+-- ("walk>boat>walk|SW_AU": the Stormwind and the Menethil boat are two choices, two walk>boat>walk are not).
+local function altKey(legs)
+    local k = R.ModeSeq(legs)
+    local routes
+    for _, l in ipairs(legs) do
+        if l.route then routes = routes and (routes .. "," .. l.route) or l.route end
+    end
+    if routes then k = k .. "|" .. routes end
+    return k
+end
+R.AltKey = altKey
 
 -------------------------------------------------------------------------------
 --  Plan: best itinerary and up to 2 alternatives with other mode sequences
@@ -660,14 +733,23 @@ function R.Plan(graph, ctx)
     local alternatives = {}
     if ctx.noAlternatives then return { best = best, alternatives = alternatives } end
     if directAlt then alternatives[1] = directAlt end
-    local seen = { [R.ModeSeq(best.legs)] = true }
+    local seen = { [altKey(best.legs)] = true }
     local nonGround = {}
     for _, l in ipairs(best.legs) do if IS_NON_GROUND[l.mode] then nonGround[#nonGround + 1] = l end end
     local cands = {}
     if #nonGround > 0 then
         local first = nonGround[1]
+        -- a calibrated transport the player would wait a long time for: first the trip without that very route
+        -- (another harbor, a flight, a portal), so a 4 minute wait at a pier always has a rival
+        local banned = {}
+        for _, l in ipairs(nonGround) do
+            if l.route and l._key and (l.wait or 0) > R.LONG_WAIT and not l.estimatedWait and not banned[l._key] then
+                banned[l._key] = true
+                cands[#cands + 1] = { modes = {}, keys = { l._key } }
+            end
+        end
         cands[#cands + 1] = { modes = { first.mode }, keys = {} }
-        if first._key then cands[#cands + 1] = { modes = {}, keys = { first._key } } end
+        if first._key and not banned[first._key] then cands[#cands + 1] = { modes = {}, keys = { first._key } } end
         for i = 2, #nonGround do
             if nonGround[i].mode ~= first.mode then cands[#cands + 1] = { modes = { nonGround[i].mode }, keys = {} } end
         end
@@ -682,7 +764,7 @@ function R.Plan(graph, ctx)
         local alt = search(graph, ctx, params, mergeBans(ctx.bans, b.modes, b.keys))
         if alt then
             if ctx.allowSplitFlights ~= false then tagSplits(alt, params, splitRuns(alt, params)) end
-            local k = R.ModeSeq(alt.legs)
+            local k = altKey(alt.legs)
             if not seen[k] then
                 seen[k] = true
                 local banned = {}

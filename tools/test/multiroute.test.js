@@ -1630,7 +1630,7 @@ test('validatePlanInputs rejects malformed baseCtx.origin missing map/x/y via cb
       s.assertNoLuaErrors();
     });
 
-    test('T2-F2-05: Tight transport connection across leg boundary (margin < acc)', () => {
+    test('T2-F2-05: Margin < acc across a leg boundary gives the departure up: next cycle, not flagged tight', () => {
       s.assertExists('Transit.MultiRoute.Chain', 'M1 MultiRoute.Chain required');
       s.reset({ faction: 'Horde', pos: { map: 1, x: 1350, y: -4650 }, knownTaxi: 'all', epochs: 'clear' });
       const dockOG = { key: 'dk:OG_UC:1', name: 'OG Dock', map: 1, x: 1319.9, y: -4647.2 };
@@ -1651,8 +1651,35 @@ test('validatePlanInputs rejects malformed baseCtx.origin missing map/x/y via cb
         end
         return { tight = tight, wait = wait }
       end)()`);
-      assert.equal(out.tight, true, 'tight flag set when margin < acc');
+      assert.equal(out.tight, false, 'a whole-period wait is not a tight connection (the flag marks close catches)');
       assert.ok(out.wait > 300, `waits for next zeppelin (~358s), got ${out.wait}`);
+      s.assertNoLuaErrors();
+    });
+
+
+    test('T2-F2-05b: A close catch across a leg boundary (acc <= margin < max(15, acc + 10)) is flagged tight', () => {
+      s.assertExists('Transit.MultiRoute.Chain', 'M1 MultiRoute.Chain required');
+      s.reset({ faction: 'Horde', pos: { map: 1, x: 1350, y: -4650 }, knownTaxi: 'all', epochs: 'clear' });
+      const dockOG = { key: 'dk:OG_UC:1', name: 'OG Dock', map: 1, x: 1319.9, y: -4647.2 };
+      // First compute exact arrival at dockOG, then calibrate OG_UC so dep0 = arrive1 + 2 with acc = 5
+      const t0 = s.now();
+      const out = s.json(`(function()
+        local ctx0 = Transit.State.BuildCtx(${luaVal(dockOG)})
+        local pre = Transit.Router.Plan(TransitGraph, ctx0)
+        local arr1 = pre.best.arrive
+        -- OG_UC Dock 1 depart = 60; Leg 2 walks ~2.03s from (1319.9,-4647.2) to dock hub before boarding.
+        -- Set dep0 = arr1 + 10 so arrival at dock is ~8s before dep0 (>= acc = 5.0, < 15).
+        Transit.Clock.Calibrate("OG_UC", arr1 + 10 - 60, 5.0, "ride", nil, ${t0})
+        local ctx = Transit.State.BuildCtx(${luaVal(dockOG)})
+        local r = Transit.MultiRoute.Chain(TransitGraph, ctx, ${luaVal([dockOG, H.UC])})
+        local tight, wait = false, 0
+        for _, l in ipairs(r.legs[2].it.legs) do
+          if l.mode == "zeppelin" then tight = l.tight == true; wait = l.wait or 0 end
+        end
+        return { tight = tight, wait = wait }
+      end)()`);
+      assert.equal(out.tight, true, 'caught with ~8 s to spare: tight');
+      assert.ok(out.wait > 5 && out.wait < 15, `boards the calibrated departure, got ${out.wait}`);
       s.assertNoLuaErrors();
     });
 

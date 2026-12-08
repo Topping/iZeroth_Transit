@@ -2,7 +2,7 @@
 // ground.js - walking/riding distance between two points on one map, shared by build-data.js (hub matrix),
 // hub-matrix.js and router.js (origin/destination/hearth/teleport attachments). Core/Ground.lua mirrors it.
 //
-//   makeGround(regions, params) -> { region(side, p), regionOf(side, p), yards(side, a, b) }
+//   makeGround(regions, params) -> { region(side, p), regionOf(side, p), yards(side, a, b), yardsFast(side, a, b) }
 //
 // regions: graph.regions: [{id, map, x0, x1, y0, y1, faction?}] - places the ground cannot leave
 //          (Teldrassil top, Rut'theran Village, Sardor Isle for the Alliance), from tools/data/world-facts.json.
@@ -27,7 +27,8 @@ function makeGround(regions, params) {
     }
     return null;
   }
-  function regionKey(side, p) { const r = regionOf(side, p); return r ? 'r' + r.id : 'm' + p.map; }
+  // region id as a number: a baked region's id, else -1 - map ("the rest of the map"); only compared for equality
+  function regionKey(side, p) { const r = regionOf(side, p); return r ? r.id : -1 - p.map; }
   function yards(side, a, b) {
     if (a.map !== b.map) return null;
     const ra = regionOf(side, a), rb = regionOf(side, b);
@@ -41,7 +42,13 @@ function makeGround(regions, params) {
     }
     return { yards: straight * detour, how: 'nonet', straight };
   }
-  return { region: regionKey, regionOf, yards };
+  // Same rules as yards(), as [yards, physical] (null when there is no ground way): mirrors Core/Ground.lua
+  // yardsFast, which returns the two numbers without a table (physical = yards where no terrain cost is known).
+  function yardsFast(side, a, b) {
+    const g = yards(side, a, b);
+    return g ? [g.yards, g.physical !== undefined ? g.physical : g.yards] : null;
+  }
+  return { region: regionKey, regionOf, yards, yardsFast };
 }
 
 module.exports = { makeGround };

@@ -47,6 +47,7 @@ const DEFAULT_PARAMS = {
   flightSplitMinSave: 20, // s: a land-and-rebook split must beat the one-click flight by this much to be offered
   rebookWalkYards: 1200,  // yd: with re-booking suppressed, a walk this short from a landing still cannot board a flight
 };
+const LONG_WAIT = 45;    // s: a calibrated transport wait longer than this earns an alternative without that route
 
 const NON_GROUND = ['fly', 'boat', 'zeppelin', 'tram', 'portal', 'hearth', 'teleport'];
 
@@ -87,19 +88,26 @@ function prepare(graph) {
   return P;
 }
 
-// Next departure of `route` from its dock index i at time t. -> {dep, docked?, tight?, margin?, estimatedWait?}
-function nextDeparture(route, i, t, epochs) {
+// Next departure of `route` from its dock index i at time t. -> {dep, docked?, tight?, margin?, missed?, estimatedWait?}
+//   epochs[key] = { e, acc, buffer? }: calibrated loop start, its uncertainty and the gangplank buffer (s) - the boat is
+//   only caught when it leaves at least acc + buffer seconds after you arrive. `buffer` is also the 5th argument
+//   (ctx.boardingBuffer for the search); the epoch's own value wins; absent = 0.
+//   missed: the departure inside the margin is given up and the NEXT cycle is taken (margin = seconds it left after you)
+//   tight:  a calibrated departure is caught, but with little to spare (wait < max(15, acc + 10))
+function nextDeparture(route, i, t, epochs, buffer) {
   const P = route.period, d = route.docks[i];
   const ep = epochs && (epochs[route.key] || (route.twin && epochs[route.twin]));
   if (!ep || !Number.isFinite(ep.e)) return { dep: t + P / 2, estimatedWait: true };
   const acc = ep.acc || 0;
+  const buf = ep.buffer || buffer || 0;
   const c = mod(t - ep.e, P);                 // cycle position now
   const dep0 = t + mod(d.depart - c, P);      // first departure at or after t
   const docked = d.depart >= d.arrive ? (c >= d.arrive && c <= d.depart) : (c >= d.arrive || c <= d.depart);
   const margin = dep0 - t;
-  if (margin < acc) return { dep: dep0 + P, tight: true, margin };
+  if (margin < acc + buf) return { dep: dep0 + P, missed: true, margin };
   const out = { dep: dep0 };
   if (docked) out.docked = true;
+  if (margin < Math.max(15, acc + 10)) { out.tight = true; out.margin = margin; }
   return out;
 }
 // Seconds on board from dock i (leaving) to dock j (arriving).
@@ -118,14 +126,21 @@ function hopWeight(f, P) {
   const a = P.hubById.get(f.from), b = P.hubById.get(f.to);
   return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
 }
+// A learned time (flightTimes) replaces the DB2 one only when it is believable: a corrupted outlier
+// (< 0.35 x or > 3 x the DB2 seconds) is ignored (Core/Router.lua believable).
+const LEARN_LO = 0.35, LEARN_HI = 3.0;
+const believable = (v, db2) => Number.isFinite(v) && (!(db2 > 0) || (v >= LEARN_LO * db2 && v <= LEARN_HI * db2));
 function chainSeconds(hops, params, flightTimes) {
+  let db2 = 0;
+  for (let i = 0; i < hops.length; i++) { db2 += hops[i].seconds; if (i) db2 += params.flightStop; }
+  if (!flightTimes || Object.keys(flightTimes).length === 0) return db2;   // no learned times: the DB2 sum
   const key = hops.map((f, i) => (i ? '' : f.from + '>') + f.to).join('>');
   const learned = flightTimes[key];
-  if (Number.isFinite(learned)) return learned;
+  if (believable(learned, db2)) return learned;
   let s = 0;
   for (let i = 0; i < hops.length; i++) {
     const v = flightTimes[hops[i].from + '>' + hops[i].to];
-    s += Number.isFinite(v) ? v : hops[i].seconds;
+    s += believable(v, hops[i].seconds) ? v : hops[i].seconds;
     if (i) s += params.flightStop;
   }
   return s;
@@ -180,6 +195,9 @@ function search(graph, ctx, params, bans) {
   const banMode = (bans && bans.modes) || new Set();
   const banKey = (bans && bans.keys) || new Set();
   const epochs = ctx.epochs || {};
+  // gangplank buffer (s): a number for every transport, or { boat: 5, zeppelin: 5, tram: 2 }; absent = 0
+  const bb = ctx.boardingBuffer;
+  const boardBuf = kind => (bb !== null && typeof bb === 'object' ? Number(bb[kind]) : Number(bb)) || 0;
 
   const usable = h => (h.faction & side) !== 0 && (!h.class || h.class === cls);
   const fpOk = h => h && h.kind === 'fp' && usable(h) && (!known || known.has(h.taxiNode));
@@ -300,7 +318,7 @@ function search(graph, ctx, params, bans) {
         const r = P.routeByKey.get(h.route);
         if (routeOk(r)) {
           const i = h.dock - 1;
-          const nd = nextDeparture(r, i, t, epochs);
+          const nd = nextDeparture(r, i, t, epochs, boardBuf(r.kind));
           for (let j = 0; j < r.docks.length; j++) {
             if (j === i) continue;
             const to = P.hubById.get(r.docks[j].hub);
@@ -393,6 +411,13 @@ function modeSeq(legs) {
   return s.join('>');
 }
 
+// What makes an alternative a different itinerary: the mode sequence plus the transport routes ridden
+// ("walk>boat>walk|SW_AU": the Stormwind and the Menethil boat are two choices, two walk>boat>walk are not).
+function altKey(legs) {
+  const routes = legs.filter(l => l.route).map(l => l.route);
+  return modeSeq(legs) + (routes.length ? '|' + routes.join(',') : '');
+}
+
 // Runs of consecutive fly legs (land & re-book) with the time they save against the one-click flight.
 // -> [{ i, j, directSeconds, splitSeconds, saved }]  (only where the one-click route exists)
 function splitRuns(res, params) {
@@ -475,13 +500,19 @@ function plan(graph, a, b) {
   const alternatives = [];
   if (ctx.noAlternatives) return { best, alternatives };
   if (directAlt) alternatives.push(directAlt);
-  const seen = new Set([modeSeq(best.legs)]);
+  const seen = new Set([altKey(best.legs)]);
   const nonGround = best.legs.filter(l => NON_GROUND.includes(l.mode));
   const cands = [];
   if (nonGround.length) {
     const first = nonGround[0];
+    // a calibrated transport the player would wait a long time for: first the trip without that very route
+    // (another harbor, a flight, a portal), so a 4 minute wait at a pier always has a rival
+    const banned = new Set();
+    for (const l of nonGround) {
+      if (l.route && l._key && (l.wait || 0) > LONG_WAIT && !l.estimatedWait && !banned.has(l._key)) { banned.add(l._key); cands.push({ modes: [], keys: [l._key] }); }
+    }
     cands.push({ modes: [first.mode], keys: [] });
-    if (first._key) cands.push({ modes: [], keys: [first._key] });
+    if (first._key && !banned.has(first._key)) cands.push({ modes: [], keys: [first._key] });
     for (const l of nonGround.slice(1)) if (l.mode !== first.mode) cands.push({ modes: [l.mode], keys: [] });
     const allModes = Array.from(new Set(nonGround.map(l => l.mode)));
     if (allModes.length > 1) cands.push({ modes: allModes, keys: [] });
@@ -492,7 +523,7 @@ function plan(graph, a, b) {
     const alt = search(graph, ctx, params, mergeBans(base, c.modes, c.keys));
     if (!alt) continue;
     if (ctx.allowSplitFlights !== false) tagSplits(alt, params, splitRuns(alt, params));
-    const k = modeSeq(alt.legs);
+    const k = altKey(alt.legs);
     if (seen.has(k)) continue;
     seen.add(k);
     alt.banned = c.modes.concat(c.keys);
@@ -502,4 +533,4 @@ function plan(graph, a, b) {
   return { best, alternatives };
 }
 
-module.exports = { plan, mergeBans, DEFAULT_PARAMS, nextDeparture, rideSeconds, modeSeq, sideOf };
+module.exports = { plan, mergeBans, DEFAULT_PARAMS, LONG_WAIT, nextDeparture, rideSeconds, modeSeq, altKey, sideOf };
