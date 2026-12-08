@@ -2393,3 +2393,342 @@ describe('Tier 5 — Wave 2C: boarding detection, voyage survival, slash command
     a.assertNoLuaErrors();
   });
 });
+
+// Wave 5 / 5B - hostile input, combat, scale and GC regressions of the standalone desktop (every test also runs hosted: no iZeroth is needed)
+describe('Tier 5 — Wave 5B: Standalone Desktop Security, Combat & Scale Regressions', () => {
+  // the table inside a module's upvalue (debug.getupvalue on one of its closures): how the tests see Core/ClockSync.lua's private state
+  const upvalue = (s, fn, name) => s.exec(`__uv = nil; local f = ${fn}; local i = 1
+    while true do local n, v = debug.getupvalue(f, i); if not n then break end; if n == ${luaVal(name)} then __uv = v; break end; i = i + 1 end`);
+  const lastInboundSize = (s) => { upvalue(s, 'Transit.ClockSync.ResetState', 'lastInbound'); return s.json('(function() local n = 0 for _ in pairs(__uv) do n = n + 1 end return n end)()'); };
+  const storeKeys = (s) => s.json('(function() local o = {} for k in pairs(Transit.Clock.Epochs(Transit.State.Now())) do o[#o + 1] = k end table.sort(o) return o end)()');
+
+  test('T5-SE-01: Hostile addon channels — Friends LOC nan/inf/1e16, the Liang-Barsky clipper at 1e16, and a ClockSync YELL unknown-RouteKey flood', () => {
+    const s = hordeOG();
+
+    // --- Friends: a pending whisper request, then hostile LOC replies from the right friend ---
+    s.exec('__loc = {}; Transit.Friends.On(function(ev, a) if ev == "located" then __loc[#__loc + 1] = a end end)');
+    const asked = s.json('{ Transit.Friends.Request("Baine") }');
+    assert.equal(asked[0], true);
+    const id = asked[1];
+    const loc = (map, x, y, zone = 'Barrens') => `LOC|${id}|${map}|${x}|${y}|Horde|${zone}`;
+    const hostile = [
+      loc(1, 'nan', 0), loc(1, 0, 'nan'), loc(1, 'inf', 0), loc(1, 0, 'inf'), loc(1, '-inf', 0), loc(1, 0, '-inf'), loc('nan', 0, 0), loc('inf', 0, 0),
+      loc(1, '1e16', 0), loc(1, 0, '1e16'), loc(1, '-1e16', '1e16'), loc(1, '1e999', 0), loc(1, 0, '-1e999'), loc('1e16', 0, 0), loc(-1, 0, 0), loc(1.5, 0, 0),
+      loc(1, '50001', 0), loc(1, '', ''), loc('', '', ''), `LOC|${id}`, `LOC|${id}|1`,
+    ];
+    for (const msg of hostile) {
+      s.exec(`__fire("CHAT_MSG_ADDON", "iZTransitLoc", ${luaVal(msg)}, "WHISPER", "Baine")`);
+      assert.equal(s.json('Transit.Friends.Outgoing().state'), 'waiting', 'dropped: ' + msg);
+    }
+    s.advance(0.5);
+    assert.equal(s.json('Transit.Friends.Outgoing().state'), 'waiting', 'every hostile LOC is dropped: the request is still waiting');
+    assert.equal(s.json('#__loc'), 0, 'no "located" event');
+    assert.equal(s.json('Transit.Nav.Trip()'), null);
+    // a spoofed sender is dropped too (only the asked friend answers), then the genuine reply still works
+    s.exec(`__fire("CHAT_MSG_ADDON", "iZTransitLoc", ${luaVal(loc(1, -441.8, -2596.1))}, "WHISPER", "Mallory")`);
+    assert.equal(s.json('Transit.Friends.Outgoing().state'), 'waiting');
+    s.exec(`__fire("CHAT_MSG_ADDON", "iZTransitLoc", ${luaVal(loc(1, -441.8, -2596.1, 'Crossroads'))}, "WHISPER", "Baine")`);
+    assert.equal(s.json('Transit.Friends.Outgoing().state'), 'located');
+    assert.deepEqual(s.json('{ __loc[1].map, __loc[1].x, __loc[1].y }'), [1, -441.8, -2596.1]);
+    s.assertNoLuaErrors();
+
+    // --- the clipper: a segment of 1e16 yd never spins the dash loop, the line budget holds ---
+    const clip = s.json(`(function()
+      local RG, o = Transit.RouteGeometry, {}
+      local emitted, worst = 0, 0
+      local function timed(...)
+        local t = os.clock()
+        RG.DashSegment(...)
+        local ms = (os.clock() - t) * 1000
+        if ms > worst then worst = ms end
+      end
+      local count = function() emitted = emitted + 1 end
+      for i = 1, 50 do
+        timed(0, 0, 1e16, 1e16, 0, 9, 6, -10, -10, 1010, 670, count)
+        timed(-1e16, 3, 1e16, 7, 0, 9, 6, -10, -10, 1010, 670, count)
+        timed(0/0, 0, 1, 1, 0, 9, 6, 0, 0, 10, 10, count)
+        timed(0, 0, math.huge, 1, 0, 9, 6, 0, 0, 10, 10, count)
+      end
+      o.ms = worst
+      o.emitted = emitted
+      o.nanClip = { RG.ClipT(0/0, 0, 1, 1, 0, 0, 10, 10) }
+      o.infClip = { RG.ClipT(0, 0, math.huge, 1, 0, 0, 10, 10) }
+      o.huge = { RG.ClipT(0, 0, 1e16, 1e16, -10, -10, 1010, 670) }
+      -- a stopped dash run reports it
+      local n = 0
+      local _, stopped = RG.DashSegment(0, 0, 1e16, 1e16, 0, 9, 6, -10, -10, 1010, 670, function() n = n + 1; return n >= 5 end)
+      o.stopped = { n, stopped }
+      return o
+    end)()`);
+    assert.ok(clip.ms < 20, `the slowest of 200 hostile segments took ${clip.ms.toFixed(2)} ms (< 20 ms)`);
+    assert.ok(clip.emitted <= 50 * 2 * 4096, 'each dash loop is iteration-guarded');
+    assert.deepEqual(clip.nanClip, [], 'NaN end -> nil');
+    assert.deepEqual(clip.infClip, [], 'infinite end -> nil');
+    assert.ok(clip.huge[0] === 0 && clip.huge[1] < 1e-10, 'the visible slice of a 1e16 segment is its first sliver');
+    assert.deepEqual(clip.stopped, [5, true]);
+
+    // --- the world map: a followed ground leg whose path carries 1e16 / NaN / inf points, drawn on the live map ---
+    const m = hordeOG({ knownTaxi: [], worldMap: { shown: true, mapID: 1414 } });
+    m.exec(`Transit.Nav.Plan(${luaVal(H.XR)}, function(res, ctx) Transit.Nav.Follow(${luaVal(H.XR)}, res, 1, ctx) end)`);
+    m.drainJobs();
+    m.advance(0.5);
+    assert.equal(m.json('Transit.Nav.Trip().res.best.legs[1].mode'), 'ride', 'a ground leg: dashed on the map');
+    assert.ok(m.json('Transit.MapLayer.State().lines') > 0, 'the honest path is drawn');
+    const pts = [];
+    for (let i = 0; i < 60; i++) pts.push(`{ x = ${i % 2 ? '1e16' : '-1e16'}, y = ${i % 3 ? '-1e16' : '1e16'} }`);
+    pts.push('{ x = 0/0, y = 1 }', '{ x = math.huge, y = -math.huge }', '{ x = 1e308, y = 1e308 }', `{ x = ${H.OG.x}, y = ${H.OG.y} }`, '{ x = 1e16, y = 1e16 }');
+    m.exec(`local t = Transit.Nav.Trip(); t.polys = t.polys or {}; t.polys[1] = { ${pts.join(', ')} }; t._rev = (t._rev or 0) + 1
+      __ms = {}
+      for i = 1, 5 do local c = os.clock(); Transit.MapLayer.Redraw(); __ms[i] = (os.clock() - c) * 1000 end`);
+    const lines = m.json('Transit.MapLayer.State().lines');
+    assert.ok(lines > 0 && lines <= 600, `MAX_LINES (600) holds: ${lines} lines`);
+    // 20 ms is the in-game budget; the fengari VM is several times slower than the client's Lua, so the bound here is 3x
+    assert.ok(Math.min(...m.json('__ms')) < 60, 'a hostile path redraws within budget: ' + m.json('__ms').map(x => x.toFixed(1)).join(', ') + ' ms');
+    m.assertNoLuaErrors();
+
+    // --- ClockSync: 300 YELL readings for unknown route keys are rejected at the door ---
+    const c = hordeOG();
+    const before = { keys: storeKeys(c), inbound: lastInboundSize(c) };
+    const t0 = c.now();
+    c.exec(`local t = os.clock()
+      for i = 1, 300 do
+        local key = string.format("ZZ%d_%x", i, (i * 7919) % 4096)
+        __fire("CHAT_MSG_ADDON", "iZTransit", string.format("T1|%s|%.2f|1.0|%d|P", key, ${t0}, ${Math.floor(t0)}), "YELL", "Spam" .. (i % 7) .. "-Realm")
+        if i % 3 == 0 then __fire("CHAT_MSG_ADDON", "iZTransit", string.format("Q1|%s", key), "YELL", "Spam" .. (i % 7) .. "-Realm") end
+      end
+      __ms = (os.clock() - t) * 1000`);
+    assert.ok(c.json('__ms') < 400, `300 flooded messages cost ${c.json('__ms').toFixed(1)} ms`);
+    assert.equal(c.json('Transit.Clock.HasRoute("ZZ1_1ef")'), false);
+    assert.deepEqual(storeKeys(c), before.keys, 'no clock entry was created');
+    assert.equal(lastInboundSize(c), before.inbound, 'lastInbound does not grow for unknown keys');
+    assert.deepEqual(c.json('{ Transit.ClockSync.PendingCounts() }'), [0, 0], 'no reply was queued for an unknown key');
+    // the genuine reading from the same flooder still lands (and is the only entry the throttle table gained)
+    c.exec(`__fire("CHAT_MSG_ADDON", "iZTransit", string.format("T1|OG_UC|%.2f|1.0|%d|P", ${t0 - 20}, ${Math.floor(t0)}), "YELL", "Spam1-Realm")`);
+    assert.equal(c.json('Transit.Clock.GetEntry("OG_UC").src'), 'peer');
+    assert.equal(lastInboundSize(c), before.inbound + 1);
+    c.assertNoLuaErrors();
+  });
+
+  test('T5-SE-02: Combat-lockdown LoadOnDemand deferral & recovery; monotonic TAXIMAP_OPENED on an isolated flight master', () => {
+    // --- NavEngine: an unloaded Zephras pack, the player in combat ---
+    const s = createSession({ faction: 'Alliance', class: 'WARRIOR', pos: { map: 2991, x: 1848.3, y: 569.1 }, knownTaxi: 'all', epochs: 'clear' });
+    s.h.installEncoding();
+    s.file('iZeroth_Transit_Nav_Zephras/Map2991.lua');
+    s.file('iZeroth_Transit_Nav_Zephras/Regions_01.lua');
+    // the pack's two files were just "loaded" by the harness: stash them behind a LoadOnDemand that only a real LoadAddOn can open
+    s.exec(`__stash = TransitNavPacks[2991]; TransitNavPacks[2991] = nil; Transit.NavEngine.Reset(); __loads = 0; __loaded = {}
+      C_AddOns = { GetAddOnInfo = function(n) return n, n, "", true, "DEMAND_LOADED" end,
+        IsAddOnLoaded = function(n) return __loaded[n] or false end,
+        LoadAddOn = function(n) __loads = __loads + 1; __loaded[n] = true; TransitNavPacks[2991] = __stash; return true end }`);
+    const find = () => {
+      s.exec(`__r = nil; Transit.NavEngine.Find(2991, { x = 1848.3, y = 569.1 }, { x = 1870, y = 580 }, function(pts, why) __r = { pts = pts and #pts or 0, why = why } end, {})
+        for i = 1, 100000 do if not Transit.NavEngine.Step(50) then break end end`);
+      return s.json('__r');
+    };
+    s.setCombat(true);
+    assert.equal(s.json('InCombatLockdown()'), true);
+    assert.equal(s.json('Transit.NavEngine.Available(2991)'), false, 'in combat the pack is not available');
+    const inCombat = find();
+    assert.deepEqual(inCombat, { pts: 0, why: 'deferred during combat' });
+    assert.equal(s.json('__loads'), 0, 'LoadAddOn is never called in combat');
+    assert.equal(s.json('Transit.NavEngine.Status(2991)'), 'Zephras ready (LoadOnDemand)', 'no permanent failure was latched');
+    // a plan made in combat falls back to the straight-line estimate and does not break
+    const dest = { key: 't5se02', name: 'Skydock lookout', zone: 'Zephras Isle', kind: 'Point', icon: 'pin', map: 2991, x: 1950, y: 700 };
+    const how = () => {
+      s.exec(`__res = nil; Transit.Nav.Plan(${luaVal(dest)}, function(res) __res = res end)`);
+      s.drainJobs();
+      return s.json('(function() local l = __res.best.legs; return { mode = l[1].mode, how = l[1].how, n = #l } end)()');
+    };
+    assert.equal(how().how, 'nonet', 'combat: no terrain route yet');
+    assert.equal(s.json('__loads'), 0);
+
+    // out of combat the same engine loads the pack on demand and the terrain route arrives
+    s.setCombat(false);
+    assert.equal(s.json('Transit.NavEngine.Available(2991)'), true, 'out of combat the pack is available again');
+    const after = find();
+    assert.equal(s.json('__loads'), 1, 'LoadAddOn ran exactly once');
+    assert.ok(after.pts >= 2 && after.why > 0, 'a terrain path: ' + JSON.stringify(after));
+    assert.equal(s.json('Transit.NavEngine.Status(2991)'), 'Zephras v2 loaded');
+    let routed = how();
+    for (let i = 0; i < 6 && routed.how !== 'terrain'; i++) routed = how();     // the terrain jobs finish in the background between plans
+    assert.equal(routed.how, 'terrain', 'terrain routing succeeds once combat ends');
+    assert.equal(s.json('__loads'), 1, 'the pack stays loaded');
+    s.setCombat(true);
+    assert.equal(s.json('Transit.NavEngine.Available(2991)'), true, 'an already registered pack keeps serving during combat');
+    s.setCombat(false);
+    s.assertNoLuaErrors();
+
+    // --- TAXIMAP_OPENED at an isolated flight master: nodes the open map reports as "NONE" are not forgotten ---
+    const t = hordeOG({ pos: { map: 1, x: H.RA.x, y: H.RA.y }, knownTaxi: [] });
+    t.exec(`local c = Transit.State.CharDB()
+      c.taxi = { [23] = true, [25] = true, [22] = true, [11] = true }; c.taxiConts = { [0] = true, [1] = true }; c.taxiFromFlightMaster = true
+      Enum = Enum or {}; Enum.FlightPathState = { Current = 0, Reachable = 1, Unreachable = 2 }
+      GetTaxiMapID = function() return 1414 end
+      __types = { "CURRENT", "NONE", "NONE", "NONE", "NONE" }
+      TaxiNodeGetType = function(slot) return __types[slot] end
+      C_TaxiMap.GetAllTaxiNodes = function(m)
+        if m ~= 1414 then return {} end
+        return { { nodeID = 80, state = 0, slotIndex = 1, isUndiscovered = false },      -- Ratchet: the open flight master (CURRENT)
+                 { nodeID = 23, state = 2, slotIndex = 2, isUndiscovered = false },      -- known, but no hop chain from Ratchet: "NONE"
+                 { nodeID = 25, state = 2, slotIndex = 3 },
+                 { nodeID = 22, state = 2, slotIndex = 4 },
+                 { nodeID = 40, state = 2, slotIndex = 5, isUndiscovered = true } }      -- never discovered
+      end`);
+    const known = () => t.json('(function() local o = {} for id in pairs(Transit.State.CharDB().taxi) do o[#o + 1] = id end table.sort(o) return o end)()');
+    t.exec('__fire("TAXIMAP_OPENED")');
+    assert.deepEqual(known(), [11, 22, 23, 25, 80], 'Ratchet is added, nothing known is wiped, the undiscovered node is not invented');
+    assert.equal(t.json('TaxiNodeGetType(2)'), 'NONE');
+    // the same map opened again, and an isolated map that reports every other node NONE with no state info at all
+    t.exec('__fire("TAXIMAP_OPENED")');
+    assert.deepEqual(known(), [11, 22, 23, 25, 80], 'idempotent');
+    t.exec(`C_TaxiMap.GetAllTaxiNodes = function(m) if m ~= 1414 then return {} end
+        return { { nodeID = 40, slotIndex = 1 }, { nodeID = 23, slotIndex = 2 }, { nodeID = 25, slotIndex = 3 }, { nodeID = 80, slotIndex = 4 } } end
+      __types = { "CURRENT", "NONE", "NONE", "NONE" }
+      __fire("TAXIMAP_OPENED")`);
+    assert.deepEqual(known(), [11, 22, 23, 25, 40, 80], 'Gadgetzan is added; every earlier flight master survives');
+    // the legacy API (no GetAllTaxiNodes data): NumTaxiNodes / TaxiNodeName with NONE for the far nodes
+    t.exec(`C_TaxiMap.GetAllTaxiNodes = function() return {} end
+      NumTaxiNodes = function() return 3 end
+      __names = { "Ratchet, The Barrens", "Orgrimmar, Durotar", "Crossroads, The Barrens" }
+      TaxiNodeName = function(i) return __names[i] end
+      __types = { "CURRENT", "NONE", "NONE" }
+      __fire("TAXIMAP_OPENED")`);
+    assert.deepEqual(known(), [11, 22, 23, 25, 40, 80], 'the legacy fallback is monotonic too');
+    assert.equal(t.json('Transit.State.CharDB().taxiConts[0]'), true, 'the other continent stays recorded');
+    // and the planner still flies from Ratchet to the known Orgrimmar
+    t.exec(`Transit.Nav.Plan(${luaVal(H.OG)}, function(res) __res = res end)`);
+    t.drainJobs();
+    assert.ok(t.json('(function() for _, l in ipairs(__res.best.legs) do if l.mode == "fly" then return true end end return false end)()'), 'a flight from Ratchet to Orgrimmar is still planned');
+    t.assertNoLuaErrors();
+  });
+
+  test('T5-SE-03: Surface.SetScale rescales saved positions (physical position invariant) & the rich leg / alternative tooltips survive nil and secret inputs', () => {
+    const s = hordeOG();
+    s.exec('UIParent:SetSize(1920, 1080)');
+    // --- a dragged route sheet saved at scale 1.0 ---
+    s.exec('local ui = Transit.State.UI(); ui.scale = nil; ui.pos = ui.pos or {}; ui.pos.sheet = { x = 600, y = -180 }; ui.pos.pill = { x = 300, y = -50 }; ui.pos.junk = "x"; ui.pos.bad = { x = "a", y = 2 }');
+    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(H.XR)})`);
+    s.waitForSheet();
+    s.advance(1);
+    const pos = () => s.json('{ sheet = TransitDB.ui.pos.sheet, pill = TransitDB.ui.pos.pill, scale = TransitDB.ui.scale, bad = TransitDB.ui.pos.bad, junk = TransitDB.ui.pos.junk }');
+    const placed = () => s.json('{ pt = TransitRouteSheet.__points[#TransitRouteSheet.__points], scale = TransitRouteSheet.__uiScale }');
+    assert.equal(s.json('Transit.Surface.Scale()'), 1);
+    {
+      const q = placed();
+      assert.ok(Math.abs(q.pt.x - 600) < 1 && Math.abs(q.pt.y + 180) < 1 && q.scale === 1, `the saved spot at scale 1 (pixel-snapped): ${JSON.stringify(q)}`);
+    }
+    const phys = (p, sc) => [p.x * sc, p.y * sc];
+    const near2 = (a, b, msg) => { assert.ok(Math.abs(a[0] - b[0]) < 1e-6 && Math.abs(a[1] - b[1]) < 1e-6, `${msg}: ${a} vs ${b}`); };
+
+    assert.equal(s.json('Transit.Surface.SetScale(1.25)'), 1.25);
+    let p = pos();
+    assert.equal(p.scale, 1.25);
+    assert.deepEqual([p.sheet.x, p.sheet.y], [480, -144], '600 / 1.25 = 480, -180 / 1.25 = -144');
+    assert.deepEqual([p.pill.x, p.pill.y], [240, -40], 'every saved window moves with it');
+    assert.deepEqual([p.bad.x, p.bad.y], ['a', 2], 'a malformed entry is left alone');
+    assert.equal(p.junk, 'x');
+    near2(phys(p.sheet, 1.25), [600, -180], 'physical UIParent position unchanged (1.25)');
+    let pl = placed();
+    assert.equal(pl.scale, 1.25, 'the open sheet takes the new scale');
+    assert.ok(Math.abs(pl.pt.x * pl.scale - 600) < 1.5 && Math.abs(pl.pt.y * pl.scale + 180) < 1.5, 'the open sheet stays where it was on the screen (within a pixel of snapping)');
+
+    assert.equal(s.json('Transit.Surface.SetScale(0.85)'), 0.85);
+    p = pos();
+    assert.ok(Math.abs(p.sheet.x - 600 / 0.85) < 1e-9 && Math.abs(p.sheet.y - (-180 / 0.85)) < 1e-9, `rescaled again: ${JSON.stringify(p.sheet)}`);
+    near2(phys(p.sheet, 0.85), [600, -180], 'physical position unchanged (0.85)');
+    pl = placed();
+    assert.equal(pl.scale, 0.85);
+    assert.ok(Math.abs(pl.pt.x * 0.85 - 600) < 1, 'the open sheet follows (within a pixel of snapping)');
+    // the same scale again moves nothing; junk and out-of-range scales clamp (0.80 .. 1.40) and still keep the physical spot
+    const keep = pos().sheet;
+    s.exec('Transit.Surface.SetScale(0.85)');
+    assert.deepEqual(pos().sheet, keep, 'an unchanged scale leaves the positions alone');
+    for (const [arg, want] of [['9', 1.4], ['0.1', 0.8], ['"junk"', 1], ['0/0', 1], ['math.huge', 1.4]]) {
+      s.exec(`Transit.Surface.SetScale(${arg})`);
+      p = pos();
+      assert.equal(p.scale, want, `SetScale(${arg}) -> ${want}`);
+      near2(phys(p.sheet, p.scale), [600, -180], `physical position after SetScale(${arg})`);
+    }
+    s.assertNoLuaErrors();
+
+    // --- Copy.AltStats / AltTip / LegTip / ChipLabels ---
+    s.exec(`
+      SECRET = setmetatable({}, { __add = function() error("secret arithmetic") end, __lt = function() error("secret compare") end, __le = function() error("secret compare") end,
+        __concat = function() error("secret concat") end, __tostring = function() error("secret tostring") end, __index = function() error("secret index") end })
+      issecretvalue = function(v) return rawequal(v, SECRET) end
+      local f1, f2 = TransitGraph.flights[1], TransitGraph.flights[2]
+      __path = { f1.pathId, f2.pathId }; __pathCost = f1.cost + f2.cost
+    `);
+    const pathCost = s.json('__pathCost');
+    const money = (c) => s.json(`Transit.Copy.Money(${c})`);
+    // two alternatives that share their flight towns: a hearthstone after the flight tells them apart
+    s.exec(`__its = {
+      { seconds = 300, legs = { { mode = "ride", yards = 1200, how = "terrain", to = { name = "Crossroads, The Barrens" } },
+                                { mode = "fly", cost = 380, via = { "Crossroads, The Barrens" }, from = { name = "Crossroads, The Barrens" }, to = { name = "Gadgetzan, Tanaris" } } } },
+      { seconds = 420, legs = { { mode = "fly", cost = SECRET, hops = __path, to = { name = "Gadgetzan, Tanaris" } },
+                                { mode = "hearth", wait = 90, depart = 100, to = { name = "Gadgetzan, Tanaris" } } } },
+      { seconds = 480, legs = { { mode = "teleport", spell = 556, wait = SECRET, depart = 0, to = { name = "Astral Recall (to the hearth point)" } },
+                                { mode = "ride", yards = SECRET and 0, to = { name = "Orgrimmar" } } } } }`);
+    const labels = s.json('Transit.Copy.ChipLabels(__its)');
+    assert.deepEqual(labels, ['Option 1 · 5:00', 'Flight + Hearthstone · 7:00', 'Teleport · 8:00'], 'shared towns: no "Via", the hearthstone names the second');
+    let st = s.json('Transit.Copy.AltStats(__its, 1)');
+    assert.deepEqual([st.seconds, st.slower, st.walk, st.cost, st.uses ?? null], [300, 0, 1200, 380, null], 'copper flight cost l.cost');
+    st = s.json('Transit.Copy.AltStats(__its, 2)');
+    assert.deepEqual([st.seconds, st.slower, st.cost, st.uses], [420, 120, pathCost, 'Hearthstone'], 'a secret l.cost falls back to the hop costs (' + pathCost + ' c)');
+    st = s.json('Transit.Copy.AltStats(__its, 3)');
+    assert.equal(st.dockWait, 0, 'a secret wait is ignored');
+    assert.equal(typeof st.uses, 'string');
+    assert.deepEqual(s.json('Transit.Copy.AltTip(__its, 1)'), ['Total 5:00', 'Fastest', '1,200 yd walk', `${money(380)} flight cost`]);
+    assert.deepEqual(s.json('Transit.Copy.AltTip(__its, 2)'), ['Total 7:00', '+2:00 slower', `${money(pathCost)} flight cost`, 'Uses Hearthstone']);
+    assert.equal(s.json('Transit.Copy.AltStats(__its, 9)'), null);
+    assert.equal(s.json('Transit.Copy.AltStats(nil, 1)'), null);
+    assert.equal(s.json('Transit.Copy.AltTip({ {} }, 1)'), null, 'an itinerary without legs has no tooltip');
+
+    // leg tooltips
+    const tip = (leg, t = 'nil') => s.json(`Transit.Copy.LegTip(${leg}, ${t})`);
+    const flyLeg = '{ mode = "fly", cost = 380, via = { "Crossroads" }, learned = true, to = { name = "Gadgetzan, Tanaris" } }';
+    assert.deepEqual(tip(flyLeg), ['Fly to Gadgetzan · 1 stop', 'Via Crossroads', '2 hops', `Cost ${money(380)}`, 'Duration learned from your flights']);
+    assert.ok(tip('{ mode = "fly", cost = 0, estimatedTime = true, to = { name = "Gadgetzan" } }').includes('Duration estimated'));
+    assert.ok(tip('{ mode = "fly", to = { name = "Gadgetzan" } }').includes('Duration from game data'));
+    assert.ok(tip('{ mode = "fly", cost = SECRET, to = { name = "Gadgetzan" } }').every(l => !/^Cost/.test(l)), 'a secret cost shows no price');
+    assert.ok(tip('{ mode = "fly", splitFlight = true, splitRebookAt = "Crossroads, The Barrens", savedSeconds = 60, to = { name = "X" } }').some(l => /^Land & re-book at Crossroads to save/.test(l)));
+    const terrain = tip('{ mode = "ride", yards = 193, how = "terrain", to = { name = "Gadgetzan" } }');
+    assert.deepEqual(terrain.slice(0, 3), ['Ride 193 yd', '193 yd on foot (mounted)', 'Terrain-true path']);
+    assert.match(terrain[3], /^Roads preferred · safe drops on$/);
+    assert.ok(tip('{ mode = "walk", yards = 40, how = "nonet", to = { name = "X" } }').includes('Straight-line estimate'));
+    const plain = tip('{ mode = "walk", yards = 40, to = { name = "X" } }');
+    assert.ok(!plain.includes('Terrain-true path') && !plain.includes('Straight-line estimate'));
+    s.exec('Transit.Nav.SetSetting("preferRoads", false)');
+    assert.match(tip('{ mode = "walk", yards = 40, to = { name = "X" } }')[2], /^Roads not preferred/);
+    assert.deepEqual(tip('{ mode = "zeppelin", vessel = "The Iron Eagle", wait = 45, estimatedWait = true, tight = true, margin = 3.4, from = { name = "Orgrimmar, Durotar" }, to = { name = "Grom\'gol, Stranglethorn" } }'),
+      ['Zeppelin to Grom\'gol', 'The Iron Eagle', 'Orgrimmar to Grom\'gol', 'Wait 0:45 estimated', 'Tight boarding · 3s to spare']);
+    assert.ok(tip('{ mode = "boat", wait = 12, from = { name = "A" }, to = { name = "B" } }').includes('Wait 0:12 live synced'));
+    assert.ok(tip('{ mode = "hearth", wait = 90, depart = 100, to = { name = "Undercity, Tirisfal" } }', '110').includes('Ready in 1:20'));
+    assert.ok(tip('{ mode = "teleport", spell = 556, to = { name = "Astral Recall (to the hearth point)" } }').some(l => /^Uses /.test(l)));
+
+    // nil and secret edges: no error, still a table of lines (or nil for a non-leg)
+    const edge = s.json(`(function()
+      local C, out = Transit.Copy, {}
+      local function try(name, f) local ok, r = pcall(f); out[#out + 1] = { name = name, ok = ok, err = (not ok) and tostring(r) or nil } end
+      try("nil leg", function() assert(C.LegTip(nil) == nil) end)
+      try("string leg", function() assert(C.LegTip("x") == nil) end)
+      try("fly no fields", function() assert(type(C.LegTip({ mode = "fly" })) == "table") end)
+      try("walk nil yards", function() assert(type(C.LegTip({ mode = "walk" })) == "table") end)
+      try("boat nil from/to", function() assert(type(C.LegTip({ mode = "boat" })) == "table") end)
+      try("boat secret wait / vessel / margin", function() assert(type(C.LegTip({ mode = "boat", wait = SECRET, vessel = SECRET, tight = true, margin = SECRET, from = { name = "A" }, to = { name = "B" } })) == "table") end)
+      try("hearth secret wait", function() assert(type(C.LegTip({ mode = "hearth", wait = SECRET, depart = 1, to = { name = "A" } }, 5)) == "table") end)
+      try("teleport secret spell", function() assert(type(C.LegTip({ mode = "teleport", spell = SECRET, to = { name = "A: B" } })) == "table") end)
+      try("unknown mode", function() assert(type(C.LegTip({ mode = "swim" })) == "table") end)
+      try("portal without from", function() assert(type(C.LegTip({ mode = "portal", to = { name = "A" } })) == "table") end)
+      try("AltStats nothing", function() assert(C.AltStats({ {} }, 1) == nil and C.AltStats({}, 1) == nil) end)
+      try("AltStats secret seconds / wait / cost", function() assert(C.AltStats({ { seconds = SECRET, legs = { { mode = "boat", wait = SECRET }, { mode = "fly", cost = SECRET } } } }, 1).cost == 0) end)
+      try("AltStats secret yards", function() assert(C.AltStats({ { seconds = 10, legs = { { mode = "walk", yards = SECRET } } } }, 1).walk == 0) end)
+      try("ChipLabels nil seconds", function() assert(#C.ChipLabels({ { legs = {} }, { seconds = SECRET, legs = {} } }) == 2) end)
+      try("Money secret / nil", function() assert(C.Money(SECRET) == C.Money(nil)) end)
+      return out
+    end)()`);
+    // (only the fields Copy.lua reads through tonumber / WS.Num are hardened: cost, wait, margin, spell, vessel, seconds, yards in AltStats)
+    for (const e of edge) assert.ok(e.ok, `${e.name}: ${e.err}`);
+    s.assertNoLuaErrors();
+  });
+});

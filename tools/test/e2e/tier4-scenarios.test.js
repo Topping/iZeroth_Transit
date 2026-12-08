@@ -1230,3 +1230,495 @@ describe('Tier 4 — Real-World Azeroth Journeys', () => {
   });
 
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+//  Wave 5 / 5B - standalone desktop excellence: the floating Palette, the standalone Azeroth map, the compass Pill and
+//  the Departures board, all with zero iZeroth loaded (IZEROTH_DIR may point nowhere; every test here also runs hosted).
+// ---------------------------------------------------------------------------------------------------------------
+describe('Tier 4 — Wave 5B: Standalone Desktop Excellence', () => {
+  // Skycutter airship Dalaran <-> Zephras Isle (Data/Graph.lua, build 1.60.1.71309): period 358.808 s, docks leave at cycle 60 s
+  const ZI_DA = { period: 358.808, departAt: 60, pier: { map: 0, x: 543.8, y: 428.4 }, skydock: { map: 2991, x: 1848.3, y: 569.1 } };
+  // the Alliance dock-side leg of a plan to the Valanaar Skydocks entry
+  const zephrasDest = 'for _, e in ipairs(Transit.Catalog.Entries()) do if e.key == "dk:ZI_DA:2" then __zi = e end end';
+
+  test('T4-SE-01: Non-Mage Alliance Eastern Kingdoms -> Zephras Isle Airship Expedition (walkable Dalaran pier, mid-air world change, Valanaar arrival, Shaman Astral Recall)', () => {
+    const s = createSession({ faction: 'Alliance', class: 'WARRIOR', pos: { map: 0, x: -711.5, y: -515.5 }, knownTaxi: 'all', epochs: 'clear' });   // Southshore
+    const t0 = s.now();
+    // the airship leaves the Dalaran pier ~170 s from now (a rider reaches the pier in ~160 s)
+    s.setEpochs({ ZI_DA: { e: t0 + 170 - ZI_DA.departAt - ZI_DA.period, acc: 0.3 } });
+    s.exec(`${zephrasDest}
+      __replans = 0
+      Transit.Nav.On(function(ev) if ev == "replan" then __replans = __replans + 1 end end)
+      Transit.Nav.Plan(__zi, function(res, ctx) __res = res; Transit.Nav.Follow(__zi, res, 1, ctx) end)`);
+    s.drainJobs();
+    s.exec('Transit.Spirit.Stop()');
+
+    const plan = s.json(`(function()
+      local o, t = {}, Transit.Nav.Trip()
+      for i, l in ipairs(t.res.best.legs) do o[i] = { mode = l.mode, route = l.route, toHub = l.to and l.to.hub, toMap = l.to and l.to.map, tx = l.to and l.to.x, ty = l.to and l.to.y, wait = l.wait } end
+      local cont = {}
+      for m, subs in pairs(t.polys and t.polys.transport and t.polys.transport[2] or {}) do cont[#cont + 1] = tostring(m) .. ":" .. #subs end
+      table.sort(cont)
+      return { legs = o, voyageMaps = cont, key = t.dest.key, destMap = t.dest.map }
+    end)()`);
+    assert.equal(plan.key, 'dk:ZI_DA:2');
+    assert.equal(plan.destMap, 2991);
+    assert.deepEqual(plan.legs.map(l => l.mode), ['ride', 'zeppelin'], 'Southshore -> the Dalaran pier on foot / mount, then the airship');
+    assert.equal(plan.legs[1].route, 'ZI_DA');
+    assert.ok(Math.hypot(plan.legs[0].tx - ZI_DA.pier.x, plan.legs[0].ty - ZI_DA.pier.y) < 25, 'the ground leg ends on the walkable Dalaran pier (dk:ZI_DA:1)');
+    assert.equal(plan.legs[0].toHub, 'dk:ZI_DA:1');
+    assert.ok(plan.voyageMaps.length >= 2 && plan.voyageMaps.some(m => m.startsWith('0:')) && plan.voyageMaps.some(m => m.startsWith('2991:')),
+      'the DB2 voyage curve is kept on both continents: ' + plan.voyageMaps);
+
+    // walks onto the pier, waits for the docked airship, boards
+    s.setPos(ZI_DA.pier.map, 540, 428.4);
+    s.advance(115);                                    // ~5 s into the dwell: the airship is docked
+    assert.equal(s.json('Transit.Nav.Trip().aboardRoute'), null, 'still on the pier: not aboard yet');
+    // the rider's position follows the live airship every 50 ms (a coarser step would feed Clock.Sample a stale position and shift the epoch)
+    s.exec(`__aboardAt, __worldChanges, __midAir, __res0, __midAirBroken = nil, 0, nil, nil, nil
+      local function follow()
+        local now = Transit.State.Now()
+        for _, mp in ipairs({ 0, 2991 }) do
+          for _, v in ipairs(Transit.Clock.LiveVessels(now, mp)) do
+            if v.key == "ZI_DA" then
+              local prev = __mock.inst
+              __mock.inst, __mock.px, __mock.py = mp, v.x, v.y
+              if prev ~= mp then
+                __worldChanges = __worldChanges + 1
+                __midAir = { map = mp, d = math.sqrt((v.x - ${ZI_DA.skydock.x}) ^ 2 + (v.y - ${ZI_DA.skydock.y}) ^ 2), trip = Transit.Nav.Trip() ~= nil, aboard = Transit.Nav.Trip() and Transit.Nav.Trip().aboardRoute }
+                __fire("PLAYER_ENTERING_WORLD")
+              end
+            end
+          end
+        end
+      end
+      for i = 1, 260 do
+        for k = 1, 20 do
+          follow()
+          __mock.speed = 0
+          __tick(0.05)
+          local t = Transit.Nav.Trip()
+          if t and t.aboardRoute == "ZI_DA" and not __aboardAt then __aboardAt = i; __replans = 0; __res0 = t.res end
+          if __midAir and t and (t.res ~= __res0 or __replans ~= 0) and not __midAirBroken then
+            __midAirBroken = { i = i, replans = __replans, planSwapped = t.res ~= __res0 }
+          end
+        end
+        if not Transit.Nav.Trip() then break end
+      end`);
+    const voyage = s.json('{ aboardAt = __aboardAt, worldChanges = __worldChanges, midAir = __midAir, broken = __midAirBroken, tripNil = Transit.Nav.Trip() == nil, inst = __mock.inst }');
+    assert.ok(voyage.aboardAt != null, 'riding the airship latched the boarding');
+    assert.equal(voyage.midAir.map, 2991, 'the world changed while the airship was on Map 2991');
+    assert.ok(voyage.midAir.d > 150, `the player is offshore (${Math.round(voyage.midAir.d)} yd from the Valanaar Skydocks)`);
+    assert.equal(voyage.midAir.trip, true, 'the trip is alive at the continent change');
+    assert.equal(voyage.midAir.aboard, 'ZI_DA', 'the boarding latch was already set when the world changed');
+    assert.equal(voyage.broken ?? null, null, 'cross-continent PLAYER_ENTERING_WORLD mid-air neither replaces the plan nor re-plans: ' + JSON.stringify(voyage.broken));
+    assert.equal(s.json('__replans'), 0, '__replanCount === 0 from boarding to the skydocks');
+
+    // arrival at the Valanaar Skydocks
+    assert.equal(voyage.tripNil, true, 'the airship docked and the trip ended');
+    assert.equal(voyage.inst, 2991);
+    assert.equal(s.json('Transit.Pill.State().line1'), 'You have arrived');
+    s.assertNoLuaErrors();
+
+    // Alliance Shaman: Astral Recall (556) beats the zeppelin home from the isle
+    const sh = createSession({ faction: 'Alliance', class: 'SHAMAN', pos: { map: 2991, x: ZI_DA.skydock.x, y: ZI_DA.skydock.y }, bindLocation: 'Stormwind',
+      knownSpells: [556], hearthCooldown: { remaining: 3000 }, spellCooldowns: { 556: { remaining: 0 } }, knownTaxi: 'all', epochs: 'clear' });
+    sh.exec(`Transit.Nav.Plan(${luaVal(A.SW)}, function(res) __res = res end)`);
+    sh.drainJobs();
+    const home = sh.json('(function() local o = {} for i, l in ipairs(__res.best.legs) do o[i] = { mode = l.mode, spell = l.spell } end return { legs = o, seconds = __res.best.seconds } end)()');
+    assert.equal(home.legs[0].mode, 'teleport');
+    assert.equal(home.legs[0].spell, 556, 'Astral Recall');
+    assert.ok(home.seconds < 120, `Astral Recall to the Stormwind bind: ${Math.round(home.seconds)} s`);
+    const wl = createSession({ faction: 'Alliance', class: 'WARRIOR', pos: { map: 2991, x: ZI_DA.skydock.x, y: ZI_DA.skydock.y }, bindLocation: 'Stormwind',
+      hearthCooldown: { remaining: 3000 }, knownTaxi: 'all', epochs: 'clear' });
+    wl.exec(`Transit.Nav.Plan(${luaVal(A.SW)}, function(res) __res = res end)`);
+    wl.drainJobs();
+    assert.ok(wl.json('__res.best.seconds') > 5 * home.seconds, 'a Warrior has no Astral Recall: the airship + ground + flight takes far longer');
+    assert.equal(wl.json('__res.best.legs[1].mode'), 'zeppelin');
+    sh.assertNoLuaErrors();
+    wl.assertNoLuaErrors();
+  });
+
+  test('T4-SE-02: Desktop Spotlight Palette — acronyms, DB2 dungeons, services, favorites & power keys (Ctrl+Enter, combat focus)', () => {
+    const s = createSession({ faction: 'Alliance', class: 'WARRIOR', pos: { map: 0, x: A.SW.x, y: A.SW.y }, bindLocation: 'Stormwind', knownTaxi: 'all', epochs: 'clear' });
+    // what the palette lists for `q`, first row first
+    const rows = (q) => {
+      s.exec(`Transit.Palette.Open(${luaVal(q)})`);
+      s.advance(0.3);
+      return s.json('Transit.Palette.State().items');
+    };
+    s.exec('IsControlKeyDown = function() return __ctrl end; __ctrl = false');
+    assert.equal(s.json('Transit.Palette.Surface.spec.W'), 500, 'the floating palette is 500 wide');
+
+    // acronyms and DB2 dungeon entrances
+    const sw = rows('sw');
+    assert.deepEqual(sw.slice(0, 2).map(r => [r.name, r.key]), [['Stormwind', 'fp2'], ['Stormwind', 'inn:Stormwind (Trade District)']], '"sw" -> Stormwind flight master first');
+    assert.equal(s.json('Transit.Palette.Surface:View().frame:GetWidth()'), 500);
+    const iF = rows('if')[0];
+    assert.deepEqual([iF.name, iF.key], ['Ironforge', 'fp6'], '"if" -> Ironforge #1');
+    for (const [q, name, label] of [['zg', "Zul'Gurub", 'Raid'], ['mc', 'Molten Core', 'Raid'], ['brd', 'Blackrock Depths', 'Dungeon'], ['sm', 'Scarlet Monastery', 'Dungeon']]) {
+      const r = rows(q)[0];
+      assert.equal(r.name, name, `"${q}" -> ${name}`);
+      assert.match(String(r.key), /^dg:\d+$/, `${name} is a DB2 dungeon entrance`);
+      assert.ok(r.sub.endsWith(label), `${name} subtitle says ${label}: ${r.sub}`);
+    }
+    // the faction filter: an Alliance character is never offered the Horde capitals' acronyms
+    for (const q of ['uc', 'xr', 'gg']) assert.ok(!rows(q).some(r => /Undercity|Crossroads|Grom/.test(r.name)), `"${q}" is a Horde acronym`);
+    // "flight" -> the Nearest Flight Master service row: an action, never a coordinate entry, never starrable
+    const fl = rows('flight')[0];
+    assert.equal(fl.name, 'Nearest Flight Master');
+    assert.equal(fl.action, 'fastest:flight');
+    assert.equal(fl.fav, false);
+    // "ah" lists the auction service only while a POI provider supplies the category
+    assert.ok(!rows('ah').some(r => r.action), 'no provider: no "Nearest Auction House" row');
+    s.exec(`Transit.POI.RegisterProvider({ id = "t4se02", priority = 5, IsAvailable = function() return true end,
+      Categories = function() return { "auction", "rest" } end,
+      FindNearest = function(cat) return { { key = "ah:1", name = "Stormwind Auction House", map = 0, x = -8800, y = 640, category = cat } } end })`);
+    const ah = rows('ah')[0];
+    assert.deepEqual([ah.name, ah.action], ['Nearest Auction House', 'fastest:auction']);
+    assert.ok(s.json('Transit.Palette.State().nearby').includes('Auction'), 'the Nearby tiles follow the provider');
+
+    // the same acronyms on a Horde character
+    const h = createSession({ faction: 'Horde', class: 'WARRIOR', pos: { map: 1, x: H.OG.x, y: H.OG.y }, knownTaxi: 'all', epochs: 'clear' });
+    for (const [q, key, name] of [['uc', 'fp11', 'Undercity'], ['xr', 'fp25', 'Crossroads'], ['gg', 'fp20', "Grom'gol"]]) {
+      h.exec(`Transit.Palette.Open(${luaVal(q)})`);
+      h.advance(0.3);
+      const r = h.json('Transit.Palette.State().items[1]');
+      assert.deepEqual([r.name, r.key], [name, key], `Horde "${q}"`);
+    }
+    h.assertNoLuaErrors();
+
+    // favorites: the star persists in TransitDB.ui.favorites and fills the empty field ...
+    assert.equal(s.json('TransitDB.ui.favorites'), null, 'nothing starred yet');
+    rows('if');
+    s.exec('__script(Transit.Palette.Surface:View().rows[1].star, "OnClick", "LeftButton")');
+    assert.deepEqual(s.json('(function() local o = {} for i, f in ipairs(TransitDB.ui.favorites) do o[i] = f.key end return o end)()'), ['fp6']);
+    assert.equal(s.json('Transit.Palette.State().items[1].fav'), true, 'the row repaints as a favourite');
+    s.exec('Transit.Palette.Open("")');
+    s.advance(0.3);
+    const empty = s.json('Transit.Palette.State()');
+    assert.deepEqual(empty.favorites, ['Ironforge']);
+    assert.equal(empty.items[0].key, 'fp6', 'the empty field lists Favorites first');
+    // ... and the route sheet keeps the star across Follow -> ShowTrip()
+    s.exec('__script(Transit.Palette.Surface:View().rows[1], "OnClick", "LeftButton")');
+    s.waitForSheet();
+    const star = () => s.json('{ fav = Transit.RouteSheet.Surface:View().starFav, shown = Transit.RouteSheet.Surface:View().starBtn:IsShown(), sheet = Transit.RouteSheet.IsShown() }');
+    assert.deepEqual(star(), { fav: true, shown: true, sheet: true }, 'the sheet planned to the favourite shows the filled star');
+    s.followSheet();
+    s.advance(0.5);
+    assert.equal(s.json('Transit.Nav.Trip() ~= nil'), true, 'Start follows the route');
+    assert.equal(s.json('Transit.RouteSheet.IsShown()'), false, 'the floating sheet makes way for the pill');
+    s.exec('Transit.RouteSheet.ShowTrip()');
+    s.advance(0.5);
+    assert.deepEqual(star(), { fav: true, shown: true, sheet: true }, 'ShowTrip() on the followed trip still shows the star');
+    assert.equal(s.json('Transit.Catalog.IsFavorite("fp6")'), true);
+    s.exec('Transit.Nav.Stop(); Transit.RouteSheet.Clear(); Transit.RouteSheet.Close()');
+    s.advance(0.5);
+
+    // Enter plans; Ctrl+Enter plans AND starts navigation
+    rows('ironforge');
+    s.exec('__script(Transit.Palette.Edit(), "OnEnterPressed")');
+    s.waitForSheet();
+    s.advance(1);
+    assert.equal(s.json('Transit.Nav.Trip()'), null, 'plain Enter only plans');
+    assert.equal(s.json('Transit.RouteSheet.IsShown()'), true);
+    s.exec('Transit.RouteSheet.Clear(); Transit.RouteSheet.Close()');
+    s.advance(0.5);
+    rows('ironforge');
+    s.exec('__ctrl = true; __script(Transit.Palette.Edit(), "OnEnterPressed"); __ctrl = false');
+    s.drainJobs();
+    s.advance(1);
+    assert.equal(s.json('Transit.Nav.Trip() ~= nil'), true, 'Ctrl+Enter plans and starts');
+    assert.equal(s.json('Transit.Nav.Trip().dest.key'), 'fp6');
+    s.exec('Transit.Nav.Stop(); Transit.RouteSheet.Clear(); Transit.RouteSheet.Close()');
+    s.advance(0.5);
+
+    // combat: the palette still opens and searches, but never takes keyboard focus; entering combat drops it
+    s.exec('Transit.Palette.Close(true)');
+    s.advance(0.5);
+    s.setCombat(true);
+    const inCombat = rows('sw');
+    assert.equal(inCombat[0].key, 'fp2', 'searching works in combat');
+    assert.notEqual(s.json('Transit.Palette.Edit().__focus'), true, 'InCombatLockdown() keeps Palette.Open() from stealing the keyboard');
+    s.setCombat(false);
+    s.exec('Transit.Palette.Close(true)');
+    s.advance(0.5);
+    rows('sw');
+    assert.equal(s.json('Transit.Palette.Edit().__focus'), true, 'out of combat the search field takes focus');
+    s.setCombat(true);
+    s.exec('__fire("PLAYER_REGEN_DISABLED")');
+    s.advance(0.5);
+    assert.notEqual(s.json('Transit.Palette.Edit().__focus'), true, 'entering combat releases the keyboard');
+    assert.equal(s.json('Transit.Palette.IsShown()'), false, 'and closes the floating palette');
+    s.assertNoLuaErrors();
+  });
+
+  test('T4-SE-03: Standalone Azeroth Map (TransitMapFrame 760x520) — continents, live calibrated vessels, side-by-side route preview with DB2 vessel curves & Alternative swap', () => {
+    const s = createSession({ faction: 'Alliance', class: 'WARRIOR', pos: { map: 0, x: A.SW.x, y: A.SW.y }, bindLocation: 'Stormwind', knownTaxi: 'all', epochs: 'clear' });
+    // a wide desktop (the side-by-side layout needs one) and the name the real client gives the isle's map
+    s.exec('UIParent:SetSize(1920, 1080); __e2eMapNames[2521] = "Zephras Isle"');
+    assert.equal(s.json('iZeroth == nil and not (Transit.Phone and Transit.Phone.ModeOn and Transit.Phone.ModeOn())'), true, 'standalone: no iZeroth phone is loaded');
+    const t0 = s.now();
+    // live-synced boats and an airship that is in flight over Zephras Isle (cycle ~150 s of 358.8 s)
+    s.setEpochs({ SW_AU: { e: t0 - 30, acc: 0.3 }, MH_TH: { e: t0 - 40, acc: 0.3 }, ZI_DA: { e: t0 - 150, acc: 0.3 } });
+    const markers = () => s.json(`(function()
+      local out, root = {}, TransitMapFrame
+      for _, f in ipairs(__mock.frames) do
+        if f.vname and f.__shown ~= false then
+          local cur, inside = f, false
+          for _ = 1, 32 do if not cur then break end; if cur == root then inside = true; break end; cur = cur.__parent end
+          local p = f.__points and f.__points[1]
+          if inside and p then out[#out + 1] = { name = f.vname, docked = f.vdocked, cal = f.vcal, x = p.x, y = p.y } end
+        end
+      end
+      return out
+    end)()`);
+    const liveNames = (map) => s.json(`(function() local o = {} for i, v in ipairs(Transit.Clock.LiveVessels(Transit.State.Now(), ${map})) do o[i] = tostring(v.vessel or v.label) end table.sort(o) return o end)()`);
+
+    // ToggleMap opens the 760 x 520 window on the player's continent
+    assert.equal(s.json('Transit.PhoneMap.IsShown()'), false);
+    s.exec('Transit.UI.ToggleMap()');
+    s.advance(0.6);
+    assert.deepEqual([s.json('TransitMapFrame:GetWidth()'), s.json('TransitMapFrame:GetHeight()')], [760, 520]);
+    let st = s.json('Transit.PhoneMap.State()');
+    assert.equal(st.floating, true);
+    assert.deepEqual([st.id, st.title, st.art, st.player], [1415, 'Eastern Kingdoms', true, true]);
+    assert.ok(st.tiles > 0);
+    assert.ok(markers().some(m => m.name === 'The Lady Mehley'), 'the Stormwind-Auberdine ferry is on the Eastern Kingdoms map: ' + JSON.stringify(markers()));
+
+    // the continent chips: Eastern Kingdoms, Kalimdor, Zephras Isle
+    const want = [[1, 1415, 'Eastern Kingdoms', 0], [2, 1414, 'Kalimdor', 1], [3, 2521, 'Zephras Isle', 2991]];
+    for (const [chip, id, title, inst] of want) {
+      s.exec(`__script(Transit.PhoneMap.Chip(${chip}), "OnClick")`);
+      s.advance(0.6);
+      st = s.json('Transit.PhoneMap.State()');
+      assert.deepEqual([st.id, st.title, st.kind, st.art], [id, title, 'continent', true], `chip ${chip}`);
+      // every vessel the clock puts on this continent is a marker (the window shows them all inside the view)
+      const live = liveNames(inst), mk = markers().map(m => m.name).sort();
+      assert.ok(mk.every(n => live.includes(n)), `${title}: markers ${mk} are all live vessels ${live}`);
+      assert.equal(st.vessels, mk.length);
+    }
+    // Zephras Isle: the airship is calibrated, in flight, and its marker moves with the clock
+    const sky = markers().filter(m => m.name === 'Skycutter');
+    assert.equal(sky.length, 1, 'the Skycutter is flying over the isle');
+    assert.equal(sky[0].cal, true, 'live synced');
+    assert.equal(sky[0].docked, false);
+    s.advance(6);
+    const sky2 = markers().filter(m => m.name === 'Skycutter');
+    assert.equal(sky2.length, 1);
+    assert.ok(Math.hypot(sky2[0].x - sky[0].x, sky2[0].y - sky[0].y) > 1, 'the marker moved: ' + JSON.stringify([sky[0], sky2[0]]));
+    s.exec('Transit.UI.ToggleMap()');
+    s.advance(0.6);
+    assert.equal(s.json('Transit.PhoneMap.IsShown()'), false, 'ToggleMap closes it again');
+
+    // the route sheet first, then its Map button: preview next to the sheet, no overlap
+    s.exec(`Transit.RouteSheet.PlanTo(${luaVal(A.AU)})`);
+    s.waitForSheet();
+    s.advance(1);                                       // the sheet's fade-in has finished
+    assert.deepEqual(s.json('{ shown = Transit.PhoneMap.IsShown(), preview = Transit.PhoneMap.State().preview }'), { shown: false, preview: true }, 'the sheet hands its itinerary to the map even before the map is up');
+    s.exec('__script(Transit.RouteSheet.Surface:View().mapBtn, "OnClick")');
+    s.advance(0.6);
+    st = s.json('Transit.PhoneMap.State()');
+    assert.equal(st.preview, true, 'the sheet previews the selected itinerary on the map before Start');
+    assert.equal(s.json('Transit.Nav.Trip()'), null, 'nothing is being followed');
+    const box = (name) => s.json(`(function() local f = ${name}; local p = f.__points[#f.__points]; local half = f:GetWidth() / 2
+      local cx = UIParent:GetWidth() / 2 + p.x
+      return { w = f:GetWidth(), left = cx - half, right = cx + half, point = p.point, x = p.x } end)()`);
+    const sheet = box('TransitRouteSheet'), map = box('TransitMapFrame');
+    assert.equal(sheet.w, 440);
+    assert.equal(map.w, 760);
+    assert.ok(sheet.right < map.left, `sheet [${sheet.left}, ${sheet.right}] and map [${map.left}, ${map.right}] do not overlap`);
+    assert.ok(sheet.left >= 0 && map.right <= 1920, 'both fit on the screen');
+
+    // DB2 sea trajectory: the boat leg is drawn as a curve, not a straight line between the docks
+    const strokes = (alt) => s.json(`(function()
+      local p = Transit.PhoneMap.GetPreview()
+      local out = Transit.RouteGeometry.Strokes(Transit.RouteGeometry.PreviewTrip(p), Transit.Catalog.MapCorners(1415), { maxLines = 600 })
+      local vs, n = {}, 0
+      for i = 1, out.n do if out[i].vessel then vs[#vs + 1] = #out[i].pts / 2 end; n = n + #out[i].pts / 2 end
+      return { which = p.which, vessel = vs, points = n, lines = Transit.PhoneMap.State().lines, sel = Transit.RouteSheet.State().sel }
+    end)()`);
+    const a1 = strokes();
+    assert.equal(a1.which, 1);
+    assert.equal(a1.sel, 1);
+    assert.ok(a1.vessel.length >= 1 && Math.max(...a1.vessel) >= 8, 'a curved DB2 ferry trajectory: ' + JSON.stringify(a1));
+    assert.ok(a1.lines > 0);
+    // swapping to Alternative 2 (the Portal / Menethil ferry route) BEFORE Start redraws the preview
+    const chips = s.json('Transit.RouteSheet.State().chips');
+    assert.equal(chips.length >= 2, true);
+    s.exec('Transit.RouteSheet.Select(2)');
+    s.waitForSheet();
+    s.advance(0.6);
+    const a2 = strokes();
+    assert.equal(a2.which, 2);
+    assert.equal(a2.sel, 2);
+    assert.ok(a2.vessel.length >= 1 && Math.max(...a2.vessel) >= 8, 'Alternative 2 (portal, tram, Menethil ferry) draws its own curved ferry: ' + JSON.stringify(a2));
+    assert.notDeepEqual(a2.vessel, a1.vessel, 'a different ferry trajectory than Alternative 1');
+    assert.notEqual(a2.lines, a1.lines, 'the map redraws for Alternative 2');
+    assert.equal(s.json('Transit.Nav.Trip()'), null, 'still previewing: nothing was started');
+    s.exec('Transit.RouteSheet.Select(1)');
+    s.waitForSheet();
+    s.advance(0.6);
+    assert.equal(strokes().lines, a1.lines, 'back on Alternative 1');
+
+    // the Zephras airship: its DB2 curve is drawn on both continents it touches
+    s.exec('Transit.RouteSheet.Clear(); Transit.RouteSheet.Close()');
+    s.advance(0.6);
+    s.exec(`${zephrasDest}; Transit.RouteSheet.PlanTo(__zi)`);
+    s.waitForSheet();
+    s.advance(0.6);
+    const air = s.json(`(function()
+      local p = Transit.PhoneMap.GetPreview()
+      local trip, o = Transit.RouteGeometry.PreviewTrip(p), {}
+      for _, id in ipairs({ 1415, 2521 }) do
+        local out = Transit.RouteGeometry.Strokes(trip, Transit.Catalog.MapCorners(id), { maxLines = 600 })
+        local best = 0
+        for i = 1, out.n do if out[i].vessel then best = math.max(best, #out[i].pts / 2) end end
+        o[tostring(id)] = best
+      end
+      return o
+    end)()`);
+    assert.ok(air['1415'] >= 8 && air['2521'] >= 8, 'airship curve on both continents: ' + JSON.stringify(air));
+
+    // closing the sheet cleans the preview off both maps
+    s.exec('Transit.RouteSheet.Close()');
+    s.advance(1);
+    assert.deepEqual(s.json('{ pm = Transit.PhoneMap.GetPreview() == nil, ml = Transit.MapLayer.GetPreview() == nil, lines = Transit.PhoneMap.State().lines, preview = Transit.PhoneMap.State().preview }'),
+      { pm: true, ml: true, lines: 0, preview: false });
+    s.assertNoLuaErrors();
+  });
+
+  test('T4-SE-04: Terrain-lookahead compass Pill (W=430) — CCW arrow across the 4 headings, curved lookahead, lift prompt, sound cues; live Departures dwell countdown & filters', () => {
+    const s = createSession({ faction: 'Alliance', class: 'WARRIOR', pos: { map: 0, x: A.SW.x, y: A.SW.y }, bindLocation: 'Stormwind', knownTaxi: 'all', epochs: 'clear' });
+    // a recording PlaySound, and a GetPlayerFacing the test steers
+    s.exec('__sounds = {}; PlaySound = function(id) __sounds[#__sounds + 1] = id end; __facing = 0; GetPlayerFacing = function() return __facing end');
+    const follow = () => {
+      s.exec(`Transit.Nav.Plan(${luaVal(A.SW_INN)}, function(res, ctx) Transit.Nav.Follow(${luaVal(A.SW_INN)}, res, 1, ctx) end)`);
+      s.drainJobs();
+      s.advance(0.3);
+    };
+    // the followed path: a curved 5-point route from where the player stands, with a lift on the second bend. Main's re-plan clock is parked.
+    const X = A.SW.x, Y = A.SW.y;
+    const curved = `Transit.Spirit.Stop(); Transit.Nav.Trip().lastPlan = 1e9
+      Transit.Spirit.Start({ { x = ${X}, y = ${Y} }, { x = ${X + 20}, y = ${Y} }, { x = ${X + 20}, y = ${Y + 30}, kind = "elevator", label = "The Great Lift" },
+        { x = ${X + 60}, y = ${Y + 30} }, { x = ${X + 60}, y = ${Y + 80} } }, 0)`;
+    follow();
+    assert.equal(s.json('#Transit.Nav.Trip().res.best.legs'), 1, 'the inn is a single ground leg');
+    s.exec(curved);
+    s.advance(0.5);
+    assert.equal(s.json('Transit.Pill.IsShown()'), true);
+    assert.equal(s.json('TransitPill:GetWidth()'), 430, 'the pill is 430 wide');
+    const wrap = (a) => { a = (a + Math.PI) % (2 * Math.PI); if (a < 0) a += 2 * Math.PI; return a - Math.PI; };
+    const near = (a, b, msg) => assert.ok(Math.abs(wrap(a - b)) < 1e-6, `${msg}: ${a} vs ${b}`);
+    // line1 sits right of the compass badge (84) while the arrow shows, back at 52 once it hides
+    const line1x = () => s.json(`(function() local f, t = Transit.Pill.Frame(), Transit.Pill.State().line1
+      for _, fs in ipairs(__mock.fontStrings) do if fs.__parent == f and fs.__text == t then return fs.__points[1].x end end end)()`);
+
+    // the 28 yd lookahead point of the fresh path: 20 yd to the first bend, then 8 yd along the second leg
+    const look0 = { x: X + 20, y: Y + 8 };
+    for (const f of [0, Math.PI / 2, Math.PI, 3 * Math.PI / 2]) {
+      s.exec(`__facing = ${f}`);
+      s.advance(0.3);
+      const a = s.json('Transit.Pill.Arrow()');
+      assert.equal(a.shown, true);
+      assert.equal(a.lookahead, true, 'aimed along the terrain path, not the straight line to the inn');
+      assert.ok(Math.abs(a.targetX - look0.x) < 1e-6 && Math.abs(a.targetY - look0.y) < 1e-6, `target ${a.targetX}, ${a.targetY}`);
+      near(a.angle, wrap(Math.atan2(look0.y - Y, look0.x - X) - f), `facing ${f}`);
+    }
+    assert.equal(line1x(), 84, 'text makes room for the compass badge');
+    // tracks the lookahead along the curve: the player on the first bend sees the point 28 yd on (all of it on the second leg)
+    s.exec(`__facing = 0; __mock.px, __mock.py = ${X + 20}, ${Y}; Transit.Nav.Trip().lastPlan = 1e9`);
+    s.advance(0.4);
+    let a = s.json('Transit.Pill.Arrow()');
+    assert.equal(a.lookahead, true);
+    assert.ok(Math.abs(a.targetX - (X + 20)) < 1e-6 && Math.abs(a.targetY - (Y + 28)) < 1e-6, `bend 1: ${a.targetX}, ${a.targetY}`);
+    near(a.angle, wrap(Math.atan2(28, 0)), 'straight west of the player');
+    // the lift prompt: within 40 yd of the lift the second line leads with it
+    assert.match(s.json('Transit.Spirit.hint'), /^Take The Great Lift$/);
+    assert.match(s.json('Transit.Pill.State().line2'), /^Take The Great Lift · [\d,]+ yd$/, 'Spirit.hint -> "Take ..."');
+    // further along the lookahead turns the next bend
+    s.exec(`__mock.px, __mock.py = ${X + 20}, ${Y + 30}; Transit.Nav.Trip().lastPlan = 1e9`);
+    s.advance(0.4);
+    a = s.json('Transit.Pill.Arrow()');
+    assert.ok(Math.abs(a.targetX - (X + 48)) < 1e-6 && Math.abs(a.targetY - (Y + 30)) < 1e-6, `bend 2: ${a.targetX}, ${a.targetY}`);
+    // < 3 yd from the path's end: the arrow hides and the text shifts back
+    s.exec(`__mock.px, __mock.py = ${X + 60}, ${Y + 79}; Transit.Nav.Trip().lastPlan = 1e9`);
+    s.advance(0.4);
+    a = s.json('Transit.Pill.Arrow()');
+    assert.equal(a.shown, false, 'within 3 yd of the end the arrow hides');
+    assert.equal(line1x(), 52, 'layoutText(false): the text moves back left');
+    // on a taxi: no arrow either
+    s.exec(`__mock.px, __mock.py = ${X + 20}, ${Y + 30}; Transit.Nav.Trip().lastPlan = 1e9`);
+    s.advance(0.4);
+    assert.equal(s.json('Transit.Pill.Arrow().shown'), true);
+    assert.equal(line1x(), 84);
+    s.setTaxi(true);
+    s.advance(0.4);
+    assert.equal(s.json('Transit.Pill.Arrow().shown'), false, 'riding a taxi hides the arrow');
+    assert.equal(line1x(), 52);
+    s.setTaxi(false);
+
+    // sound cue: exactly one on arrival ...
+    assert.deepEqual(s.json('__sounds'), []);
+    s.arriveAtStop(A.SW_INN, { dist: 2 });
+    s.advance(0.5);
+    assert.equal(s.json('Transit.Nav.Trip()'), null);
+    assert.equal(s.json('Transit.Pill.State().line1'), 'You have arrived');
+    s.advance(4.5);
+    assert.equal(s.json('#__sounds'), 1, 'one arrival cue');
+    assert.equal(s.json('Transit.Pill.IsShown()'), false);
+    // ... none once "Sound cues" is switched off, and no failure recorded either way
+    s.exec('Transit.Nav.SetSetting("sounds", false)');
+    assert.equal(s.json('TransitDB.ui.sounds'), false);
+    s.setPos(0, X, Y);
+    follow();
+    s.arriveAtStop(A.SW_INN, { dist: 2 });
+    s.advance(5);
+    assert.equal(s.json('Transit.Nav.Trip()'), null, 'arrived again');
+    assert.equal(s.json('#__sounds'), 1, 'sounds = false: the second arrival is silent');
+    assert.equal(s.json('next(Transit.failures) == nil'), true, 'WS.failures stays empty');
+    s.assertNoLuaErrors();
+
+    // --- the Departures board: live dwell countdown, then it leaves; the vessel filters ---
+    const t1 = s.now();
+    s.setEpochs({ TRAM_N: { e: t1 - 5, acc: 0.3 }, ZI_DA: { e: t1 - 20, acc: 0.3 }, MH_TH: { e: t1 - 100, acc: 0.3 } });
+    s.exec('Transit.Departures.Open()');
+    s.advance(1.2);
+    assert.deepEqual([s.json('TransitDeparturesFrame:GetWidth()'), s.json('TransitDeparturesFrame:GetHeight()')], [460, 520]);
+    const board = () => s.json(`(function() local o = {} for i = 1, 30 do local r = Transit.Departures.Row(i)
+      if r and r:IsShown() then o[#o + 1] = { kind = r.data.kind, route = r.data.route, title = r.title:GetText(), time = r.time:GetText(), sub = r.sub:GetText() } end end return o end)()`);
+    const chip = (f) => { s.exec(`__script(Transit.Departures.Chip(${luaVal(f)}), "OnClick")`); s.advance(0.2); };
+    const dwellLeft = (b) => { const m = /leaves in (\d+):(\d\d)/.exec(b.sub); return m ? Number(m[1]) * 60 + Number(m[2]) : null; };
+    const zep = () => board().find(r => r.route === 'ZI_DA' && r.time === 'boarding');
+    const first = zep();
+    assert.ok(first, 'the Skycutter is boarding at Dalaran');
+    assert.equal(first.kind, 'zeppelin');
+    let prev = dwellLeft(first);
+    assert.ok(prev >= 37 && prev <= 40, `dwell left ${prev}`);
+    for (let i = 0; i < 6; i++) {
+      s.advance(1);
+      const left = dwellLeft(zep());
+      assert.equal(left, prev - 1, 'the dwell counts down one second at a time');
+      prev = left;
+    }
+    // once the dwell has run out it is no longer "boarding"; the next run is a full countdown away
+    s.advance(prev - 1);
+    assert.equal(dwellLeft(zep()), 1, 'one second of dwell left: still boarding');
+    s.advance(1.6);                                     // departsIn elapsed: it flips at once, without waiting for the 10 s refetch
+    assert.equal(zep(), undefined, 'the airship left the dock');
+    const next = board().find(r => r.route === 'ZI_DA' && r.title.startsWith('Dalaran'));
+    assert.match(next.time, /^\d+:\d\d$/);
+    assert.ok(Number(next.time.split(':')[0]) >= 4, 'the next departure from Dalaran is minutes away: ' + next.time);
+    // the vessel filters
+    chip('all');
+    const kinds = new Set(board().map(r => r.kind));
+    assert.deepEqual([...kinds].sort(), ['boat', 'tram', 'zeppelin']);
+    for (const [f, k] of [['boat', 'boat'], ['zeppelin', 'zeppelin'], ['tram', 'tram']]) {
+      chip(f);
+      const rows = board();
+      assert.ok(rows.length > 0, `${f} filter lists rows`);
+      assert.ok(rows.every(r => r.kind === k), `${f} filter only lists ${k}s: ` + JSON.stringify(rows.map(r => r.kind)));
+    }
+    s.assertNoLuaErrors();
+  });
+});
