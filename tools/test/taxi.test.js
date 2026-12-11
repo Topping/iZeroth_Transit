@@ -815,3 +815,119 @@ test('Main: computePolys draws fly legs along the DB2 flight path (crooked curve
   assert.ok(fly.length >= 1, JSON.stringify(o.legs));
   for (const l of fly) assert.ok(l.n >= 3, `fly leg ${JSON.stringify(l)} has a crooked polyline`);
 });
+
+test('State.Speeds & KnownTaxi(true): standing-mounted speed detection and walk-by discovery on unvisited continent', () => {
+  const h = boot(`
+    local mounted = true
+    local maxRun = 14
+    IsMounted = function() return mounted end
+    GetUnitSpeed = function() return 0, mounted and maxRun or 7, 4.5, 4.7 end
+    __setMount = function(on, spd) mounted = on; if spd then maxRun = spd end end
+    GetTaxiMapID = function() return 1414 end
+    TaxiNodeGetType = function() return "CURRENT" end
+    C_TaxiMap.GetAllTaxiNodes = function(m)
+      if m == 1414 then return { { nodeID = 23, state = 0, slotIndex = 1 } } end
+      return {}
+    end
+    ERR_NEWTAXIPATH = "New flight path discovered!"
+  `);
+  const o = h.json(`(function()
+    __fire("ADDON_LOADED", "iZeroth_Transit")
+    __fire("PLAYER_LOGIN")
+    -- Standing still on an epic mount right after install: Speeds() immediately sees 14 yd/s and remembers it
+    local sp1 = Transit.State.Speeds()
+    __setMount(false)
+    local sp2 = Transit.State.Speeds()
+    -- Scan Kalimdor (1414), then take zeppelin to EK (map 0, unscanned) and walk past Undercity FP (node 11)
+    __mock.px, __mock.py, __mock.inst = 1677.6, -4315.7, 1
+    __fire("TAXIMAP_OPENED")
+    __mock.px, __mock.py, __mock.inst = 1568.6, 268.0, 0
+    __fire("UI_INFO_MESSAGE", 1, "New flight path discovered!")
+    local kt, count, note = Transit.State.KnownTaxi(true)
+    return { m1 = sp1.mounted, m2 = sp2.mounted, count = count, has11 = kt[11] == true, has75 = kt[75] == true, note = note }
+  end)()`);
+  assert.equal(o.m1, 14, 'standing still mounted detects 14 yd/s from GetUnitSpeed run return');
+  assert.equal(o.m2, 14, 'mount speed remains remembered after dismounting');
+  assert.equal(o.count, 2, 'Orgrimmar + walk-by Undercity recorded');
+  assert.equal(o.has11, true);
+  assert.equal(o.has75, true, 'unscanned EK flight masters remain optimistically included until TAXIMAP_OPENED on EK');
+});
+
+test('RouteSheet & Main: unscanned-taxi notice auto-replans on TAXIMAP_OPENED, and pureground clears on flight landing', () => {
+  const h = boot(`
+    IsMounted = function() return true end
+    GetUnitSpeed = function() return 0, 14, 4.5, 4.7 end
+    GetTaxiMapID = function() return 1415 end
+    local knownSlots = { [1] = "CURRENT", [2] = "REACHABLE", [3] = "REACHABLE" }
+    TaxiNodeGetType = function(i) return knownSlots[i] end
+    C_TaxiMap.GetAllTaxiNodes = function(m)
+      if m == 1415 then
+        return {
+          { nodeID = 11, state = 0, slotIndex = 1 },
+          { nodeID = 21, state = 1, slotIndex = 2 },
+          { nodeID = 75, state = 1, slotIndex = 3 },
+        }
+      end
+      return {}
+    end
+  `);
+  const o = h.json(`(function()
+    __fire("ADDON_LOADED", "iZeroth_Transit")
+    __fire("PLAYER_LOGIN")
+    -- Chillwind Camp -> Thorium Point before any Flight Master has been opened (taxiCount == 0)
+    __mock.px, __mock.py, __mock.inst = 931.3, -1430.1, 0
+    local thorium = { key = "fp:fp75", name = "Thorium Point", map = 0, x = -6554.9, y = -1100.0 }
+    Transit.RouteSheet.PlanTo(thorium)
+    for i = 1, 400 do __tick(0.05); local s = Transit.RouteSheet.State(); if s.shown and not s.loading then break end end
+    local before = Transit.RouteSheet.State()
+    -- Player opens Flight Master while RouteSheet is shown -> auto-replans to Flight and hides notice
+    __fire("TAXIMAP_OPENED")
+    for i = 1, 400 do __tick(0.05); local s = Transit.RouteSheet.State(); if not s.loading and s.legs and #s.legs >= 2 then break end end
+    local after = Transit.RouteSheet.State()
+
+    -- Now test following a pureground Flight alternative (Alliance Goldshire -> near Sentinel Hill at 14 yd/s)
+    Transit.RouteSheet.Close()
+    __mock.faction = "Alliance"
+    local c = Transit.State.CharDB()
+    c.taxi = { [2] = true, [4] = true }
+    c.taxiConts = { [0] = true }
+    c.taxiFromFlightMaster = true
+    __mock.px, __mock.py, __mock.inst = -9465, 62, 0
+    local sentinel = { key = "pt:sentinel", name = "Westfall Farm", map = 0, x = -10750, y = 1120 }
+    Transit.RouteSheet.PlanTo(sentinel)
+    for i = 1, 400 do __tick(0.05); local s = Transit.RouteSheet.State(); if s.shown and not s.loading then break end end
+    local alts = Transit.RouteSheet.State().chips
+    -- Select Option 2 (Flight alternative, banned = {"pureground"}) and Start
+    Transit.RouteSheet.Select(2)
+    Transit.RouteSheet.Follow()
+    for i = 1, 80 do __tick(0.05) end
+    local trip = Transit.Nav.Trip()
+    local hadPureBefore = trip and trip.bans and trip.bans.keys and trip.bans.keys.pureground == true
+    -- Simulate flying and landing at Sentinel Hill FP (-10628.9, 1036.7 -> ~147 yd from Westfall Farm)
+    __mock.taxi = true
+    __tick(1)
+    __mock.px, __mock.py, __mock.inst, __mock.taxi = -10628.9, 1036.7, 0, false
+    __tick(1)
+    for i = 1, 200 do __tick(0.05) end
+    local hadPureAfter = trip and trip.bans and trip.bans.keys and trip.bans.keys.pureground == true
+    local postLandModes = trip and trip.res and trip.res.best and Transit.Router.ModeSeq(trip.res.best.legs) or "none"
+    return {
+      beforeNotice = before.taxiNotice,
+      beforeModes = before.legs and before.legs[1] and before.legs[1].mode,
+      afterNotice = after.taxiNotice,
+      afterLegModes = after.legs and { after.legs[1].mode, after.legs[2] and after.legs[2].mode },
+      chips = alts,
+      hadPureBefore = hadPureBefore,
+      hadPureAfter = hadPureAfter,
+      postLandModes = postLandModes,
+    }
+  end)()`);
+  assert.match(o.beforeNotice || '', /No flight paths recorded/);
+  assert.equal(o.beforeModes, 'ride');
+  assert.equal(o.afterNotice, undefined, 'taxiNotice disappears once flight paths are recorded');
+  assert.deepEqual(o.afterLegModes, ['ride', 'fly'], 'auto-replans to Ride -> Undercity + Fly -> Thorium Point');
+  assert.ok(o.chips.length >= 2 && /Flight/.test(o.chips[1].label), 'Flight alternative chip offered when Ride is best: ' + JSON.stringify(o.chips));
+  assert.equal(o.hadPureBefore, true, 'pureground ban active before taking flight');
+  assert.equal(o.hadPureAfter, false, 'pureground ban cleared on landing so final walk to destination succeeds');
+  assert.equal(o.postLandModes, 'walk', 'post-landing replan walks the final 150 yd directly without flying away');
+});

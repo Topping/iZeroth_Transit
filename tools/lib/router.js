@@ -43,6 +43,8 @@ const DEFAULT_PARAMS = {
   hearthCast: 10,
   teleportCast: 10,
   detour: 1.3,          // straight line -> walked, where there is no walk net
+  longDetourStart: 2500, // yd: beyond local one-zone distance, unmeasured straight lines incur cross-zone mountain/road detour
+  longDetourExtra: 0.45,
   attachHubs: 15,       // nearest usable hubs joined to a start/landing point and to the destination
   flightSplitMinSave: 20, // s: a land-and-rebook split must beat the one-click flight by this much to be offered
   rebookWalkYards: 1200,  // yd: with re-booking suppressed, a walk this short from a landing still cannot board a flight
@@ -208,6 +210,7 @@ function search(graph, ctx, params, bans) {
   const active = h => usable(h) && (h.kind === 'fp' ? fpOk(h) : h.kind === 'dock' ? routeOk(P.routeByKey.get(h.route)) : (P.portalsFrom.get(h.id) || []).some(p => p.faction & side));
 
   const noSplit = ctx.allowSplitFlights === false || banKey.has('nosplit');
+  const pureGroundBan = banKey.has('pureground');
   const flightTimes = ctx.flightTimes || {};
   const clicks = makeClicks(P, side, cls, fpOk, params, flightTimes);
 
@@ -283,11 +286,19 @@ function search(graph, ctx, params, bans) {
 
   // yards weighs the leg (time-equivalent over terrain); phys (physical yards) is shown on the leg
   function groundLeg(from, fromPos, mountedNow, to, toPos, yards, t, phys, how) {
+    const k = from[0];
+    const preTransit = pureGroundBan && (k === 'O' || k === 'p' || k === 'q');
+    if (preTransit && to === 'D') return;
     const useMount = !!mountSpeed && (mountedNow || yards > params.mountUpMinYards);
     const extra = useMount && !mountedNow ? params.mountUp : 0;
     const arr = t + extra + yards / (useMount ? mountSpeed : run);
-    const nofly = noSplit && (from[0] === 'f' || from[0] === 'v') && yards <= params.rebookWalkYards;
-    const target = to === 'D' ? 'D' : (nofly ? (useMount ? 'v:' : 'f:') : (useMount ? 'w:' : 'g:')) + to;
+    let target;
+    if (preTransit) {
+      target = (useMount ? 'q:' : 'p:') + to;
+    } else {
+      const nofly = noSplit && (k === 'f' || k === 'v') && yards <= params.rebookWalkYards;
+      target = to === 'D' ? 'D' : (nofly ? (useMount ? 'v:' : 'f:') : (useMount ? 'w:' : 'g:')) + to;
+    }
     relax(from, target, arr, { mode: useMount ? 'ride' : 'walk', from: fromPos, to: toPos, depart: t, arrive: arr, yards: phys !== undefined ? phys : yards, how });
   }
 
@@ -301,7 +312,7 @@ function search(graph, ctx, params, bans) {
     const kind = st[0];
 
     // every other state is on the ground
-    const mountedNow = kind === 'w' || kind === 'v';
+    const mountedNow = kind === 'w' || kind === 'v' || kind === 'q';
     if (kind === 'O' || kind === 'X') {
       for (const a of attach(st)) groundLeg(st, p, mountedNow, a.to, a.to === 'D' ? dest : P.hubById.get(a.to), a.yards, t, a.phys, a.how);
     } else {
@@ -478,6 +489,7 @@ function directBans(res, runs, base) {
 }
 const hasFly = res => res.legs.some(l => l.mode === 'fly');
 const anySplit = res => res.legs.some(l => l.splitFlight);
+const walkYardsOf = legs => legs.reduce((s, l) => s + (NON_GROUND.includes(l.mode) ? 0 : (l.yards || 0)), 0);
 
 // ctx.bans (optional) applies to the best and to every alternative (user settings, a followed alternative)
 function plan(graph, a, b) {
@@ -526,17 +538,40 @@ function plan(graph, a, b) {
     const allModes = Array.from(new Set(nonGround.map(l => l.mode)));
     if (allModes.length > 1) cands.push({ modes: allModes, keys: [] });
     cands.push({ modes: NON_GROUND, keys: [] });
+  } else {
+    // best is pure ground: surface the fastest hands-free / transit alternatives (flights, boats, hearth, portals)
+    cands.push({ modes: [], keys: ['pureground'] });
   }
-  for (const c of cands) {
+  const bestWalk = !nonGround.length ? walkYardsOf(best.legs) : 0;
+  const maxPureSec = !nonGround.length ? Math.max(best.seconds * 1.75, best.seconds + 240) : 0;
+  let pureSkips = 0;
+  for (let ci = 0; ci < cands.length; ci++) {
+    const c = cands[ci];
     if (alternatives.length >= 2) break;
     const alt = search(graph, ctx, params, mergeBans(base, c.modes, c.keys));
     if (!alt) continue;
+    const firstVeh = alt.legs.find(l => NON_GROUND.includes(l.mode));
+    if (!nonGround.length) {
+      const tooMuchWalk = walkYardsOf(alt.legs) >= bestWalk * 0.8 - 1e-9;
+      const tooSlow = alt.seconds > maxPureSec + 1e-9;
+      if (tooMuchWalk || tooSlow) {
+        if (tooMuchWalk && firstVeh && firstVeh._key && pureSkips < 3 && !c.keys.includes(firstVeh._key)) {
+          pureSkips++;
+          cands.push({ modes: c.modes, keys: c.keys.concat([firstVeh._key]) });
+        }
+        continue;
+      }
+    }
     if (ctx.allowSplitFlights !== false) tagSplits(alt, params, splitRuns(alt, params));
     const k = altKey(alt.legs);
     if (seen.has(k)) continue;
     seen.add(k);
     alt.banned = c.modes.concat(c.keys);
     alternatives.push(alt);
+    if (!nonGround.length && alternatives.length === 1 && firstVeh) {
+      cands.push({ modes: [firstVeh.mode], keys: ['pureground'] });
+      if (firstVeh._key) cands.push({ modes: [], keys: ['pureground', firstVeh._key] });
+    }
   }
   if (alternatives.length === 2 && !directAlt && alternatives[1].arrive < alternatives[0].arrive) alternatives.reverse();
   return { best, alternatives };

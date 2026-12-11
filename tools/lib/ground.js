@@ -18,7 +18,12 @@
 
 function makeGround(regions, params) {
   const detour = (params && params.detour) || 1.3;
+  const longStart = (params && params.longDetourStart) || 2500;
+  const longExtra = (params && params.longDetourExtra) || 0;
   const terrain = params && params.terrain;
+  function nonetYards(straight) {
+    return straight * detour + (longExtra > 0 && straight > longStart ? (straight - longStart) * longExtra : 0);
+  }
   function regionOf(side, p) {
     for (const r of regions || []) {
       if (r.map !== p.map) continue;
@@ -40,7 +45,7 @@ function makeGround(regions, params) {
       if (ty === false) return null;
       if (typeof ty === 'number') return { yards: ty, physical: typeof phys === 'number' ? phys : ty, how: 'terrain', straight };
     }
-    return { yards: straight * detour, how: 'nonet', straight };
+    return { yards: nonetYards(straight), how: 'nonet', straight };
   }
   // Same rules as yards(), as [yards, physical, how] (null when there is no ground way): mirrors Core/Ground.lua
   // yardsFast, which returns the scalars without a table (physical = yards where no terrain cost is known).

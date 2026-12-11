@@ -27,7 +27,8 @@ local floor, sqrt, fmod, huge = math.floor, math.sqrt, math.fmod, math.huge
 R.LONG_WAIT = 45             -- s: a transport wait longer than this earns an alternative without that route
 R.DEFAULT_PARAMS = {
     fmInteract = 8, flightStop = 0, mountUp = 3, mountUpMinYards = 60, loading = 8,
-    hearthCast = 10, teleportCast = 10, detour = 1.3, attachHubs = 15, flightSplitMinSave = 20, rebookWalkYards = 1200,
+    hearthCast = 10, teleportCast = 10, detour = 1.3, longDetourStart = 2500, longDetourExtra = 0.45,
+    attachHubs = 15, flightSplitMinSave = 20, rebookWalkYards = 1200,
 }
 local NON_GROUND = { "fly", "boat", "zeppelin", "tram", "portal", "hearth", "teleport" }
 local IS_NON_GROUND = {}
@@ -314,6 +315,7 @@ local function search(graph, ctx, params, bans)
     end
 
     local noSplit = ctx.allowSplitFlights == false or banKey.nosplit == true
+    local pureGroundBan = banKey.pureground == true
     local flightTimes = ctx.flightTimes or {}
     local clicks = makeClicks(P, side, cls, known, fpOk, params, flightTimes)
 
@@ -407,12 +409,19 @@ local function search(graph, ctx, params, bans)
 
     -- yards weighs the leg (time-equivalent over terrain); phys (physical yards) is shown on the leg
     local function groundLeg(from, fromPos, mountedNow, to, toPos, yards, t, phys, how)
+        local k = string.sub(from, 1, 1)
+        local preTransit = pureGroundBan and (k == "O" or k == "p" or k == "q")
+        if preTransit and to == "D" then return end
         local useMount = mountSpeed ~= nil and (mountedNow or yards > params.mountUpMinYards)
         local extra = (useMount and not mountedNow) and params.mountUp or 0
         local arr = t + extra + yards / (useMount and mountSpeed or run)
-        local k = string.sub(from, 1, 1)
-        local nofly = noSplit and (k == "f" or k == "v") and yards <= params.rebookWalkYards
-        local target = (to == "D") and "D" or ((nofly and (useMount and "v:" or "f:") or (useMount and "w:" or "g:")) .. to)
+        local target
+        if preTransit then
+            target = (useMount and "q:" or "p:") .. to
+        else
+            local nofly = noSplit and (k == "f" or k == "v") and yards <= params.rebookWalkYards
+            target = (to == "D") and "D" or ((nofly and (useMount and "v:" or "f:") or (useMount and "w:" or "g:")) .. to)
+        end
         -- the leg table is built only for an edge that improves its target (most do not)
         if closed[target] then return end
         local cur = dist[target]
@@ -434,7 +443,7 @@ local function search(graph, ctx, params, bans)
             local kind = string.sub(st, 1, 1)
             do
                 -- every other state is on the ground
-                local mountedNow = kind == "w" or kind == "v"
+                local mountedNow = kind == "w" or kind == "v" or kind == "q"
                 if kind == "O" or kind == "X" then
                     for _, a in ipairs(attach(st)) do
                         groundLeg(st, p, mountedNow, a.to, a.to == "D" and dest or hubById[a.to], a.yards, t, a.phys, a.how)
@@ -704,6 +713,11 @@ local function directBans(res, runs, base)
 end
 local function hasFly(res) for _, l in ipairs(res.legs) do if l.mode == "fly" then return true end end return false end
 local function anySplit(res) for _, l in ipairs(res.legs) do if l.splitFlight then return true end end return false end
+local function walkYardsOf(legs)
+    local y = 0
+    for _, l in ipairs(legs) do if not IS_NON_GROUND[l.mode] then y = y + (l.yards or 0) end end
+    return y
+end
 
 -- ctx.bans (optional) applies to the best and to every alternative (user settings, a followed alternative)
 function R.Plan(graph, ctx)
@@ -765,21 +779,59 @@ function R.Plan(graph, ctx)
         for _, l in ipairs(nonGround) do if not has[l.mode] then has[l.mode] = true; allModes[#allModes + 1] = l.mode end end
         if #allModes > 1 then cands[#cands + 1] = { modes = allModes, keys = {} } end
         cands[#cands + 1] = { modes = NON_GROUND, keys = {} }
+    else
+        -- best is pure ground: surface the fastest hands-free / transit alternatives (flights, boats, hearth, portals)
+        cands[#cands + 1] = { modes = {}, keys = { "pureground" } }
     end
-    for _, b in ipairs(cands) do
+    local bestWalk = (#nonGround == 0) and walkYardsOf(best.legs) or 0
+    local maxPureSec = (#nonGround == 0) and math.max(best.seconds * 1.75, best.seconds + 240) or 0
+    local pureSkips = 0
+    local ci = 1
+    while ci <= #cands do
+        local b = cands[ci]
+        ci = ci + 1
         if #alternatives >= 2 then break end
         HP.MaybeYield()
         local alt = search(graph, ctx, params, mergeBans(ctx.bans, b.modes, b.keys))
         if alt then
-            if ctx.allowSplitFlights ~= false then tagSplits(alt, params, splitRuns(alt, params)) end
-            local k = altKey(alt.legs)
-            if not seen[k] then
-                seen[k] = true
-                local banned = {}
-                for _, m in ipairs(b.modes) do banned[#banned + 1] = m end
-                for _, m in ipairs(b.keys) do banned[#banned + 1] = m end
-                alt.banned = banned
-                alternatives[#alternatives + 1] = alt
+            local firstVeh
+            for _, l in ipairs(alt.legs) do if IS_NON_GROUND[l.mode] then firstVeh = l; break end end
+            local reject = false
+            if #nonGround == 0 then
+                local tooMuchWalk = walkYardsOf(alt.legs) >= bestWalk * 0.8 - 1e-9
+                local tooSlow = alt.seconds > maxPureSec + 1e-9
+                if tooMuchWalk or tooSlow then
+                    reject = true
+                    if tooMuchWalk and firstVeh and firstVeh._key and pureSkips < 3 then
+                        local hasKey = false
+                        local nextKeys = {}
+                        for _, ek in ipairs(b.keys) do
+                            nextKeys[#nextKeys + 1] = ek
+                            if ek == firstVeh._key then hasKey = true end
+                        end
+                        if not hasKey then
+                            pureSkips = pureSkips + 1
+                            nextKeys[#nextKeys + 1] = firstVeh._key
+                            cands[#cands + 1] = { modes = b.modes, keys = nextKeys }
+                        end
+                    end
+                end
+            end
+            if not reject then
+                if ctx.allowSplitFlights ~= false then tagSplits(alt, params, splitRuns(alt, params)) end
+                local k = altKey(alt.legs)
+                if not seen[k] then
+                    seen[k] = true
+                    local banned = {}
+                    for _, m in ipairs(b.modes) do banned[#banned + 1] = m end
+                    for _, m in ipairs(b.keys) do banned[#banned + 1] = m end
+                    alt.banned = banned
+                    alternatives[#alternatives + 1] = alt
+                    if #nonGround == 0 and #alternatives == 1 and firstVeh then
+                        cands[#cands + 1] = { modes = { firstVeh.mode }, keys = { "pureground" } }
+                        if firstVeh._key then cands[#cands + 1] = { modes = {}, keys = { "pureground", firstVeh._key } } end
+                    end
+                end
             end
         end
     end

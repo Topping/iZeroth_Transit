@@ -379,8 +379,20 @@ function S.Speeds()
         return { run = (c.speeds.ghost and median(c.speeds.ghost)) or run * 1.25 }
     end
     local out = { run = run }
+    local mountedNow = flag("IsMounted", IsMounted) and not flag("UnitOnTaxi", UnitOnTaxi, "player")
+        and not flag("IsSwimming", IsSwimming) and not flag("IsFlying", IsFlying)
+    local liveMount
+    if mountedNow then
+        local cur, liveRun = unitSpeeds()
+        liveMount = (liveRun and (not cur or liveRun > cur)) and liveRun or cur
+        if not c.seenMounted and liveMount and liveMount > run + 0.5 then
+            c.seenMounted = true
+            push(c.speeds.mounted, liveMount)
+        end
+    end
     if c.seenMounted then
         local m = median(c.speeds.mounted)
+        if liveMount and (not m or liveMount > m) then m = liveMount end
         if m and m > run + 0.5 then out.mounted = m end
     end
     local form = flag("GetShapeshiftForm", GetShapeshiftForm)
@@ -578,15 +590,19 @@ function S.KnownTaxi(includeUnvisited)
     local out = c.taxi
     if includeUnvisited and not c.taxiFromMapApi and type(c.taxiConts) == "table"
         and TransitGraph and type(TransitGraph.hubs) == "table" then
+        local hasContScans = next(c.taxiConts) ~= nil
         local hasRecordedOnCont = {}
-        for id in pairs(c.taxi) do
-            local m = continentOfTaxiNode(id)
-            if m ~= nil then hasRecordedOnCont[m] = true end
+        if not hasContScans then
+            for id in pairs(c.taxi) do
+                local m = continentOfTaxiNode(id)
+                if m ~= nil then hasRecordedOnCont[m] = true end
+            end
         end
-        if next(c.taxiConts) ~= nil or next(hasRecordedOnCont) ~= nil then
+        if hasContScans or next(hasRecordedOnCont) ~= nil then
             local merged, addedOther = nil, false
             for _, h in ipairs(TransitGraph.hubs) do
-                if h.kind == "fp" and h.taxiNode and h.map ~= nil and not c.taxiConts[h.map] and not hasRecordedOnCont[h.map] and not c.taxi[h.taxiNode] then
+                local scanned = hasContScans and c.taxiConts[h.map] or hasRecordedOnCont[h.map]
+                if h.kind == "fp" and h.taxiNode and h.map ~= nil and not scanned and not c.taxi[h.taxiNode] then
                     if not merged then
                         merged = {}
                         for k, v in pairs(c.taxi) do merged[k] = v end

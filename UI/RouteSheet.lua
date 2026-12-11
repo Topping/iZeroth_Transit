@@ -339,6 +339,23 @@ function View:hideAll()
     self:hideNavOpts()
     if self.suggestBtn then self.suggestBtn:Hide(); self.suggestBtn:Disable() end
     if self.suggestBar then self.suggestBar:Hide() end
+    if self.taxiNotice then self.taxiNotice:Hide() end
+end
+
+function View:ensureTaxiNotice()
+    if self.taxiNotice then return self.taxiNotice end
+    local bar = CreateFrame("Frame", nil, self.body)
+    bar:SetSize(self.W - 40, 26)
+    K.Slice(bar, "rr8", "BACKGROUND", 0):SetVertexColor(C.amber[1], C.amber[2], C.amber[3], 0.12)
+    K.Slice(bar, "rr8b", "BACKGROUND", 1):SetVertexColor(C.amber[1], C.amber[2], C.amber[3], 0.42)
+    bar.icon = K.Icon(bar, "flight", 13, C.amber)
+    bar.icon:SetPoint("LEFT", bar, "LEFT", 9, 0)
+    bar.text = K.Text(bar, SIZE.small, C.amber, "medium", { width = self.W - 40 - 34 })
+    bar.text:SetPoint("LEFT", bar, "LEFT", 27, 0)
+    bar.text:SetText("No flight paths recorded — open any Flight Master once")
+    bar:Hide()
+    self.taxiNotice = bar
+    return bar
 end
 
 -- "no route yet" (loading / error) under the controls -> the y below it
@@ -645,6 +662,27 @@ function View:renderSingle(mv, y)
         self.followBtn:Enable(); self.followBtn:SetAlpha(1)
         self.headline:SetText(K.Dur(it.seconds))
         if #its > 1 then y = self:renderChips(mv, its, y) else y = y - 6 end
+        if not self.host and not mv.demo then
+            local tc = mv.info and mv.info.taxiCount
+            if tc == nil and State and State.KnownTaxi then tc = select(2, State.KnownTaxi()) end
+            if tc == 0 then
+                local longWalk = (mv.ctx and mv.ctx.origin and mv.dest and mv.ctx.origin.map ~= mv.dest.map) or false
+                if not longWalk then
+                    local walkYd = 0
+                    for _, lg in ipairs(it.legs or {}) do
+                        if GROUND[lg.mode] then walkYd = walkYd + (tonumber(lg.yards) or 0) end
+                    end
+                    longWalk = walkYd >= 1000
+                end
+                if longWalk then
+                    local bar = self:ensureTaxiNotice()
+                    bar:SetWidth(self.W - 40)
+                    bar:ClearAllPoints(); bar:SetPoint("TOPLEFT", self.body, "TOPLEFT", 20, y + 2)
+                    bar:Show()
+                    y = y - 32
+                end
+            end
+        end
         -- timeline
         local legs, t0, t = it.legs, it.legs[1] and it.legs[1].depart or 0, State.Now()
         if mv.demo and mv.t0 then t0 = mv.t0 end
@@ -1260,6 +1298,7 @@ function S.State()
         multi = isMulti,
         stopCount = isMulti and #mv.stops or ((mv and (mv.entry or mv.dest)) and 1 or 0),
         stopIdx = (isMulti and trip) and trip.stopIdx or nil,
+        taxiNotice = (v.taxiNotice and v.taxiNotice:IsShown() and v.taxiNotice.text:GetText()) or nil,
     }
     for _, c in ipairs(v.chips) do if c:IsShown() then out.chips[#out.chips + 1] = { label = c.text:GetText(), selected = c.selected } end end
     for _, s in ipairs(v.stops) do

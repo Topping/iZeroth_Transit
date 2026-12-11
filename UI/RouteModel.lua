@@ -1011,7 +1011,7 @@ local function onNav(ev, trip)
     if not v then return end
     if (ev == "stop" or ev == "arrived") and v.trip == trip then
         onStopOrArrived(v)
-    elseif ev == "settings" then
+    elseif ev == "settings" or ev == "taxi" then
         if not v.demo and ((v.multi and v.stops) or ((not v.trip or v.trip ~= Nav.Trip()) and v.dest)) then
             M.Replan()
         end

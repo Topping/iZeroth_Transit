@@ -273,8 +273,8 @@ local function touch(key)
 end
 
 -- secondary: a batch beside the origin's (hearth / teleport landings): it never drops the origin's open searches
-local function batch(map, point, targets, reverse, lane, secondary)
-    local o = navOpts()
+local function batch(map, point, targets, reverse, lane, secondary, optsOverride)
+    local o = navOpts(optsOverride)
     local wantLane = lane or "foreground"
     local key = profileKey(o) .. "|" .. map .. "|" .. r15(point.x) .. "|" .. r15(point.y) .. (reverse and "|to" or "|from")
     local b = batches[key]
@@ -341,12 +341,79 @@ local function batch(map, point, targets, reverse, lane, secondary)
     return b
 end
 
-local function hubsNear(graph, p)
-    local out = {}
+local function sideOf(f)
+    if f == 1 or f == 2 then return f end
+    local s = string.lower(tostring(f or ""))
+    local c = string.sub(s, 1, 1)
+    if c == "a" then return 1 elseif c == "h" then return 2 end
+    return nil
+end
+
+local function fac(f, side) return f == 3 or (f ~= nil and f == side) end
+
+local function hubsNear(graph, p, ctx)
+    local out, seen = {}, {}
     for _, h in ipairs(graph.hubs or {}) do
         if h.map == p.map then
             local dx, dy = h.x - p.x, h.y - p.y
-            if dx * dx + dy * dy <= REACH * REACH then out[#out + 1] = h end
+            if dx * dx + dy * dy <= REACH * REACH then
+                seen[h] = true
+                out[#out + 1] = h
+            end
+        end
+    end
+    -- For full route plans, also cover all nearest active hubs that Router's attachHubs (15)
+    -- attaches to beyond REACH, so distant attached hubs never fall back to optimistic nonet.
+    local side = ctx and sideOf(ctx.faction)
+    if not side then return out end
+    local cls = ctx.class and string.upper(tostring(ctx.class)) or nil
+    local known = nil
+    if ctx.knownTaxi ~= "all" then
+        known = {}
+        for k, v in pairs(ctx.knownTaxi or {}) do
+            if v == true then known[k] = true elseif type(v) == "number" then known[v] = true end
+        end
+    end
+    local banMode = (ctx.bans and ctx.bans.modes) or {}
+    local banKey = (ctx.bans and ctx.bans.keys) or {}
+    local routeByKey, portalsFrom = {}, {}
+    for _, t in ipairs(graph.transports or {}) do routeByKey[t.key] = t end
+    for _, pt in ipairs(graph.portals or {}) do
+        local l = portalsFrom[pt.from]
+        if not l then l = {}; portalsFrom[pt.from] = l end
+        l[#l + 1] = pt
+    end
+    local makeGr = WS.Ground and WS.Ground.Make
+    local gr = makeGr and makeGr(graph, ctx.params or {}) or nil
+    local reg = gr and gr.region(side, p) or nil
+    local function active(h)
+        if not (h and h.kind and fac(h.faction, side) and (not h.class or h.class == cls)) then return false end
+        if gr and gr.region(side, h) ~= reg then return false end
+        if h.kind == "fp" then return not known or known[h.taxiNode] == true end
+        if h.kind == "dock" then
+            local r = routeByKey[h.route]
+            return r ~= nil and fac(r.faction, side) and not banMode[r.kind] and not banKey["route@" .. r.key]
+        end
+        for _, pt in ipairs(portalsFrom[h.id] or {}) do if fac(pt.faction, side) then return true end end
+        return false
+    end
+    local cand = {}
+    for _, h in ipairs(graph.hubs or {}) do
+        if h.map == p.map and active(h) then
+            local dx, dy = h.x - p.x, h.y - p.y
+            cand[#cand + 1] = { h = h, d2 = dx * dx + dy * dy }
+        end
+    end
+    table.sort(cand, function(a, b)
+        if a.d2 ~= b.d2 then return a.d2 < b.d2 end
+        return tostring(a.h.id) < tostring(b.h.id)
+    end)
+    local attachHubs = (ctx.params and tonumber(ctx.params.attachHubs)) or 15
+    for i = 1, math.min(#cand, attachHubs) do
+        local h = cand[i].h
+        if not seen[h] then
+            seen[h] = true
+            out[#out + 1] = h
         end
     end
     return out
@@ -398,23 +465,33 @@ function T.Costs(graph, ctx)
     local o, d = ctx.origin, ctx.dest
     if not (o and d) then return nil end
     local originOnly = ctx.terrainWhich == "origin"
+    local hubCtx = (not originOnly) and ctx or nil
+    local optsOverride = nil
+    local mspd = ctx.speeds and tonumber(ctx.speeds.mounted)
+    if mspd and mspd > 7.5 then
+        local curOpts = navOpts()
+        local wantMount = mspd / 7.0
+        if not curOpts.ghost and (tonumber(curOpts.mountSpeed) or 1) < wantMount - 0.02 then
+            optsOverride = { mountSpeed = wantMount, footSpeed = 1.0 }
+        end
+    end
     local ob, dbt
     if T.Available(o.map) then
-        local targets = hubsNear(graph, o)
+        local targets = hubsNear(graph, o, hubCtx)
         if d.map == o.map then targets[#targets + 1] = d end
-        ob = batch(o.map, o, targets, false, ctx.lane)
+        ob = batch(o.map, o, targets, false, ctx.lane, false, optsOverride)
     end
     if not originOnly and T.Available(d.map) then
-        dbt = batch(d.map, d, hubsNear(graph, d), true, ctx.lane)
+        dbt = batch(d.map, d, hubsNear(graph, d, hubCtx), true, ctx.lane, false, optsOverride)
     end
     if not ob and not dbt then return nil end
     local srcs
     if not originOnly then
         for _, L in ipairs(landings(graph, ctx, o, d)) do
-            local targets = hubsNear(graph, L)
+            local targets = hubsNear(graph, L, hubCtx)
             if d.map == L.map then targets[#targets + 1] = d end
             srcs = srcs or {}
-            srcs[#srcs + 1] = { pt = L, b = batch(L.map, L, targets, false, ctx.lane, true) }
+            srcs[#srcs + 1] = { pt = L, b = batch(L.map, L, targets, false, ctx.lane, true, optsOverride) }
         end
     end
     local function at(p, q) return p.map == q.map and math.abs(p.x - q.x) < 0.01 and math.abs(p.y - q.y) < 0.01 end

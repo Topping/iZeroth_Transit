@@ -229,7 +229,15 @@ function Nav.IsAboardVessel(leg, pos, t)
     local nearEnd = leg.estimatedWait and leg.arrive or (dep + 15)
     if dFrom and dFrom <= NEAR_DOCK and t <= nearEnd then b.near = true end
 
-    local function latch() b.aboard = true; if cur then cur.aboardRoute = leg.route end; return true end
+    local function latch()
+        b.aboard = true
+        if cur then
+            cur.aboardRoute = leg.route
+            cur._transitDone = true
+            if cur.bans and cur.bans.keys then cur.bans.keys.pureground = nil end
+        end
+        return true
+    end
     local lx, ly = liveVesselPos(leg, map, t)
     local dLive = lx and hyp(x, y, lx, ly) or nil
     local crossMap = leg.from.map ~= leg.to.map
@@ -601,6 +609,12 @@ function Nav.FollowMulti(multiPlan, opts)
     return Nav.Follow(dest, res, 1, legCtx, fopts)
 end
 
+local function clearPureGround(trip)
+    if not trip then return end
+    trip._transitDone = true
+    if trip.bans and trip.bans.keys then trip.bans.keys.pureground = nil end
+end
+
 -- Re-plans the trip's active stop (foreground). The one body behind replan() and
 -- Nav.NextStop(); `stepped` (NextStop) keeps following the cached leg when no new
 -- way is found, and reports a failure when there is none to keep.
@@ -608,6 +622,18 @@ local function replanJob(trip, stepped)
     local s = snapshot(trip)
     Jobs.Foreground("re-plan", function()
         if stale(s) then return end
+        if trip.bans and trip.bans.keys and trip.bans.keys.pureground then
+            local pm, px, py = State.PlayerPos()
+            local legs = trip.res and trip.res.best and trip.res.best.legs
+            if pm and legs then
+                for _, lg in ipairs(legs) do
+                    if lg.mode ~= "walk" and lg.mode ~= "ride" and lg.to and lg.to.map == pm and hyp(px, py, legPoint(lg.to)) <= 250 then
+                        clearPureGround(trip)
+                        break
+                    end
+                end
+            end
+        end
         local ctx = Nav.PlanCtx(s.dest, { bans = trip.bans or false, noAlternatives = true, terrain = 1.0 })
         local res
         if ctx then
@@ -668,6 +694,7 @@ function Nav.SettingsChanged()
         cur._settingsSeq = (cur._settingsSeq or 0) + 1
         local it = cur.plan and (cur.sel == 1 and cur.plan.best or (cur.plan.alternatives and cur.plan.alternatives[cur.sel - 1]))
         cur.bans = Router.BansOf(it and it.banned, Nav.SettingBans(cur.dest))
+        if cur._transitDone and cur.bans and cur.bans.keys then cur.bans.keys.pureground = nil end
         if cur.pausedAtStop then
             cur.lastRefresh = -1e9
         else
@@ -1203,7 +1230,7 @@ events:SetScript("OnEvent", function(_, event, arg1, arg2)
             -- live flight: tell the UI, and plan again from where the player lands
             WS.Flight.On(function(ev, fl)
                 -- a landing, also an early one ("Request Stop"): plan again from the flight master it ends at
-                if ev == "land" then replanSoon() end
+                if ev == "land" then clearPureGround(cur); replanSoon() end
                 notify("flight", ev, fl)
             end)
         end
@@ -1237,12 +1264,14 @@ events:SetScript("OnEvent", function(_, event, arg1, arg2)
         if n > 0 then
             Print(n .. " flight master(s) recorded.")
             replanSoon()
+            notify("taxi", cur)
         end
     elseif event == "UI_INFO_MESSAGE" then
         local learned = State.OnNewTaxiPath(arg2)
         if learned then
             Print("flight master recorded: " .. learned .. ".")
             replanSoon()
+            notify("taxi", cur)
         end
     end
 end)

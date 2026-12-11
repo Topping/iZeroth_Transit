@@ -74,6 +74,7 @@ test('FIFO: over 200 random start times, starting later never arrives earlier', 
     { faction: 'Horde', origin: hub('fp22'), dest: hub('fp20'), epochs: allEpochs(123.4, 3) },
     { faction: 'Alliance', origin: hub('fp2'), dest: hub('fp6'), knownTaxi: new Set(), epochs: allEpochs(55.5, 1.5) },
     { faction: 'Alliance', origin: hub('fp6'), dest: hub('fp26'), epochs: { MH_AU: { e: 10, acc: 4 }, SW_AU: { e: 200, acc: 0 } } },
+    { faction: 'Horde', origin: { map: 0, x: 931.3, y: -1430.1 }, dest: { map: 0, x: -6554.9, y: -1100.0 }, speeds: { run: 7, mounted: 14 }, knownTaxi: new Set([11, 21, 75]), epochs: allEpochs(42, 2) },
   ];
   for (const c of cases) {
     const times = Array.from({ length: 200 }, () => R() * 3000).sort((a, b) => a - b);
@@ -455,4 +456,91 @@ test('Terrain.Costs: hearth and teleport landings on the destination map get the
   assert.equal(r.banned, 0, 'banned hearth/teleport modes start no landing batches');
   assert.equal(r.movedOrigin, 'cancelled', 'stale origin search is cancelled when the player walks on');
   assert.equal(r.fixedLanding, 'queued', 'unsettled fixed hearth landing search survives player movement');
+});
+
+test('Chillwind Camp -> Thorium Point & pureground alternatives: Flight wins cross-continent and surfaces cleanly when Ride is slightly faster (JS + Lua parity)', () => {
+  const chillwind = { name: 'Chillwind Camp', map: 0, x: 931.3, y: -1430.1 };
+  const thorium = { name: 'Thorium Point', map: 0, x: -6554.9, y: -1100.0 };
+  const goldshire = { name: 'near Goldshire', map: 0, x: -9465, y: 62 };
+  const sentinel = { name: 'near Sentinel Hill', map: 0, x: -10628, y: 1037 };
+
+  const cases = [
+    { name: 'Chillwind -> Thorium (sparse FPs, 100% mount)', c: { faction: 'Horde', origin: chillwind, dest: thorium, speeds: { run: 7, mounted: 14 }, knownTaxi: [11, 21, 75] },
+      expectBest: 'walk>fly', expectFlyFrom: 'fp11' },
+    { name: 'Chillwind -> Thorium (sparse FPs, 60% mount)', c: { faction: 'Horde', origin: chillwind, dest: thorium, speeds: { run: 7, mounted: 11.2 }, knownTaxi: [11, 21, 75] },
+      expectBest: 'walk>fly', expectFlyFrom: 'fp11' },
+    { name: 'Chillwind -> Thorium (20 yd/s fast mount: pureground skips Kargath stub and offers Undercity flight)', c: { faction: 'Horde', origin: chillwind, dest: thorium, speeds: { run: 7, mounted: 20 }, knownTaxi: [11, 21, 75] },
+      expectBest: 'walk', expectAlt: 'walk>fly', expectAltFlyFrom: 'fp11' },
+    { name: 'Goldshire -> Sentinel Hill (100% mount: Ride best + Stormwind Flight alternative)', c: { faction: 'Alliance', origin: goldshire, dest: sentinel, speeds: { run: 7, mounted: 14 }, knownTaxi: 'all' },
+      expectBest: 'walk', expectAlt: 'walk>fly>walk', expectAltFlyFrom: 'fp2' },
+    { name: 'Chillwind -> Thorium (no FPs: pureground rejects pointless cross-continent zeppelin joyrides)', c: { faction: 'Horde', origin: chillwind, dest: thorium, speeds: { run: 7, mounted: 14 }, knownTaxi: [] },
+      expectBest: 'walk', expectNoAlts: true },
+  ];
+
+  for (const t of cases) {
+    const c = Object.assign({ now: 1000, teleports: [], epochs: {} }, t.c);
+    const js = plan(graph, Object.assign({}, c, { knownTaxi: Array.isArray(c.knownTaxi) ? new Set(c.knownTaxi) : c.knownTaxi }));
+    const lu = luaPlan(c);
+    const jsSum = { best: summary(js.best), alts: js.alternatives.map(summary) };
+    assert.deepEqual(lu, jsSum, t.name + ': Lua matches JS oracle');
+    assert.equal(modeSeq(js.best.legs), t.expectBest, t.name + ': best modes');
+    if (t.expectFlyFrom) {
+      const fly = js.best.legs.find(l => l.mode === 'fly');
+      assert.equal(fly && fly.from.hub, t.expectFlyFrom, t.name + ': boards at nearby FP');
+    }
+    if (t.expectAlt) {
+      assert.ok(js.alternatives.length >= 1, t.name + ': transit alternative offered');
+      assert.equal(modeSeq(js.alternatives[0].legs), t.expectAlt, t.name + ': alt modes');
+      const fly = js.alternatives[0].legs.find(l => l.mode === 'fly');
+      assert.equal(fly && fly.from.hub, t.expectAltFlyFrom, t.name + ': alt boards at nearby FP');
+    }
+    if (t.expectNoAlts) assert.equal(js.alternatives.length, 0, t.name + ': no pointless joyride alts');
+  }
+});
+
+test('Terrain.Costs: full route plans cover distant active attachHubs (> 4000 yd) and align mount pace when dismounted', () => {
+  const h = newState();
+  h.exec(`
+    Transit = {}; WS = Transit
+    __jobs = {}
+    Transit.NavEngine = {
+      Available = function(map) return map == 0 end,
+      ProfileKey = function(o) return tostring(o.profile) .. "," .. string.format("%.2f", o.mountSpeed or 1) .. "," .. string.format("%.2f", o.footSpeed or 1) end,
+      Find = function() return {} end,
+      FindMany = function(map, p, t, cb, opts, rev) local j = { cb = cb, map = map, p = p, targets = t, opts = opts, rev = rev, status = "queued" }; __jobs[#__jobs + 1] = j; return j end,
+      Cancel = function(j) j.status = "cancelled"; return true end,
+    }
+    Transit.State = { NavOpts = function(over)
+      local o = { profile = "Horde", mountSpeed = 1, footSpeed = 1 }
+      if over then for k, v in pairs(over) do o[k] = v end end
+      return o
+    end }`);
+  h.file('Core/Ground.lua');
+  h.file('Core/Terrain.lua');
+  const r = h.json(`(function()
+    local T = Transit.Terrain
+    local graph = {
+      hubs = {
+        { id = "fp11", kind = "fp", map = 0, x = 1568.6, y = 268.0, faction = 2, taxiNode = 11 },
+        { id = "fp21", kind = "fp", map = 0, x = -6670.9, y = -1180.0, faction = 2, taxiNode = 21 },
+        { id = "fp75", kind = "fp", map = 0, x = -6554.9, y = -1100.0, faction = 2, taxiNode = 75 },
+      },
+    }
+    local O = { map = 0, x = 931.3, y = -1430.1 }
+    local D = { map = 0, x = -6554.9, y = -1100.0 }
+    -- 1. originOnly background estimate keeps REACH = 4000 (only fp11 + D)
+    T.Costs(graph, { faction = "Horde", origin = O, dest = D, terrainWhich = "origin", knownTaxi = { [11] = true, [21] = true, [75] = true }, speeds = { run = 7, mounted = 14 } })
+    local estTargets = #__jobs[1].targets
+    local estMount = __jobs[1].opts.mountSpeed
+    local estFoot = __jobs[1].opts.footSpeed
+    -- 2. full route plan also includes distant active hubs fp21 & fp75 (> 7000 yd)
+    __jobs = {}
+    T.Forget()
+    T.Costs(graph, { faction = "Horde", origin = { map = 0, x = 980, y = -1430.1 }, dest = D, knownTaxi = { [11] = true, [21] = true, [75] = true }, speeds = { run = 7, mounted = 14 } })
+    return { estTargets = estTargets, estMount = estMount, estFoot = estFoot, fullOriginTargets = #__jobs[1].targets }
+  end)()`);
+  assert.equal(r.estTargets, 2, 'originOnly keeps 4000 yd reach (fp11 + dest)');
+  assert.equal(r.estMount, 2, 'dismounted character with 14 yd/s mount plans at mountSpeed = 2');
+  assert.equal(r.estFoot, 1, 'indoor footSpeed stays 1.0 when riding');
+  assert.equal(r.fullOriginTargets, 4, 'full plan includes distant active hubs fp21 and fp75 plus fp11 and dest');
 });

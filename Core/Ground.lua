@@ -51,8 +51,15 @@ end
 -------------------------------------------------------------------------------
 local function makeGround(graph, params)
     local detour = params.detour or 1.3
+    local longStart = params.longDetourStart or 2500
+    local longExtra = params.longDetourExtra or 0
     local regions = graph.regions or {}
     local G = {}
+    local function nonetYards(straight)
+        local y = straight * detour
+        if longExtra > 0 and straight > longStart then y = y + (straight - longStart) * longExtra end
+        return y
+    end
     local function regionOf(side, p)
         for i = 1, #regions do
             local r = regions[i]
@@ -80,7 +87,7 @@ local function makeGround(graph, params)
                 return { yards = ty, physical = type(phys) == "number" and phys or ty, how = "terrain", straight = straight }
             end
         end
-        return { yards = straight * detour, how = "nonet", straight = straight }
+        return { yards = nonetYards(straight), how = "nonet", straight = straight }
     end
     -- Allocation-free yards: -> yards, physical, how (two numbers + literal), or nil when there is no ground way.
     -- Same rules as G.yards (the router's hot loops use this; G.yards keeps the table for other callers).
@@ -93,7 +100,7 @@ local function makeGround(graph, params)
             if ty == false then return nil end
             if type(ty) == "number" then return ty, type(phys) == "number" and phys or ty, "terrain" end
         end
-        local y = hyp(a.x, a.y, b.x, b.y) * detour
+        local y = nonetYards(hyp(a.x, a.y, b.x, b.y))
         return y, y, "nonet"
     end
     return G
