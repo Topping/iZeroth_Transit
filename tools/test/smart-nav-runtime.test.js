@@ -479,6 +479,12 @@ test('Smart Nav e2e: Follow upgrades straight-line chord to curved terrain path 
   `);
   const pre = s.json(`(function()
     local NE = Transit.NavEngine
+    local savedClock = debugprofilestop
+    local fakeMs = 0
+    debugprofilestop = function()
+      fakeMs = fakeMs + 0.2
+      return fakeMs
+    end
     __doneOrder = {}
     local targets = {}
     for i = 1, #TransitGraph.hubs do
@@ -509,6 +515,7 @@ test('Smart Nav e2e: Follow upgrades straight-line chord to curved terrain path 
     end
     local manyDoneWhenCurved = #__doneOrder
     for _ = 1, 500 do if not NE.Step(50) then break end end
+    debugprofilestop = savedClock
     return {
       fgBefore = st0.foreground,
       chordN = chordN,
