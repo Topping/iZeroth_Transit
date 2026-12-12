@@ -335,6 +335,20 @@ describe('Kalimdor (map 1): iZeroth_Transit_Nav_Kalimdor', () => {
     R.lines.push(`PASS Crossroads faction safety: Horde ${horde.yards.toFixed(0)} yd/${horde.c.toFixed(0)}, Alliance ${ally.yards.toFixed(0)} yd/${ally.c.toFixed(0)}, Alliance ghost ${ghost.yards.toFixed(0)} yd/${ghost.c.toFixed(0)}`);
   });
 
+  real('Thousand Needles <-> southern Dustwallow mountain barrier holds with allowDrops = true (uses The Great Lift)', () => {
+    const freewind = { x: -5407.7, y: -2414.3 };
+    const emberstrife = { x: -4605.0, y: -3626.0 };
+    const r = P.find(freewind, emberstrife, '{ profile = "Horde", preferRoads = true, allowDrops = true }');
+    assert.ok(r.pts && r.n >= 10 && r.c > 0, 'Freewind -> Emberstrife reachable around Southern Barrens');
+    const maxZ = Math.max(...r.pts.map(p => typeof p.z === 'number' ? p.z : -Infinity));
+    const usedLift = r.pts.some(p => p.kind === 'elevator' && /Great Lift/i.test(p.label || ''));
+    assert.equal(usedLift, true, 'routes up The Great Lift instead of chaining cliff drops over the mountain wall');
+    assert.ok(maxZ < 110, `never climbs the z ~ 223 Shimmering Flats / Dustwallow mountain ridge (maxZ=${maxZ})`);
+    assert.ok(r.yards > 4800, `takes the real Southern Barrens pass (${r.yards} yd)`);
+    R.pass++;
+    R.lines.push(`PASS Freewind -> southern Dustwallow barrier (allowDrops=true): ${r.yards.toFixed(0)} yd via Great Lift, maxZ=${maxZ.toFixed(1)}`);
+  });
+
   test('write report', { skip: !P.have || !REPORT }, () => {
     writeReport(REPORT, [`WP-5.7-KAL Kalimdor schema-2 bake report`, `choke-point/FindMany passes: ${R.pass}`, ...R.lines]);
   });

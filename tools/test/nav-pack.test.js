@@ -354,6 +354,15 @@ test('schema 2 synthetic: mixed per-cluster N, span flags (indoors / road / host
   const t2 = spanNear(d.grid, 23, 12, 10), b2 = spanNear(d.grid, 25, 12, 0);
   assert.equal(d.grid.link[t2.s * 8 + 0], b2.s, 'cliff drop kept');
   assert.equal(d.pack.offmesh.length, 0, 'zones none: no off-mesh links');
+  // mountain-barrier / cliff-chaining guards: tight dropMaxDetour rejects long detours, cross-component shelves never link
+  const dTight = packMap({ mmaps: out('synthetic-world'), map: 778, clusterSize: 32, cellSize: 4, originX: 0, originY: 0, minComponent: 4,
+    minPortalComponent: 0, dropMinComponent: 10, dropDetour: 2, dropMaxDetour: 6, adaptive: 'off', nOf: (cx, cy) => ((cx + cy) % 2 ? 8 : 16), roads: 'none', zones: 'none' });
+  assert.ok(dTight.stats.grid.dropsUnbounded > 0, 'detours beyond dropMaxDetour rejected: ' + JSON.stringify(dTight.stats.grid));
+  const t3 = spanNear(dTight.grid, 23, 12, 10), b3 = spanNear(dTight.grid, 25, 12, 0);
+  assert.notEqual(dTight.grid.link[t3.s * 8 + 0], b3.s, 'long-detour cliff blocked when > dropMaxDetour');
+  const dIso = packMap({ mmaps: out('synthetic-mmaps'), map: 777, clusterSize: 64, cellSize: 2, originX: 0, originY: 0, minComponent: 1,
+    minPortalComponent: 0, dropMinComponent: 1, dropDetour: 0, roads: 'none', zones: 'none' });
+  assert.ok(dIso.stats.grid.dropsCrossComp > 0 && dIso.stats.grid.dropLinks === 0, 'isolated deck never drops onto separate component: ' + JSON.stringify(dIso.stats.grid));
 });
 
 test('schema 2 synthetic engine: drops, allowDrops = false, lift, roads, faction, indoors, mixed-N borders vs reference', () => {

@@ -576,3 +576,70 @@ test('Smart Nav e2e: Follow upgrades straight-line chord to curved terrain path 
   assert.ok(combat.afterCombatN >= 3, `curved terrain path recovered immediately on PLAYER_REGEN_ENABLED (${combat.afterCombatN} pts)`);
   assertClean(s);
 });
+
+test('Nav.Plan waits for Terrain.Costs beyond 2s without falling back to nonet, and hubsNear skips opposite-faction / unknown hubs', () => {
+  const s = bootZephras();
+  const r = s.json(`(function()
+    Transit.Terrain.Forget()
+    Transit.NavEngine.Reset()
+    -- 1. Verify Terrain.Costs filters opposite-faction and undiscovered flight-point hubs within REACH
+    local captured = {}
+    local origFM = Transit.NavEngine.FindMany
+    Transit.NavEngine.FindMany = function(map, p, t, cb, opts, rev)
+      captured[#captured + 1] = { rev = rev and true or false, n = #t, targets = t }
+      return origFM(map, p, t, cb, opts, rev)
+    end
+    local mockGraph = {
+      hubs = {
+        { id = "h_ok", kind = "fp", map = ${ZEP}, x = 1900, y = 600, faction = 2, taxiNode = 77 },
+        { id = "h_unk", kind = "fp", map = ${ZEP}, x = 1910, y = 610, faction = 2, taxiNode = 99 },
+        { id = "a_fp", kind = "fp", map = ${ZEP}, x = 1920, y = 620, faction = 1, taxiNode = 32 },
+        { id = "a_dk", kind = "dock", map = ${ZEP}, x = 1930, y = 630, faction = 1, route = "ALLY_BOAT" },
+      },
+      transports = { { key = "ALLY_BOAT", kind = "boat", faction = 1 } },
+      portals = {},
+    }
+    Transit.Terrain.Costs(mockGraph, {
+      faction = "Horde",
+      origin = { map = ${ZEP}, x = ${DOCK_DA.x}, y = ${DOCK_DA.y} },
+      dest = { map = ${ZEP}, x = ${DOCK_MU.x}, y = ${DOCK_MU.y} },
+      knownTaxi = { [77] = true },
+    })
+    local originTargets = captured[1] and captured[1].n or -1
+    local destTargets = captured[2] and captured[2].n or -1
+    Transit.NavEngine.FindMany = origFM
+    Transit.Terrain.Forget()
+    Transit.NavEngine.Reset()
+
+    -- 2. Hold FindMany unsettled while mock GetTime() advances 8.0s (> old 2.0s timeout), then settle NavEngine
+    local savedClock = debugprofilestop
+    local fakeMs = 0
+    debugprofilestop = function() fakeMs = fakeMs + 0.5; return fakeMs end
+    __plan = nil
+    Transit.Nav.Plan(${luaVal(DOCK_MU)}, function(res, ctx) __plan = { res = res, ctx = ctx } end)
+    -- Step Jobs frames for 8.0s of simulated GetTime while starving NavEngine of budget
+    for _ = 1, 16 do
+      __mock.time = (__mock.time or 1000) + 0.5
+      Transit.Jobs.Step(0)
+    end
+    local premature = __plan ~= nil
+    -- Now let NavEngine finish and tick Jobs once more
+    for _ = 1, 2000 do if not Transit.NavEngine.Step(50) then break end end
+    __tick(0.05)
+    debugprofilestop = savedClock
+    local leg = __plan and __plan.res and __plan.res.best and __plan.res.best.legs[1]
+    return {
+      originTargets = originTargets,
+      destTargets = destTargets,
+      premature = premature,
+      settled = __plan ~= nil,
+      how = leg and leg.how or nil,
+    }
+  end)()`);
+  assert.equal(r.originTargets, 2, 'Horde origin batch includes only known Horde FP + dest (skips Alliance FP/dock and unknown Horde FP)');
+  assert.equal(r.destTargets, 1, 'Horde destination batch includes only known Horde FP');
+  assert.equal(r.premature, false, 'Nav.Plan did not give up early after 8s while Terrain.Costs was still running');
+  assert.equal(r.settled, true, 'Nav.Plan completed as soon as Terrain.Costs settled');
+  assert.equal(r.how, 'terrain', 'completed plan uses settled terrain cost, never premature nonet');
+  assertClean(s);
+});

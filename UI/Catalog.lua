@@ -520,7 +520,7 @@ function Cat.PlanFastest(cands, cb)
         local best, bestS
         if #list == 1 then best = list[1] else
             for _, e in ipairs(list) do
-                local ctx = WS.Nav.PlanCtx(e, { bans = WS.Nav.SettingBans() or false, noAlternatives = true })
+                local ctx = WS.Nav.PlanCtx(e, { bans = WS.Nav.SettingBans() or false, noAlternatives = true, terrain = true, which = "origin" })
                 if not ctx then cb(nil, "no position here (inside an instance?)"); return end
                 local r = Router.Plan(TransitGraph, ctx)
                 if r.best and (not bestS or r.best.seconds < bestS) then best, bestS = e, r.best.seconds end
@@ -528,7 +528,7 @@ function Cat.PlanFastest(cands, cb)
         end
         if not best then cb(nil, "no way found"); return end
         -- the plan the user follows: walking yards over terrain, as Nav.Plan
-        local ctx, info = WS.Nav.PlanCtx(best, { bans = WS.Nav.SettingBans() or false, terrain = 2.0 })
+        local ctx, info = WS.Nav.PlanCtx(best, { bans = WS.Nav.SettingBans() or false, terrain = true })
         if not ctx then cb(nil, info); return end
         local res = Router.Plan(TransitGraph, ctx)
         if not res.best then cb(nil, "no way found"); return end

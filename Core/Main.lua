@@ -429,7 +429,8 @@ local function inCoroutine()
 end
 
 -- Walking yards over real terrain for the planner (Core/Terrain.lua). Inside a job it
--- waits up to `wait` seconds for the walking router, then plans with what it has.
+-- waits for the walking router to settle (`wait == true`), or up to `wait` seconds if a
+-- numeric cap is explicitly supplied, so user plans never fall back early on a timer.
 local function withTerrain(ctx, wait, which, lane)
     local T = WS.Terrain
     if not T or not T.Costs then return end
@@ -438,8 +439,13 @@ local function withTerrain(ctx, wait, which, lane)
     ctx.lane, ctx.terrainWhich = nil, nil
     if not ok or type(lookup) ~= "function" then return end
     if inCoroutine() then
-        local t0 = GetTime()
-        while pending(which) and GetTime() - t0 < wait do coroutine.yield() end
+        local cap = type(wait) == "number" and wait or nil
+        local t0 = cap and GetTime() or 0
+        while pending(which) do
+            if cap and GetTime() - t0 >= cap then break end
+            if T.EngineIdle and T.EngineIdle() then break end
+            coroutine.yield()
+        end
         if lane ~= "background" and pending(which) and T.YieldSearches then T.YieldSearches() end
     end
     ctx.params = ctx.params or {}
@@ -450,7 +456,7 @@ end
 -- and options. -> ctx, info | nil, reason
 --   opts.bans            router bans; nil = Nav.SettingBans(dest), false = none
 --   opts.noAlternatives  the best itinerary only
---   opts.terrain         seconds to wait for walking costs over terrain (inside a job); nil/false = none
+--   opts.terrain         true = wait until walking costs over terrain settle; number = max seconds; nil/false = none
 --   opts.which           "origin": wait for the origin's walking batch only
 --   opts.lane            "background": terrain batches on the engine's background lane
 function Nav.PlanCtx(dest, opts)
@@ -473,7 +479,7 @@ end
 -- Plan with alternatives (foreground). cb(res, ctx, info) or cb(nil, reason).
 function Nav.Plan(dest, cb)
     return Jobs.Foreground("plan", function()
-        local ctx, info = Nav.PlanCtx(dest, { terrain = 2.0 })
+        local ctx, info = Nav.PlanCtx(dest, { terrain = true })
         if not ctx then cb(nil, info); return end
         local res = timedPlan(ctx)
         if not res.best then cb(nil, "no way found"); return end
@@ -485,7 +491,7 @@ end
 function Nav.Estimate(dest, key, cb)
     return Jobs.Background("estimate", function()
         -- terrain batches on the background lane: an estimate never holds up a plan someone waits for
-        local ctx = Nav.PlanCtx(dest, { noAlternatives = true, terrain = 1.5, which = "origin", lane = "background" })
+        local ctx = Nav.PlanCtx(dest, { noAlternatives = true, terrain = true, which = "origin", lane = "background" })
         if not ctx then cb(false); return end
         local res = Router.Plan(TransitGraph, ctx)
         cb(res.best and res.best.seconds or false)
@@ -634,7 +640,7 @@ local function replanJob(trip, stepped)
                 end
             end
         end
-        local ctx = Nav.PlanCtx(s.dest, { bans = trip.bans or false, noAlternatives = true, terrain = 1.0 })
+        local ctx = Nav.PlanCtx(s.dest, { bans = trip.bans or false, noAlternatives = true, terrain = true })
         local res
         if ctx then
             res = timedPlan(ctx)

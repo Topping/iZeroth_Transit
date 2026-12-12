@@ -358,8 +358,8 @@ function rasterize(tiles, adj, opts) {
   });
 }
 
-// union-find component sizes over the (undirected closure of the) links -> Int32Array size per span
-function componentSizes(g) {
+// union-find component roots + sizes over the (undirected closure of the) links
+function componentGraph(g) {
   const S = g.zq.length;
   const par = new Int32Array(S);
   for (let s = 0; s < S; s++) par[s] = s;
@@ -371,10 +371,15 @@ function componentSizes(g) {
     }
   }
   const size = new Int32Array(S);
-  for (let s = 0; s < S; s++) size[root(s)]++;
+  const roots = new Int32Array(S);
+  for (let s = 0; s < S; s++) { const r = root(s); roots[s] = r; size[r]++; }
   const out = new Int32Array(S);
-  for (let s = 0; s < S; s++) out[s] = size[root(s)];
-  return out;
+  for (let s = 0; s < S; s++) out[s] = size[roots[s]];
+  return { size: out, root: roots };
+}
+
+function componentSizes(g) {
+  return componentGraph(g).size;
 }
 
 // span s -> its cluster-local (i, j) and the neighbour cell in direction d (-1 none); h -> out.h
@@ -390,45 +395,72 @@ function spanNeighbour(g, s, d, out) {
 // One-way safe drops: an outdoor dry span a with no link in orthogonal direction d gets a directed link
 // a -> b onto the highest span b of that neighbour column lying dropMin < za - zb <= dropMax below a,
 // when nothing else in that column sits between b and head height above a (a wall, a parapet), b is
-// outdoor, both ends belong to components of >= dropMinComponent spans and b cannot be walked to from a
-// within dropDetour link steps (a ledge you can simply walk around is no shortcut worth a one-way link).
+// outdoor, both ends belong to the same walkable component of >= dropMinComponent spans, and the local
+// walkable detour between a and b satisfies dropDetour < steps <= dropMaxDetour (skipping trivial <=12-step
+// ledges while refusing isolated mid-cliff shelves or multi-zone mountain-wall jumps).
 // No link b -> a is added.
 // Landing spans of drops no deeper than maxStepDown get F_DROP_LAND (the engine's maxStepDown rule
 // already catches deeper ones), so opts.allowDrops = false blocks every drop step.
 function addDrops(g, opts = {}) {
-  const dropMin = opts.dropMin ?? 1.1, dropMax = opts.dropMax ?? 18, maxStepDown = opts.maxStepDown ?? 6;
+  const dropMin = opts.dropMin ?? 1.1, dropMax = opts.dropMax ?? 12, maxStepDown = opts.maxStepDown ?? 6;
   const head = opts.dropHeadroom ?? 2.5;
   const minComp = opts.dropMinComponent ?? 200;
   const detour = opts.dropDetour ?? 12;
-  const comp = componentSizes(g);
+  const maxDetour = opts.dropMaxDetour ?? 96;
+  const { size: comp, root: compRoot } = componentGraph(g);
   const S = g.zq.length;
-  let links = 0, landings = 0, deep = 0, walkable = 0;
+  let links = 0, landings = 0, deep = 0, walkable = 0, crossComp = 0, unbounded = 0;
   const added = [];
-  // bounded BFS over the mesh links: is `to` within `detour` steps of `from`?
-  const stamp = new Int32Array(S);
-  let gen = 0, front = new Int32Array(1024), next = new Int32Array(1024);
-  const reach = (from, to) => {
+  const bfsLimit = maxDetour > 0 ? Math.max(detour, maxDetour) : detour;
+  // bidirectional bounded BFS over the mesh links: shortest link distance in [0, maxSteps], or -1
+  const stampA = new Int32Array(S), distA = new Uint16Array(S);
+  const stampB = new Int32Array(S), distB = new Uint16Array(S);
+  let gen = 0;
+  let fA = new Int32Array(1024), nA = new Int32Array(1024);
+  let fB = new Int32Array(1024), nB = new Int32Array(1024);
+  const stepsBetween = (from, to, maxSteps) => {
+    if (from === to) return 0;
+    if (maxSteps <= 0) return -1;
     gen++;
-    stamp[from] = gen;
-    let nf = 1;
-    front[0] = from;
-    for (let step = 0; step < detour && nf; step++) {
-      let nn = 0;
-      for (let k = 0; k < nf; k++) {
-        const s = front[k];
-        for (let d = 0; d < 8; d++) {
-          const t = g.link[s * 8 + d];
-          if (t < 0 || stamp[t] === gen) continue;
-          if (t === to) return true;
-          stamp[t] = gen;
-          if (nn === next.length) { const b = new Int32Array(nn * 2); b.set(next); next = b; }
-          next[nn++] = t;
+    stampA[from] = gen; distA[from] = 0; fA[0] = from;
+    stampB[to] = gen; distB[to] = 0; fB[0] = to;
+    let lenA = 1, lenB = 1, dA = 0, dB = 0, bestDist = maxSteps + 1;
+    while (lenA > 0 && lenB > 0 && dA + dB < Math.min(maxSteps, bestDist - 1)) {
+      if (lenA <= lenB) {
+        dA++;
+        let nn = 0;
+        for (let k = 0; k < lenA; k++) {
+          const s = fA[k];
+          for (let d = 0; d < 8; d++) {
+            const t = g.link[s * 8 + d];
+            if (t < 0 || stampA[t] === gen) continue;
+            stampA[t] = gen; distA[t] = dA;
+            if (stampB[t] === gen && dA + distB[t] < bestDist) bestDist = dA + distB[t];
+            if (nn === nA.length) { const b = new Int32Array(nn * 2); b.set(nA); nA = b; }
+            nA[nn++] = t;
+          }
         }
+        const tmp = fA; fA = nA; nA = tmp; lenA = nn;
+        if (fA.length < nA.length) { const b = new Int32Array(nA.length); b.set(fA.subarray(0, lenA)); fA = b; }
+      } else {
+        dB++;
+        let nn = 0;
+        for (let k = 0; k < lenB; k++) {
+          const s = fB[k];
+          for (let d = 0; d < 8; d++) {
+            const t = g.link[s * 8 + d];
+            if (t < 0 || stampB[t] === gen) continue;
+            stampB[t] = gen; distB[t] = dB;
+            if (stampA[t] === gen && distA[t] + dB < bestDist) bestDist = distA[t] + dB;
+            if (nn === nB.length) { const b = new Int32Array(nn * 2); b.set(nB); nB = b; }
+            nB[nn++] = t;
+          }
+        }
+        const tmp = fB; fB = nB; nB = tmp; lenB = nn;
+        if (fB.length < nB.length) { const b = new Int32Array(nB.length); b.set(fB.subarray(0, lenB)); fB = b; }
       }
-      const tmp = front; front = next; next = tmp; nf = nn;
-      if (front.length < next.length) { const b = new Int32Array(next.length); b.set(front.subarray(0, nf)); front = b; }
     }
-    return false;
+    return bestDist <= maxSteps ? bestDist : -1;
   };
   for (let a = 0; a < S; a++) {
     if (g.surf[a] !== 1 || g.ind[a] || comp[a] < minComp) continue;
@@ -446,7 +478,12 @@ function addDrops(g, opts = {}) {
       if (blocked || best < 0) continue;
       // nothing between the landing and the ledge (best is the highest span below dropMin)
       if (g.ind[best] || comp[best] < minComp) continue;
-      if (detour > 0 && reach(a, best)) { walkable++; continue; }
+      if (compRoot[a] !== compRoot[best]) { crossComp++; continue; }
+      if (bfsLimit > 0) {
+        const steps = stepsBetween(a, best, bfsLimit);
+        if (steps >= 0 && detour > 0 && steps <= detour) { walkable++; continue; }
+        if (maxDetour > 0 && steps < 0) { unbounded++; continue; }
+      }
       added.push(a, d, best);
     }
   }
@@ -458,7 +495,8 @@ function addDrops(g, opts = {}) {
     const dz = (g.zq[a] - g.zq[b]) / 4;
     if (dz <= maxStepDown) { if (!(g.flags[b] & F.DROP_LAND)) landings++; g.flags[b] |= F.DROP_LAND; } else deep++;
   }
-  g.stats.dropLinks = links; g.stats.dropLandings = landings; g.stats.deepDrops = deep; g.stats.dropsWalkable = walkable;
+  g.stats.dropLinks = links; g.stats.dropLandings = landings; g.stats.deepDrops = deep;
+  g.stats.dropsWalkable = walkable; g.stats.dropsCrossComp = crossComp; g.stats.dropsUnbounded = unbounded;
   return links;
 }
 

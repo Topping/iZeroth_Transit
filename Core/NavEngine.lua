@@ -191,6 +191,7 @@ E.config = {
     maxCachedRegions = 24,   -- LRU ceiling on decoded fine regions (all maps)
     sliceMs = nil,           -- per-frame budget; nil -> Jobs.sliceMs or 1.5, never above 2
     leadSliceMs = 4,         -- per-frame budget while an active lead path waits (when sliceMs is nil)
+    planSliceMs = 5,         -- per-frame budget while a foreground plan job waits on Terrain.Costs (when sliceMs is nil)
     checkEvery = 16,         -- inner-loop iterations between clock reads
     snapCells = 6,           -- search radius (cells) for the nearest walkable cell
     maxLook = 64,            -- string-pull lookahead (raw cells)
@@ -248,12 +249,23 @@ local heapNew, heapPush, heapPop = HP.New, HP.Push, HP.Pop
 -------------------------------------------------------------------------------
 local sliceStart, sliceBudget, counter = 0, 1.5, 0
 
-local function budget(hasLead)
-    if hasLead and not cfg.sliceMs then
-        local lb = tonumber(cfg.leadSliceMs) or 4
-        if lb > 5 then lb = 5 end
-        if lb <= 0 then lb = 0.5 end
-        return lb
+local function budget(hasLead, hasFg)
+    if not cfg.sliceMs then
+        if hasLead then
+            local lb = tonumber(cfg.leadSliceMs) or 4
+            if lb > 5 then lb = 5 end
+            if lb <= 0 then lb = 0.5 end
+            return lb
+        end
+        if hasFg then
+            local J = WS.Jobs
+            if J and type(J.ForegroundBusy) == "function" and J.ForegroundBusy() then
+                local pb = tonumber(cfg.planSliceMs) or 5
+                if pb > 6 then pb = 6 end
+                if pb <= 0 then pb = 0.5 end
+                return pb
+            end
+        end
     end
     local b = cfg.sliceMs or (WS.Jobs and WS.Jobs.sliceMs) or 1.5
     if b > 2 then b = 2 end
@@ -2043,7 +2055,7 @@ end
 function E.Step(budgetMs)
     local b = budgetMs
     if not b then
-        b = budget(lead[1] ~= nil)
+        b = budget(lead[1] ~= nil, fg[1] ~= nil)
         local J = WS.Jobs
         if J and type(J.LastStepMs) == "function" and type(GetTime) == "function" then
             local jSpent = J.LastStepMs()
